@@ -8,7 +8,6 @@ This file is the single source of truth for orchester: what it is for, how it is
 
 - **Built** — implemented and tested on `main`.
 - **Decided** — the design is settled; build it this way.
-- **Proposed** — the recommended design, not yet confirmed. Confirm or replace it before the phase that needs it (see §24).
 - **Open** — no design yet.
 
 Finished implementation steps are not repeated here; `git log` has them.
@@ -46,8 +45,8 @@ As of December 2026 orchester is a working **membership layer**: nodes can be se
 | TUI skeleton (placeholder data) | Built | `orchester::status` |
 | Test harness: Docker e2e, in-process `testkit`, coverage | Built | `crates/e2e`, `crates/testkit` |
 | Types and traits for specs, runtime, cluster state | Built (no implementations) | `crates/types` |
-| Gossip topics, cluster state, signed operations | Decided / Proposed | §7, §8, roadmap D2–D4 |
-| Delegated keys, secrets, scheduler, WireGuard, containerd, DNS, volumes, self-healing, upgrades, power | Decided / Proposed / Open | §10–§20, roadmap |
+| Gossip topics, cluster state, signed operations | Decided | §7, §8, roadmap D2–D4 |
+| Delegated keys, secrets, scheduler, WireGuard, containerd, DNS, volumes, self-healing, upgrades, power | Decided / Open | §10–§20, roadmap |
 | `deploy`, `undeploy`, `redeploy`, `logs`, `pin`, `secrets`, `keys`, `node drain/cordon`, `cluster upgrade` | CLI stubs (`not implemented yet`) | `crates/orchester` |
 
 ---
@@ -71,7 +70,7 @@ As of December 2026 orchester is a working **membership layer**: nodes can be se
 | WireGuard overlay | `boringtun`, kernel module as fallback | Decided (D6) |
 | Container runtime | `ContainerRuntime` trait; containerd via `tonic` + `prost`, podman alternative | Trait built; D7 |
 | Topology graph | `petgraph` | Open |
-| Power management | `zbus` (logind) | Proposed (D14) |
+| Power management | `zbus` (logind) | Decided (D14) |
 
 Rationale for the main choices is in §25.
 
@@ -106,7 +105,7 @@ A join token is a root-signed statement (§6) of `JoinClaims { cluster_id, node_
 
 `orchester/join/0`, open to everyone. The joining node sends its token; the peer checks the signature, the cluster id, that the token names the connection's TLS-authenticated node id, that it has not expired, and that the node was not removed. It then stores the token under `members/<id>` in the registry and replies with a write ticket for the registry document.
 
-Until its first sync finishes, the new node also trusts the node that let it in (in memory only). **Proposed hardening (R3):** trust only the peer that was dialed, not every node listed in the ticket, and before saving the registry id check that this peer is the founder or has a valid join token in the synced document. Today a wrong or compromised peer can hand the new node a private registry.
+Until its first sync finishes, the new node also trusts the node that let it in (in memory only). **Decided hardening (R3):** trust only the peer that was dialed, not every node listed in the ticket, and before saving the registry id check that this peer is the founder or has a valid join token in the synced document. Today a wrong or compromised peer can hand the new node a private registry.
 
 ### Node registry
 
@@ -130,7 +129,7 @@ An iroh endpoint hook closes every connection, in both directions, right after t
 
 ### Data directory and service
 
-The daemon runs as a **systemd user service** (`~/.config/systemd/user/orchester.service`, linger enabled). This decision is under review because the later phases need privileges a user service does not have; see §16 and §24.
+The daemon runs as a **systemd user service** (`~/.config/systemd/user/orchester.service`, linger enabled). What needs root goes through a small privileged helper (§16).
 
 ```
 ~/.local/share/orchester/    # --data-dir / ORCHESTER_DATA_DIR; must be 0700
@@ -161,12 +160,12 @@ For power management (§19), the host also needs Wake-on-LAN armed and a suspend
 
 ## 5. Remote Management
 
-**Built (SSH path); Proposed (iroh path, D0).**
+**Built (SSH path); Decided (iroh path, D0).**
 
 - **SSH is the management path.** Commands on the admin's machine run `orchester <command> --local` on a node over SSH (`remote::Remote`), which asks its daemon through the control socket. SSH authenticates the admin; changes to the cluster are additionally root-signed statements that the nodes verify themselves (`node remove` is the pattern). Without `--via`, a command tries each node in the cluster file until one answers.
 - **Control socket.** `daemon.sock` in the data directory, mode 0600. One postcard `ControlRequest` and one `ControlResponse` per connection (`NodeInfo`, `RemoveNode`, `Nodes`). Wire enums only grow at the end. Commands on a node never open `redb` while the daemon runs; only `init`, `join`, `daemon` and `id` (without a daemon) do.
-- **Cluster file.** `--cluster-file` / `ORCHESTER_CLUSTER_FILE`, else `./cluster.toml` if present, else `~/.orchester/cluster.toml`. It records the cluster id and, per node, id, host, iroh port and SSH target. Only `discover`, remote `init` and remote `join` write it; it is never filled from the node registry, whose addresses may not be reachable from the admin's machine. **Proposed (R5):** stop preferring a `cluster.toml` in the working directory without `--cluster-file`, or record the root key in the file and refuse a mismatch, because the root key signs whatever cluster id that file names.
-- **Without SSH (D0, Proposed).** For CI: dial a node from the cluster file over iroh on an open ALPN (`orchester/client/0`) and present a short-lived `Signed<SessionClaims>` (cluster id, the client's ephemeral node id, expiry; namespace `orchester-session`), signed through the SSH agent or `--identity <file>`. The session only authenticates the transport; every change it carries is still a signed operation (§7).
+- **Cluster file.** `--cluster-file` / `ORCHESTER_CLUSTER_FILE`, else `./cluster.toml` if present, else `~/.orchester/cluster.toml`. It records the cluster id and, per node, id, host, iroh port and SSH target. Only `discover`, remote `init` and remote `join` write it; it is never filled from the node registry, whose addresses may not be reachable from the admin's machine. **Decided (R5):** stop preferring a `cluster.toml` in the working directory without `--cluster-file`, or record the root key in the file and refuse a mismatch, because the root key signs whatever cluster id that file names.
+- **Without SSH (D0, Decided).** For CI: dial a node from the cluster file over iroh on an open ALPN (`orchester/client/0`) and present a short-lived `Signed<SessionClaims>` (cluster id, the client's ephemeral node id, expiry; namespace `orchester-session`), signed through the SSH agent or `--identity <file>`. The session only authenticates the transport; every change it carries is still a signed operation (§7).
 
 ---
 
@@ -174,11 +173,11 @@ For power management (§19), the host also needs Wake-on-LAN armed and a suspend
 
 **Built:** the root key is an Ed25519 SSH key held in `ssh-agent`. Signatures use the `sshsig` format with one orchester namespace per kind of statement (`orchester-join`, `orchester-remove-node`, …), so a signature made for one kind of statement, or for anything outside orchester, never passes as another. `daemon::signed::Signed<C>` holds claims plus signature; claims are only decoded after the signature checks out.
 
-The root key is the most valuable secret in the design: whoever can make it sign can admit any node and remove every node. The following are **Proposed** (review 2026-12, finding H4) and should be settled before more statements depend on the root key:
+The root key is the most valuable secret in the design: whoever can make it sign can admit any node and remove every node. The following are **Decided** (review 2026-12, finding H4):
 
 - **No agent forwarding.** Signing happens on the admin's machine only; the code already works this way. Forwarding the agent to a node would let anyone who is root on that node sign anything.
 - **A dedicated, confirming key.** Accept `sk-ssh-ed25519@openssh.com` (FIDO) keys, which `ensure_ed25519` refuses today, and recommend a dedicated root key loaded with `ssh-add -c`, so every signature needs a touch or a confirmation. Today any process that can reach `SSH_AUTH_SOCK` can sign silently.
-- **Rotation and recovery.** A root-signed `RootRotation { cluster_id, new_key }` statement that nodes store and follow, so a lost or retired key can be replaced. Today `Db::enter_cluster` pins the key forever and losing it means the cluster can never be managed again. Document a recovery procedure (a second, offline root key that the first certifies is one option).
+- **Rotation — Decided.** A root-signed `RootRotation { cluster_id, new_key, sequence }` statement (its own `sshsig` namespace) that nodes store in the registry and follow: from then on they accept only the new key, and a rotation with a lower `sequence` is ignored. The rotation lists the node ids that stay members, so nobody has to rejoin; after it, every signature by the old key is refused (otherwise a thief could keep signing statements that look old), and delegated Biscuit tokens must be reissued. There is no backup key: losing the current root key still means rebuilding the cluster, so keep a backup of the key itself. Build it in D4, before more statements depend on the root key.
 
 ---
 
@@ -194,11 +193,11 @@ node keys sign their own reports (addresses, health, power) as docs authors
 ```
 
 - **Delegation: `biscuit-auth`.** The chain is a Biscuit token chain (Ed25519, offline attenuation), verified on every node with only the root public key. Scope (space path prefix), capabilities and expiry are Datalog checks.
-- **Biscuit's root block.** An SSH agent can sign raw bytes with an Ed25519 key, but that would be a signature by the admin's login key without the `sshsig` namespace that protects everything else. **Proposed:** the root key signs one `sshsig` statement certifying a cluster signing key, and Biscuit chains from that key. That key lives on the admin's machine only; if it lived on nodes, any node compromise would be a root compromise.
+- **Biscuit's root block — Decided.** The root SSH key signs Biscuit's root block directly through ssh-agent, with no extra key. This is a raw Ed25519 signature over Biscuit's bytes, without the `sshsig` namespace that protects every other root signature; that cross-protocol risk is accepted. **Spike S1 comes first** (§23): prove that ssh-agent's Ed25519 signature over Biscuit's root block verifies in `biscuit-auth` (likely through its external-signature or token-building API). If it cannot work, fall back to an `sshsig` statement certifying a cluster signing key kept on the admin's machine.
 - **Binding.** Each operation is signed by the key its Biscuit token names (holder binding via a Datalog check). Verify path-prefix scoping and holder binding in Datalog before building on it.
 - **Revocation:** a signed revocation list in iroh-docs, keyed by Biscuit revocation ids, materialised into `redb`.
 
-### Capabilities and host access — Proposed
+### Capabilities and host access — Decided
 
 A scoped key can only be as safe as the fields it may set. `ContainerSpec` allows host-path volumes (`VolumeMode::Static`), host ports (`Port.host`, `expose`) and proxy backends with admin APIs. A key scoped to `my-app/api` that can mount the node user's home could read the node key and the registry's write capability from the data directory and become a full member. So:
 
@@ -206,7 +205,7 @@ A scoped key can only be as safe as the fields it may set. `ContainerSpec` allow
 - `HostAccess` (host paths, host ports, proxy backends) is a separate capability that only the root key grants.
 - Nodes refuse host paths inside the data directory and the container runtime's socket, whoever signed.
 
-### Signed operations — Proposed (D4)
+### Signed operations — Decided (D4)
 
 Every change to cluster state other than membership is a signed operation:
 
@@ -252,7 +251,7 @@ All inter-node traffic is iroh over QUIC on a single port (default 11204). The n
 Rules for anything stored in iroh-docs (from the registry, applied to all future state):
 
 - An entry counts only for its own signature: root-signed statements and signed operations are verified on read; node reports count only if their docs author is the node they describe.
-- Every member holds the document's write capability forever, and it cannot be rotated, so removed nodes keep it too. The membership gate and per-entry checks make that harmless for correctness, but a compromised member can still create unlimited authors and entries. **Proposed (R4):** size and rate limits per author, and a cap on authors that are not member node ids.
+- Every member holds the document's write capability forever, and it cannot be rotated, so removed nodes keep it too. The membership gate and per-entry checks make that harmless for correctness, but a compromised member can still create unlimited authors and entries. **Decided (R4):** size and rate limits per author, and a cap on authors that are not member node ids.
 
 ### Gossip topics — Decided (D2)
 
@@ -302,7 +301,7 @@ my-app/
       compose.rhai
 ```
 
-**Network isolation:** a container reaches containers in its own space and all ancestor spaces; sibling subspaces are isolated. (§14 also lets a parent address `db.api`; settle whether parents reach into children before D6.) All cross-node traffic is WireGuard-encrypted (§17).
+**Network isolation — Decided:** traffic flows up and down the space tree, never sideways. A container reaches every container in its own space, its ancestors and its descendants; sibling subspaces (and their subtrees) are isolated. A proxy therefore lives in the parent of the spaces it serves (e.g. in `my-app/compose.rhai`), not in a sibling. All cross-node traffic is WireGuard-encrypted (§17).
 
 ### Rhai DSL — Built (parsing)
 
@@ -349,10 +348,10 @@ The engine is sandboxed: at most 1,000,000 operations, call depth 32, expression
 
 ## 11. Proxy Integration
 
-**Decided, not built.** Orchester has no built-in reverse proxy. The proxy is a container the sysadmin brings (Caddy, Traefik) in a subspace; orchester generates its dynamic configuration from `proxy` settings on containers.
+**Decided, not built.** Orchester has no built-in reverse proxy. The proxy is a container the sysadmin brings (Caddy, Traefik) in the parent space of the services it routes to; orchester generates its dynamic configuration from `proxy` settings on containers.
 
 ```rhai
-// my-app/proxy/compose.rhai
+// my-app/compose.rhai — the proxy sits in the parent of the spaces it serves (§10)
 let proxy = container(#{
     image: "caddy:2",
     backend: ProxyBackend::Caddy,
@@ -373,10 +372,10 @@ Load balancing strategies: `RoundRobin`, `LeastConnections`, `Sticky`, `Random`.
 
 ## 12. Secrets
 
-**Decided (D10, D13); details Proposed.**
+**Decided (D10, D13).**
 
 - **Encryption: `age`.** `orchester secrets set` encrypts on the admin's machine; secrets are stored as signed operations in iroh-docs. This replaces an earlier `HKDF(root_key, path)` scheme, which cannot work because an SSH agent can only sign and nodes must decrypt while the sysadmin is away. Node keys are Ed25519; use age's `ssh-ed25519` recipient type or derive X25519 keys from them.
-- **Trust boundary (Proposed, review M1):** every member can read every secret. Any node can be scheduled any container, and a node that joins must be able to start containers without the admin re-encrypting everything, so per-node scoping buys nothing. Secrets are encrypted to one **cluster secrets key**; each node gets that key wrapped to its node key, and an existing node wraps it for a node that joins. Delegated keys with the `ReadSecrets` capability get it wrapped too.
+- **Trust boundary (Decided, review M1):** every member can read every secret. Any node can be scheduled any container, and a node that joins must be able to start containers without the admin re-encrypting everything, so per-node scoping buys nothing. Secrets are encrypted to one **cluster secrets key**; each node gets that key wrapped to its node key, and an existing node wraps it for a node that joins. Delegated keys with the `ReadSecrets` capability get it wrapped too.
 - **Removal:** a removed node keeps the ciphertext and any values it already decrypted. `orchester node remove` warns and offers to rotate the cluster secrets key; rotating the secret values themselves is the admin's call.
 - **Paths and scope:**
   ```
@@ -397,7 +396,7 @@ orchester secrets delete my-app/db_password
 
 ## 13. Scheduling, Placement & Self-Healing
 
-**Proposed (D8, D9).** This is where "no consensus" is hardest; the rules below come from review finding H1.
+**Decided (D8, D9).** This is where "no consensus" is hardest; the rules below come from review finding H1.
 
 ### The problem
 
@@ -410,7 +409,7 @@ iroh-docs resolves concurrent writes per key and author, so two nodes that place
 3. **Fencing for singletons and stateful containers.** Placements carry a lease with a monotonically increasing fencing token; a container with a static or dynamic volume refuses to start unless it holds the newest token, and storage rejects writes from older tokens.
 4. **Constraints are checked again on read.** If two placements still collide (for example during an owner change), the deterministic fold (§7) keeps one and the loser stops. Anti-affinity is enforced this way, not assumed.
 
-Whether this is enough, or a small Raft group for placement only is worth it, is an open decision (§24).
+A Raft group for placement was considered and rejected: it would make some nodes special, complicate voter management with sleeping nodes, and fail two-node clusters.
 
 ### Scoring
 
@@ -496,9 +495,15 @@ trait ContainerRuntime: Send + Sync + 'static {
 - **podman (`--runtime podman`):** for rootless environments.
 - `testkit::MockContainerRuntime` records calls for tests.
 
-### Privileges — Open (review finding H5)
+### Privileges — Decided (review finding H5)
 
-The daemon runs as a systemd user service (§4), but the later phases need more: the containerd socket is root-equivalent, WireGuard and TUN devices need `CAP_NET_ADMIN`, host ports 80 and 443 and a DNS resolver on 53 need `CAP_NET_BIND_SERVICE`, and rootless podman's user-mode networking makes per-space WireGuard isolation very hard. The choice changes the data directory, socket permissions and threat model, so it has to be made before D6 and D7, not inside them. Options are in §24.
+The daemon stays an unprivileged systemd user service (§4). Everything that needs root goes through **`orchester-helper`**, a small root service (a system unit, same binary, `orchester helper`) that listens on a Unix socket only the daemon's user may open. It exposes a narrow, versioned request enum and nothing else:
+
+- create, configure and delete the WireGuard interfaces and routes of the overlay (§17);
+- forward containerd API calls for orchester's own containerd namespaces only, or hand the daemon a connection restricted to them (D7 decides which);
+- bind privileged host ports (80, 443, 53) and pass the sockets to the daemon.
+
+The helper validates every request on its own (allowed namespaces, interface name prefix, ports listed in a placement the daemon holds) and never runs arbitrary commands or paths. Its request enum, like the control socket's, only grows at the end. The helper keeps no cluster state and holds no keys. Rootless podman remains an alternative runtime without the helper's containerd part.
 
 ---
 
@@ -524,9 +529,10 @@ orchester daemon --wg-backend kernel      # force the kernel module (needs wireg
 
 ## 19. Power Management
 
-**Proposed (D14).** An idle node suspends itself and its peers wake it when it is needed: idle → suspend (1 to 5 W) → magic packet → awake in seconds → work → idle. Needs D8, D9 and D11 for the triggers; suspend, wake and the power report can come first.
+**Decided (D14).** An idle node suspends itself and its peers wake it when it is needed: idle → suspend (1 to 5 W) → magic packet → awake in seconds → work → idle. Needs D8, D9 and D11 for the triggers; suspend, wake and the power report can come first.
 
-- **Opt-in per node.** Node config (`config.toml` / `ORCHESTER_POWER_*`): `power.enabled` (default false), `power.idle_timeout` (default 30m), `power.mode` (`suspend` default, `hibernate` for 0 W and 15–30 s resume), `power.wake_hook`. The node decides on its own when to sleep.
+- **Declared in a cluster file — Decided.** Power policy is part of the cluster's own Rhai config, not a per-node file: a `cluster.rhai` with one `node(#{ .. })` section per node (by name or id), applied with `orchester cluster apply <file>` as a root-signed operation like a deploy. Fields: `power: power(#{ enabled: true, idle_timeout: "30m", mode: PowerMode::Suspend })` (defaults: disabled, 30m, suspend). `wake_hook` is the exception: it runs a command, so it stays in the node's own `config.toml` and can never be set from the cluster file. Nodes without a section never sleep.
+- **One node per island stays awake — Decided.** Peers wake sleepers, so every island (§9; until islands exist, nodes whose reported addresses share a subnet) always keeps at least one awake member that can send the magic packet. Which one stays awake is the island's keeper: the highest rendezvous hash of `(island id, node id)` over its awake members, the same rule as placement owners (§13). The keeper never suspends; any other node only suspends if the keeper is awake and reachable. When the keeper leaves or changes, the next node in hash order takes over before anyone else sleeps. A node alone in its island (no LAN neighbour) never sleeps unless it has a `wake_hook`.
 - **Power report.** The node writes `power/<id>` to the registry (author-checked, like `nodes/<id>`): `awake` or `asleep`, since when, MAC address and interface for Wake-on-LAN (from `/sys/class/net`), and whether WoL is armed. It writes `asleep` before suspending and `awake` after resuming. Failure detection treats an asleep node as neither suspect nor dead until a wake was sent and it did not report back in time.
 - **Asleep is not forever (review L5).** A node that loses power while asleep would otherwise stay "asleep" indefinitely, since wakes only happen on demand. Members send a check wake to a node that has been asleep longer than a configurable limit (default 24h); if it does not report back, it becomes suspect.
 - **Suspend** through logind over D-Bus (`org.freedesktop.login1.Manager.Suspend` / `Hibernate`, crate `zbus`). The daemon holds a `delay` sleep inhibitor so it can write its report first, also when something else suspends the machine; on `PrepareForSleep(false)` it reports `awake`. logind's own `IdleAction` must stay off.
@@ -534,7 +540,7 @@ orchester daemon --wg-backend kernel      # force the kernel module (needs wireg
   - a container that holds it. New optional `power` field on `ContainerSpec`: `AwakeWhen::Running` (default: any running replica holds the node, so existing workloads never let it sleep) or `AwakeWhen::Busy` (only while busy: its `busy_check` exec command exits 0, or without one, CPU above a threshold or open connections on its ports)
   - the node's own work: image pulls, volume replication, an upgrade
   - logind inhibitor locks of other programs, and logged-in sessions
-- **Wake.** An awake member on the same LAN sends the magic packet (UDP broadcast to port 9, built by hand). "Same LAN" comes from direct-local reachability (§9); until that exists, a member whose reported addresses share a subnet with the sleeping node. Several may send it, which is harmless. `power.wake_hook` is a command run on the waking member instead (smart plug, Home Assistant). It stays **node-local config**: a cluster-wide setting would turn it into remote command execution.
+- **Wake.** An awake member on the same LAN sends the magic packet (UDP broadcast to port 9, built by hand). "Same LAN" comes from direct-local reachability (§9); until that exists, a member whose reported addresses share a subnet with the sleeping node. Several may send it, which is harmless. `power.wake_hook` is a command run on the waking member instead (smart plug, Home Assistant). It stays in the node's own `config.toml`: setting it from the cluster file would turn it into remote command execution.
 - **Wake triggers.** `orchester node wake <id>`; the scheduler placing a container that can only run there (pin, static volume) or needing capacity awake nodes lack; DNS lookups (§14). RTC alarms wait until scheduled workloads exist.
 - **Scheduling.** Awake nodes are preferred. Consolidating workloads so more nodes can sleep is out of scope for now.
 - **CLI.** `orchester node wake <id>`, `orchester node sleep <id> [--force]` (`--force` ignores containers but not the node's own work); `orchester nodes` gets a `POWER` column.
@@ -554,7 +560,7 @@ orchester daemon --wg-backend kernel      # force the kernel module (needs wireg
 4. A node whose new binary fails its self-check rolls back to the previous binary, kept until the upgrade completes everywhere.
 5. The TUI shows per-node progress and versions.
 
-**Security rules (Proposed, review M5):** an upgrade runs new code on every node, so only the root key can authorize one, never a delegated capability. Versions are monotonic: a node refuses an upgrade to a version older than the one it runs, so an old signed upgrade cannot be replayed to install a vulnerable binary. Explicit rollback is a new root-signed operation. Where the binary lives (user-writable or not) follows from the privileges decision (§16).
+**Security rules (Decided, review M5):** an upgrade runs new code on every node, so only the root key can authorize one, never a delegated capability. Versions are monotonic: a node refuses an upgrade to a version older than the one it runs, so an old signed upgrade cannot be replayed to install a vulnerable binary. Explicit rollback is a new root-signed operation. The binaries live where the user service can replace them (`~/.local/bin`); the helper binary is replaced only by a root-signed upgrade it verifies itself.
 
 ```bash
 orchester cluster upgrade --version 1.2.0
@@ -631,15 +637,15 @@ Reviewed at commit `7836994`. Fixes are folded into the sections named; open tas
 
 | Id | Severity | Finding | Where addressed |
 |---|---|---|---|
-| H1 | High | Placement and self-healing without coordination double-run workloads in partitions | §13 rules; decision in §24 |
+| H1 | High | Placement and self-healing without coordination double-run workloads in partitions | §13 (owner + majority + fencing, decided) |
 | H2 | High | A scoped deploy key escapes its scope through host paths, host ports, the data directory, or literal secret placeholders | §7 `HostAccess`, §12 placeholders |
 | H3 | High | Per-signer replay counters and silent discards break convergence | §7 signed operations |
 | H4 | High | Root key is an everyday, unrotatable key; agent forwarding was planned; FIDO keys refused | §6; task R1 |
-| H5 | High | A user service lacks the privileges containerd, WireGuard and low ports need | §16; decision in §24 |
-| M1 | Medium | age secrets: joins need re-encryption, removal does not revoke | §12 |
+| H5 | High | A user service lacks the privileges containerd, WireGuard and low ports need | §16 (privileged helper, decided) |
+| M1 | Medium | age secrets: joins need re-encryption, removal does not revoke | §12 (one cluster secrets key, decided) |
 | M2 | Medium | Every member holds the registry's write capability forever; no limits | §8; task R4 |
 | M3 | Medium | A joining node trusts whatever registry its peer returns | §4; task R3 |
-| M4 | Medium | Biscuit root block through ssh-agent signs without domain separation | §7 |
+| M4 | Medium | Biscuit root block through ssh-agent signs without domain separation | §7 (accepted; spike S1) |
 | M5 | Medium | Signed upgrades need root-only authorization and anti-rollback | §20 |
 | L1 | Low | A `cluster.toml` in the working directory wins silently | §5; task R5 |
 | L2 | Low | Nodes accept join tokens of any lifetime | §4; task R2 |
@@ -663,6 +669,10 @@ Each phase needs its own design pass before implementation; this section is an o
 - **R6** — A semaphore on the open join and removal protocols; a read timeout on the control socket.
 - **R7** — Rename the `config` crate (e.g. `orchester-config`): it shares its name with the `config` dependency, which breaks rustdoc's doctest step (`doctest = false` is the current workaround).
 
+### Spikes (before the phase that needs them)
+
+- **S1** — Biscuit root block signed by ssh-agent (§7), before D4. Done when a test signs a Biscuit token through a real ssh-agent and `biscuit-auth` verifies it with the root public key.
+
 ### Phases
 
 - **D0** — Management without SSH (CI): iroh client ALPN with `Signed<SessionClaims>` (§5).
@@ -671,8 +681,8 @@ Each phase needs its own design pass before implementation; this section is an o
 - **D3** — Cluster state in iroh-docs (§8). *Started:* the node registry.
 - **D4** — Signed operations, Biscuit delegation, `keys` commands, `HostAccess` (§7). Includes root key rotation (§6).
 - **D5** — Join flow. *Done* for the registry; other state is synced once it exists.
-- **D6** — WireGuard overlay (§17). Needs the privileges decision.
-- **D7** — containerd client (§16). Needs the privileges decision.
+- **D6** — WireGuard overlay (§17), through the privileged helper (§16).
+- **D7** — containerd client (§16), through the privileged helper. Build the helper skeleton first.
 - **D8** — Scheduler and placement (§13).
 - **D9** — Failure detection and self-healing (§8, §13).
 - **D10** — Secrets encryption (§12).
@@ -687,16 +697,7 @@ Not yet phased: topology and islands (§9), volumes (§15), resource management 
 
 ## 24. Open Design Decisions
 
-Decide before the phase that depends on them.
-
-- **Privileges model (before D6, D7).** (a) A root daemon that drops all capabilities except those it needs, with the data directory under `/var/lib/orchester`; (b) the user service plus a small privileged helper (network setup, containerd access) behind a narrow, audited interface; (c) rootless podman only, accepting weaker network isolation. Recommendation: (b), since it keeps the large daemon unprivileged.
-- **Placement coordination (before D8).** The rules of §13 (rendezvous owner, majority check, fencing) or a small Raft group (for example `openraft` among 3–5 nodes) for placement only. Recommendation: §13's rules, since the exact member set makes a majority check cheap; revisit if stateful workloads need stronger guarantees.
-- **Cluster signing key for Biscuit (before D4).** Where the key certified by the root key lives (admin's machine only is the recommendation), and whether the agent can sign Biscuit's root block directly.
-- **Root key recovery (before D4).** A second offline root key certified by the first, or rotation only (§6).
-- **Secrets trust boundary (before D10).** All members read all secrets (recommended, §12) or placement-constrained secrets with per-node recipients.
-- **iroh-docs write capability versus signed operations (D3/D4).** The registry answers this for membership (root-signed statements checked on read) and reports (author check); §7 proposes the same for operations. Confirm before D3.
-- **Power policy scope (D14).** Node-local config (planned) or a root-signed cluster setting; a cluster setting must never carry `wake_hook`.
-- **Waking without a LAN neighbour (D14).** Accept that only `wake_hook` can wake such a node, or support a small non-member "waker" (a Pi that only sends magic packets).
+None at the moment. A new open question goes here with its options and a recommendation, and is decided by Felix before the phase that depends on it.
 
 ### Deferred past v1
 
