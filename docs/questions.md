@@ -85,7 +85,7 @@ recommendation).
 
 - Context: iroh-gossip tells only which neighbour delivered a message, not who wrote it.
 - Recommendation: every gossip message is `GossipEnvelope { sender: [u8; 32], sent_at_ms: u64, payload: Vec<u8>, signature: [u8; 64] }`, signed with the sender's node key over the topic name, `sent_at_ms` and `payload`. Receivers drop messages from non-members, with a bad signature, older than 5 minutes or more than 1 minute in the future. Topic ids are `blake3::derive_key("orchester gossip topic v0", cluster_id ‖ topic name)`, so two clusters never share a topic. Payloads are postcard enums that only grow at the end.
-- Answer:
+- Answer: Recommendation accepted (Felix, 2026-12-20).
 
 ## Q10 — D8, D6, D14, D12 — Node names and new node reports
 
