@@ -67,7 +67,7 @@ recommendation).
 
 - Context: §7 says a revocation has an "effective clock" and everything the key signed after it becomes invalid. But a thief with the key can backdate the clock, which the signer sets. §6 says after a rotation "every signature by the old key is refused" — that would also invalidate every deployment and secret the old root key signed.
 - Recommendation: both statements carry a **keep list**: the hashes of the operations signed by the revoked (or old) key that stay valid, which the CLI fills from the current fold. Every other operation signed by that key, earlier or later, backdated or not, is invalid. Deterministic, and immune to backdating. A rotation (`RootRotation { cluster_id, sequence, new_key, members, keep }`) is signed by the old key and countersigned by the new key (proves the new key is in the agent, so a typo cannot lock the cluster out). CLI: `orchester root-key rotate --new-pubkey <file>`.
-- Answer:
+- Answer: Recommendation accepted (Felix, 2026-12-20).
 
 ## Q7 — D4 — Rights of delegated keys, and the `keys` CLI
 
