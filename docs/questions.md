@@ -120,7 +120,7 @@ recommendation).
   - Requests are high level (`PullImage`, `CreateContainer` from a validated spec, `Start`, `Stop`, `Delete`, `Status`, `Logs`, `CreateTun`, `ContainerNetwork`, `ApplyFirewall`, `BindPort`, `Version`); the helper builds the OCI spec itself. Forwarding raw gRPC would let the daemon user pass any OCI spec, i.e. mount `/` and become root.
   - The helper also creates container network namespaces and veths and applies the nftables isolation rules.
   - In v1 the helper is upgraded by rerunning `helper install`; D12 upgrades only the user-space binary.
-- Answer:
+- Answer: Recommendation accepted (Felix, 2026-12-20). With Q12's answer the helper also manages the kernel WireGuard interface.
 
 ## Q15 — D7 — containerd bindings and e2e with real containers
 
