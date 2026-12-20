@@ -54,7 +54,7 @@ recommendation).
   - The operation hash is `blake3(postcard(SignedOperation))`; the entry key is `ops/<hex hash>`.
   - `Hlc { wall_ms: u64, logical: u32 }`, set by the signer's machine. Nodes never refuse an operation for its clock (validity must not depend on when a node saw it); a far-future clock only orders that operation last.
   - The fold lives in a new pure crate `crates/state` (no iroh, no tokio), so it is tested without a network.
-- Answer:
+- Answer: Recommendation accepted (Felix, 2026-12-20).
 
 ## Q5 — D3 — Objects, versions and conflicts
 
