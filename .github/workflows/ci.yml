@@ -1,5 +1,5 @@
-# Runs on every pull request and on main. Both jobs are required checks for
-# auto-merge (see docs/specs/README.md).
+# Runs on every pull request and on main. `check`, `e2e` and `guard` are the
+# required checks for auto-merge (see docs/specs/README.md).
 name: ci
 
 on:
@@ -33,3 +33,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@just
       - run: just e2e
+
+  # Agent pull requests (title "R2: …" or "FIX: …") must keep the rules in
+  # docs/specs/README.md, and a task marked done must meet its done_when.
+  guard:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: rules
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: scripts/guard-pr "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" "$TITLE"
+      - if: steps.rules.outputs.done_task != ''
+        uses: dtolnay/rust-toolchain@stable
+      - if: steps.rules.outputs.done_task != ''
+        uses: Swatinem/rust-cache@v2
+      - if: steps.rules.outputs.done_task != ''
+        run: scripts/done-when "${{ steps.rules.outputs.done_task }}" --skip-just

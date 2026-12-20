@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Run the `done_when` commands of a task in tasks/tasks.toml.
+
+    scripts/done-when R2          # every command must pass: the task is done
+    scripts/done-when R2 --red    # every named test must exist and fail: tests written first
+    scripts/done-when R2 --skip-just   # leave out `just check` / `just e2e` (CI runs them itself)
+
+A plain `cargo test -p <crate> <path>` exits 0 when no test matches <path>,
+so a misspelt test name would count as passing. This script runs each named
+test with `--exact` and requires that exactly one test ran. Every other entry
+is run as a shell command from the repository root and must exit 0.
+"""
+
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CARGO_TEST = re.compile(r"^cargo test -p (?P<crate>\S+) (?P<path>[A-Za-z_][\w:]*)$")
+RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed;", re.M)
+
+
+def task(task_id):
+    tasks = tomllib.loads((ROOT / "tasks/tasks.toml").read_text())["task"]
+    for entry in tasks:
+        if entry["id"] == task_id:
+            return entry
+    sys.exit(f"No task {task_id} in tasks/tasks.toml")
+
+
+def run_named_test(crate, path):
+    """Returns (ran, passed, failed, output) for one exactly named test."""
+    proc = subprocess.run(
+        ["cargo", "test", "-p", crate, "--", "--exact", path],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    output = proc.stdout + proc.stderr
+    counts = [(int(p), int(f)) for p, f in RESULT.findall(output)]
+    passed = sum(p for p, _ in counts)
+    failed = sum(f for _, f in counts)
+    return proc.returncode, passed, failed, output
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0].startswith("-"):
+        sys.exit(__doc__)
+    task_id, flags = args[0], set(args[1:])
+    red = "--red" in flags
+    skip_just = "--skip-just" in flags
+
+    commands = task(task_id).get("done_when", [])
+    if not commands:
+        sys.exit(f"{task_id} has no done_when commands, so it cannot be done")
+
+    problems = []
+    for command in commands:
+        named = CARGO_TEST.match(command)
+        if red and not named:
+            continue
+        if skip_just and command.startswith("just "):
+            print(f"skip   {command}")
+            continue
+        if named:
+            code, passed, failed, output = run_named_test(named["crate"], named["path"])
+            if red:
+                if passed:
+                    problems.append(f"{command}: passes already; it must fail before the change")
+                elif failed == 1:
+                    print(f"red    {command}")
+                elif code != 0 and failed == 0 and "error[" in output:
+                    print(f"red    {command} (does not compile yet)")
+                else:
+                    problems.append(f"{command}: no test with this exact name ran")
+            else:
+                if code == 0 and passed == 1 and failed == 0:
+                    print(f"ok     {command}")
+                else:
+                    print(output[-4000:], file=sys.stderr)
+                    ran = passed + failed
+                    why = "no test with this exact name ran" if ran == 0 else f"{passed} passed, {failed} failed"
+                    problems.append(f"{command}: {why}")
+        else:
+            code = subprocess.run(["bash", "-c", command], cwd=ROOT).returncode
+            if code == 0:
+                print(f"ok     {command}")
+            else:
+                problems.append(f"{command}: exit {code}")
+
+    if problems:
+        print("\nNot done:", file=sys.stderr)
+        for problem in problems:
+            print(f"- {problem}", file=sys.stderr)
+        sys.exit(1)
+    print(f"\n{task_id}: {'all named tests fail' if red else 'done_when holds'}")
+
+
+if __name__ == "__main__":
+    main()

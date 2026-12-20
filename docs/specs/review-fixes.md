@@ -27,7 +27,7 @@ Tests (write first):
 - `init::tests::only_ed25519_keeps_sk_ed25519_keys` — a list of an RSA key, an Ed25519 key and an sk-Ed25519 key keeps the last two.
 - `signed::tests::verify_accepts_an_sk_ed25519_signature` — build an `SshSig` over `Hello(1)` in the test namespace with an `SkEd25519` public key and a signature produced as a FIDO authenticator would: `ssh_key::Signature::new(Algorithm::SkEd25519, bytes)` where `bytes` is the 64-byte Ed25519 signature over `sha256(application) || flags(0x01) || counter(u32 BE) || sha256(signed_data)` followed by `flags` and `counter`, made with a test `ed25519_dalek::SigningKey` (add `ed25519-dalek` as a dev-dependency of `daemon` if it is not reachable through `ssh-key`). Assert `verify` returns `Hello(1)`. If constructing this is not possible with the crate's public API, mark the task blocked with a question.
 
-Not in scope: requiring the "user present" flag. Note it in `PROGRESS.md` if you see an easy way.
+Not in scope: requiring the "user present" flag. Note it in `PROGRESS.md` if you see an easy way. Also not in scope: documenting `ssh-add -c` and a dedicated root key; `orchester.md` §6 already says it.
 
 ---
 
@@ -66,7 +66,7 @@ Steps:
 
 Tests (write first):
 
-- `join::tests::the_stored_ticket_names_only_the_answering_peer` — testkit-free: two in-process nodes as in `node_registry::tests` (`TestNode`), node A founds the cluster, a third node joins through A with a ticket that A's `share()` returns; assert the ticket stored in the joining node's `RegistryStore` lists only A. (If `join_cluster` is awkward to call here, test the ticket filtering as a small function `ticket_for_peer(ticket, peer_id)` and call that from `join_cluster`.)
+- `join::tests::the_stored_ticket_names_only_the_answering_peer` — put the filtering of step 1 in `fn ticket_for_peer(ticket: DocTicket, peer: iroh::PublicKey) -> anyhow::Result<DocTicket>` in `join.rs` and call it from `join_cluster`. The test builds a `DocTicket::new(capability, vec![addr_a, addr_b])` (any `Capability`, e.g. `Capability::Read(NamespaceId::from(&[7; 32]))`; `EndpointAddr::new(node(1))`, `EndpointAddr::new(node(2))` with the module's `node` helper) and asserts `ticket_for_peer(ticket, node(2))` keeps only `node(2)`. Add a second assertion that a ticket without the peer fails with "did not list itself".
 - `node_registry::tests::first_sync_fails_if_the_peer_is_no_member` — node X creates its own registry for another cluster id with the same root key, shares a ticket, and the new node opens a registry from that ticket and runs `finish_first_sync` against X: it fails with "is not a member", and `db.registry().id()` stays `None`.
 - `node_registry::tests::first_sync_succeeds_through_a_joined_member` — founder F, member M admitted with a token; the new node syncs through M only: succeeds.
 - `just e2e` must still pass unchanged.
@@ -130,7 +130,7 @@ Steps:
 3. Every `use config::…` / `config::AppConfig` that means our crate becomes `orchester_config::…`. The `config` dependency inside `crates/config` keeps its name.
 4. Do not edit `orchester.md`; its crate table in §26 names crates by directory, which does not change.
 
-Done when `cargo test --workspace --doc` and `just check` pass.
+Done when the package is named `orchester-config`, `crates/config/Cargo.toml` has no `doctest` line, and `cargo test --workspace --doc` and `just check` pass (see `done_when`).
 
 ---
 
@@ -144,6 +144,8 @@ Questions to answer in `docs/specs/findings/S1.md`:
 2. What exact bytes does Biscuit sign for the root block, and does ssh-agent's Ed25519 `SIGN_REQUEST` return a plain 64-byte Ed25519 signature over exactly those bytes (no prefix or hashing)?
 3. Does a token signed that way verify with `Biscuit::from(bytes, root_public_key)` where the root public key is taken from the SSH public key?
 4. Does it work with `sk-ssh-ed25519` keys? (Expected: no, FIDO keys sign a different message. Say so if confirmed.)
+
+`done_when` only checks that the findings file exists; the design pass for D4 reads it. Answer every question; write "unknown" with what you tried rather than guess.
 
 Proof: a test in a scratch crate (not in the workspace members; e.g. `spikes/s1/`) that starts `ssh-agent` with a generated Ed25519 key, builds a token through the agent and verifies it. Paste the commands and output into the findings file. If the answer to 2 or 3 is no, say what the fallback (`orchester.md` §7) would need.
 
@@ -159,5 +161,7 @@ Questions to answer in `docs/specs/findings/S2.md`, for the `iroh-docs` version 
 2. If not: can a node delete or prune entries written by other authors in its own replica without that deletion syncing back, and does the next sync re-insert them?
 3. Is there a maximum entry or content size enforced by iroh-docs or iroh-blobs?
 4. What does a sync with a peer that holds 100,000 junk entries cost in time and disk? Measure with two in-process nodes.
+
+`done_when` only checks that the findings file exists; the design pass for R4 reads it. Answer every question; write "unknown" with what you tried rather than guess.
 
 Proof: small tests in a scratch crate (`spikes/s2/`), commands and output in the findings file. Recommend one approach for R4.

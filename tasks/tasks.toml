@@ -2,7 +2,12 @@
 #
 # Agents may change only the `status` of a task (and add `blocked_by` when
 # they set it to "blocked"). Everything else here is written by Felix or in a
-# supervised design pass.
+# supervised design pass. CI (scripts/guard-pr) enforces this.
+#
+# done_when: shell commands run from the repository root by
+# `scripts/done-when <id>`. A `cargo test -p <crate> <path>` entry names exactly
+# one test; the script runs it with --exact and fails if no test ran. A task
+# with an empty done_when is never ready.
 #
 # status: "todo" | "in_progress" | "done" | "blocked"
 # size:   "S" (up to ~2 h of focused work) | "M" (up to ~half a day)
@@ -56,7 +61,7 @@ spec = "docs/specs/review-fixes.md#s2"
 depends_on = []
 size = "S"
 done_when = [
-    "docs/specs/findings/S2.md exists and answers the questions in the spec",
+    "test -s docs/specs/findings/S2.md",
 ]
 status = "todo"
 
@@ -66,9 +71,8 @@ title = "Registry limits against a member filling disks"
 spec = "docs/specs/review-fixes.md#r4"
 depends_on = ["S2"]
 size = "M"
-done_when = [
-    "a design pass has turned the S2 findings into concrete steps in the R4 section of the spec",
-]
+# A supervised design pass turns the S2 findings into steps and done_when.
+done_when = []
 status = "blocked"
 blocked_by = "Needs the S2 findings and a supervised design pass"
 
@@ -106,6 +110,8 @@ spec = "docs/specs/review-fixes.md#r7"
 depends_on = ["R5"]
 size = "S"
 done_when = [
+    "cargo metadata --no-deps --format-version 1 | grep -q '\"name\":\"orchester-config\"'",
+    "! grep -q doctest crates/config/Cargo.toml",
     "cargo test --workspace --doc",
     "just check",
 ]
@@ -118,6 +124,6 @@ spec = "docs/specs/review-fixes.md#s1"
 depends_on = []
 size = "M"
 done_when = [
-    "docs/specs/findings/S1.md exists and answers the questions in the spec",
+    "test -s docs/specs/findings/S1.md",
 ]
 status = "todo"
