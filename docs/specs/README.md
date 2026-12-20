@@ -20,7 +20,7 @@ A task may be `todo` only if all of this holds; otherwise it stays `blocked`.
 2. **Small.** `S` is up to about two hours of focused work, `M` up to about half a day. Anything larger is split.
 3. **Located.** The spec names the files and functions to change and the pattern file to copy from.
 4. **Decided.** No step needs a design choice. If one does, it is a question for Felix, not for the agent.
-5. **Provable.** `done_when` lists commands that pass only when the task is done: named tests (written first, failing first), `just check`, and `just e2e` when a node is involved. "Looks right" is never a criterion.
+5. **Provable.** `done_when` lists commands that pass only when the task is done: named tests (written first, failing first), `just check`, and `just e2e` when a node is involved. An e2e test is named as `grep -q 'fn <name>()' crates/e2e/tests/<file>.rs` next to `just e2e`, because `scripts/done-when` cannot run an ignored test by name. "Looks right" is never a criterion.
 6. **Safe to fail.** It can be reverted on its own; wire enums only grow at the end.
 
 A spike is a task whose output is knowledge, not code: its `done_when` is a findings file that answers the spec's questions, with the code that proved each answer.
@@ -77,4 +77,4 @@ Stop and ask (step 10) when the step would:
 
 Felix (or a scheduled trigger) starts each session in this repository with a prompt such as:
 "Work on orchester following docs/specs/README.md: one session routine, then stop."
-When the queue is empty, D0–D14 need a supervised design pass (`orchester.md` §23) before agents can continue.
+D0–D14 are specified in `docs/specs/d*.md` (overview and shared design in `docs/specs/roadmap.md`, read it before any D task). Their tasks stay `blocked` until Felix answers the design questions in `docs/questions.md` that each names. When the queue is empty, the next phases (D15+) need a supervised design pass first.

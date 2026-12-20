@@ -9,6 +9,7 @@
 # one test; the script runs it with --exact and fails if no test ran. A task
 # with an empty done_when is never ready.
 #
+# id:     R<n>, S<n> (spikes) or D<phase>.<n> (roadmap phases, see docs/specs/roadmap.md)
 # status: "todo" | "in_progress" | "done" | "blocked"
 # size:   "S" (up to ~2 h of focused work) | "M" (up to ~half a day)
 
@@ -127,3 +128,967 @@ done_when = [
     "test -s docs/specs/findings/S1.md",
 ]
 status = "todo"
+
+# Roadmap phases D0–D14, in build order (docs/specs/roadmap.md). All are
+# blocked until Felix answers the design questions they name.
+
+[[task]]
+id = "D3.1"
+title = "The state crate: clock, operation envelope, payload enum"
+spec = "docs/specs/d3-state.md#d31"
+depends_on = ["R7"]
+size = "M"
+done_when = [
+    "cargo test -p state hlc::tests::next_is_after_the_last_clock_even_if_the_wall_clock_went_back",
+    "cargo test -p state operation::tests::a_signed_operation_verifies_and_names_its_signer",
+    "cargo test -p state operation::tests::a_tampered_field_fails_verification",
+    "cargo test -p state operation::tests::a_signature_in_another_namespace_fails",
+    "cargo test -p state operation::tests::the_hash_is_the_hex_key_and_changes_with_the_signature",
+    "cargo test -p compose command_and_power_are_read_from_rhai",
+    "! test -e crates/types/src/operation.rs",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q3, Q4, Q20"
+
+[[task]]
+id = "D3.2"
+title = "Fold signed operations deterministically"
+spec = "docs/specs/d3-state.md#d32"
+depends_on = ["D3.1"]
+size = "M"
+done_when = [
+    "cargo test -p state fold::tests::the_same_operations_fold_to_the_same_snapshot_in_any_order",
+    "cargo test -p state fold::tests::an_operation_not_signed_by_the_root_key_is_invalid",
+    "cargo test -p state fold::tests::a_deploy_that_supersedes_an_old_version_conflicts",
+    "cargo test -p state fold::tests::an_old_operation_cannot_roll_back_a_deployment",
+    "cargo test -p state fold::tests::undeploy_removes_and_redeploy_counts_restarts",
+    "cargo test -p state fold::tests::a_deploy_with_a_container_outside_its_root_is_invalid",
+    "cargo test -p state fold::tests::an_entry_under_the_wrong_hash_is_invalid",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q5"
+
+[[task]]
+id = "D3.3"
+title = "The daemon folds the operations in the registry document"
+spec = "docs/specs/d3-state.md#d33"
+depends_on = ["D3.2", "R3"]
+size = "M"
+done_when = [
+    "cargo test -p daemon cluster_state::tests::a_submitted_operation_is_folded_into_the_snapshot",
+    "cargo test -p daemon cluster_state::tests::an_operation_synced_from_another_node_is_folded",
+    "cargo test -p daemon cluster_state::tests::an_entry_stored_under_the_wrong_hash_is_ignored",
+    "cargo test -p daemon cluster_state::tests::submit_refuses_a_bad_signature",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q3"
+
+[[task]]
+id = "D3.4"
+title = "Control requests for operations and deployments"
+spec = "docs/specs/d3-state.md#d34"
+depends_on = ["D3.3", "R6"]
+size = "M"
+done_when = [
+    "cargo test -p daemon control::tests::submits_an_operation_and_reports_its_status",
+    "cargo test -p daemon control::tests::a_request_larger_than_the_limit_is_refused",
+    "cargo test -p testkit an_operation_submitted_to_one_node_is_applied_on_all",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q19"
+
+[[task]]
+id = "D3.5"
+title = "orchester deploy and orchester deployments"
+spec = "docs/specs/d3-state.md#d35"
+depends_on = ["D3.4", "R5"]
+size = "M"
+done_when = [
+    "cargo test -p orchester op::tests::status_lines_round_trip",
+    "cargo test -p orchester deployments::tests::render_lists_deployments_sorted_by_root",
+    "grep -q 'fn deploy_records_a_deployment_that_every_node_lists()' crates/e2e/tests/deploy.rs",
+    "grep -q 'fn deploy_refuses_a_broken_compose_file_and_changes_nothing()' crates/e2e/tests/deploy.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q19"
+
+[[task]]
+id = "D3.6"
+title = "orchester undeploy and orchester redeploy"
+spec = "docs/specs/d3-state.md#d36"
+depends_on = ["D3.5"]
+size = "S"
+done_when = [
+    "grep -q 'fn undeploy_removes_the_deployment_everywhere()' crates/e2e/tests/deploy.rs",
+    "grep -q 'fn redeploy_counts_a_restart()' crates/e2e/tests/deploy.rs",
+    "grep -q 'fn undeploy_of_an_unknown_name_fails()' crates/e2e/tests/deploy.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q19"
+
+[[task]]
+id = "D4.1"
+title = "Authorize operations of delegated keys with Biscuit"
+spec = "docs/specs/d4-delegation.md#d41"
+depends_on = ["D3.2", "S1"]
+size = "M"
+done_when = [
+    "cargo test -p state auth::tests::a_delegated_key_may_deploy_within_its_space",
+    "cargo test -p state auth::tests::a_prefix_does_not_match_a_longer_segment",
+    "cargo test -p state auth::tests::an_attenuated_token_is_narrower",
+    "cargo test -p state auth::tests::host_ports_need_the_host_access_right",
+    "cargo test -p state auth::tests::expiry_is_judged_by_the_operation_clock",
+    "cargo test -p state auth::tests::an_operation_signed_by_another_key_than_the_holder_is_refused",
+    "cargo test -p state auth::tests::a_token_from_another_root_key_is_refused",
+    "cargo test -p state fold::tests::a_delegated_deploy_is_applied_and_a_foreign_one_is_invalid",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q7"
+
+[[task]]
+id = "D4.2"
+title = "orchester keys add mints a token and records the key"
+spec = "docs/specs/d4-delegation.md#d42"
+depends_on = ["D4.1", "D3.6"]
+size = "M"
+done_when = [
+    "cargo test -p orchester keys::tests::the_root_block_grants_what_the_flags_say",
+    "cargo test -p state fold::tests::register_key_needs_the_root_key",
+    "grep -q 'fn a_delegated_key_deploys_within_its_space_only()' crates/e2e/tests/keys.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q7, Q19"
+
+[[task]]
+id = "D4.3"
+title = "orchester keys list"
+spec = "docs/specs/d4-delegation.md#d43"
+depends_on = ["D4.2"]
+size = "S"
+done_when = [
+    "cargo test -p orchester keys::tests::render_lists_keys_sorted_by_name",
+    "grep -q 'fn keys_list_shows_an_added_key()' crates/e2e/tests/keys.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q19"
+
+[[task]]
+id = "D4.4"
+title = "orchester keys revoke with a keep list"
+spec = "docs/specs/d4-delegation.md#d44"
+depends_on = ["D4.3"]
+size = "M"
+done_when = [
+    "cargo test -p state fold::tests::a_revoked_key_cannot_sign_new_operations",
+    "cargo test -p state fold::tests::a_backdated_operation_of_a_revoked_key_is_invalid",
+    "cargo test -p state fold::tests::revocation_does_not_depend_on_order",
+    "grep -q 'fn a_revoked_key_can_no_longer_deploy()' crates/e2e/tests/keys.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q6"
+
+[[task]]
+id = "D4.5"
+title = "Root rotation statements and the current root key"
+spec = "docs/specs/d4-delegation.md#d45"
+depends_on = ["D3.3"]
+size = "M"
+done_when = [
+    "cargo test -p daemon rotation::tests::a_rotation_signed_by_both_keys_moves_the_root",
+    "cargo test -p daemon rotation::tests::a_rotation_without_the_new_keys_signature_is_ignored",
+    "cargo test -p daemon rotation::tests::a_rotation_from_a_retired_key_is_ignored",
+    "cargo test -p daemon rotation::tests::two_rotations_chain",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q6"
+
+[[task]]
+id = "D4.6"
+title = "Nodes follow the current root key"
+spec = "docs/specs/d4-delegation.md#d46"
+depends_on = ["D4.5", "D4.4"]
+size = "M"
+done_when = [
+    "cargo test -p daemon node_registry::tests::after_a_rotation_listed_nodes_stay_members_and_old_tokens_do_not_count",
+    "cargo test -p daemon node_registry::tests::admit_refuses_a_token_of_the_retired_key",
+    "cargo test -p state fold::tests::operations_of_a_retired_root_key_count_only_if_kept",
+    "cargo test -p testkit rotate_root_key_keeps_the_cluster_running",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q6"
+
+[[task]]
+id = "D4.7"
+title = "orchester root-key rotate"
+spec = "docs/specs/d4-delegation.md#d47"
+depends_on = ["D4.6"]
+size = "M"
+done_when = [
+    "grep -q 'fn after_root_rotation_only_the_new_key_signs()' crates/e2e/tests/rotation.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q6, Q19"
+
+[[task]]
+id = "D0.1"
+title = "Sessions and the orchester/client/0 protocol"
+spec = "docs/specs/d0-client.md#d01"
+depends_on = ["D4.6", "R6"]
+size = "M"
+done_when = [
+    "cargo test -p daemon client::tests::a_session_of_the_root_key_verifies",
+    "cargo test -p daemon client::tests::a_session_of_a_delegated_key_verifies_with_its_token",
+    "cargo test -p daemon client::tests::a_session_for_another_client_id_is_refused",
+    "cargo test -p daemon client::tests::an_expired_or_too_long_session_is_refused",
+    "cargo test -p daemon client::tests::a_stranger_without_a_session_gets_nothing",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q8"
+
+[[task]]
+id = "D0.2"
+title = "The CLI talks to nodes over iroh with --iroh"
+spec = "docs/specs/d0-client.md#d02"
+depends_on = ["D0.1"]
+size = "M"
+done_when = [
+    "cargo test -p orchester remote::tests::iroh_conflicts_with_local_and_via",
+    "cargo test -p testkit client_over_iroh_lists_nodes",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q8, Q19"
+
+[[task]]
+id = "D0.3"
+title = "Sign with a key file: --identity"
+spec = "docs/specs/d0-client.md#d03"
+depends_on = ["D0.2"]
+size = "M"
+done_when = [
+    "cargo test -p orchester root_key::tests::signs_with_an_identity_file",
+    "cargo test -p orchester root_key::tests::refuses_an_identity_file_others_can_read",
+    "grep -q 'fn a_ci_client_deploys_over_iroh_with_a_key_file()' crates/e2e/tests/client.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q8, Q19"
+
+[[task]]
+id = "D2.1"
+title = "Members are dialable by node id"
+spec = "docs/specs/d2-gossip.md#d21"
+depends_on = ["D3.3"]
+size = "S"
+done_when = [
+    "cargo test -p daemon peers::tests::a_member_is_dialable_by_id_after_refresh",
+    "cargo test -p daemon peers::tests::a_removed_node_is_not_added",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q1"
+
+[[task]]
+id = "D2.2"
+title = "The signed gossip envelope"
+spec = "docs/specs/d2-gossip.md#d22"
+depends_on = ["D2.1"]
+size = "S"
+done_when = [
+    "cargo test -p daemon gossip::envelope::tests::a_sealed_message_opens_and_names_its_sender",
+    "cargo test -p daemon gossip::envelope::tests::a_message_for_another_topic_does_not_open",
+    "cargo test -p daemon gossip::envelope::tests::a_stale_or_future_message_does_not_open",
+    "cargo test -p daemon gossip::envelope::tests::topic_ids_differ_between_clusters",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q9"
+
+[[task]]
+id = "D2.3"
+title = "Every node joins the six gossip topics"
+spec = "docs/specs/d2-gossip.md#d23"
+depends_on = ["D2.2"]
+size = "M"
+done_when = [
+    "cargo test -p daemon gossip::tests::a_message_from_a_member_reaches_the_other_node",
+    "cargo test -p daemon gossip::tests::a_message_from_a_non_member_is_dropped",
+    "cargo test -p daemon gossip::tests::a_message_on_one_topic_is_not_delivered_on_another",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q9"
+
+[[task]]
+id = "D2.4"
+title = "Announce new operations on orchester/ops"
+spec = "docs/specs/d2-gossip.md#d24"
+depends_on = ["D2.3"]
+size = "S"
+done_when = [
+    "cargo test -p daemon cluster_state::tests::an_announced_operation_is_fetched_from_the_announcer",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q9"
+
+[[task]]
+id = "D9.1"
+title = "Heartbeats and a liveness state machine"
+spec = "docs/specs/d9-health.md#d91"
+depends_on = ["D2.3"]
+size = "M"
+done_when = [
+    "cargo test -p daemon health::tests::a_silent_node_becomes_suspect_then_dead",
+    "cargo test -p daemon health::tests::a_dead_node_needs_two_heartbeats_to_be_alive_again",
+    "cargo test -p daemon health::tests::one_late_heartbeat_does_not_flap",
+    "cargo test -p daemon health::tests::a_new_member_starts_suspect",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q1, Q9"
+
+[[task]]
+id = "D9.2"
+title = "Majority"
+spec = "docs/specs/d9-health.md#d92"
+depends_on = ["D9.1"]
+size = "S"
+done_when = [
+    "cargo test -p daemon health::tests::majority_counts_self_and_needs_more_than_half",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q1"
+
+[[task]]
+id = "D9.3"
+title = "orchester nodes shows names and liveness"
+spec = "docs/specs/d9-health.md#d93"
+depends_on = ["D9.2"]
+size = "M"
+done_when = [
+    "cargo test -p orchester nodes::tests::render_shows_name_and_status",
+    "grep -q 'fn nodes_shows_a_stopped_node_as_dead()' crates/e2e/tests/cluster.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q10, Q19"
+
+[[task]]
+id = "S3"
+title = "Spike: containerd-client against containerd 2.x"
+spec = "docs/specs/d7-runtime.md#s3"
+depends_on = []
+size = "M"
+done_when = [
+    "test -s docs/specs/findings/S3.md",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q15"
+
+[[task]]
+id = "D7.1"
+title = "The helper skeleton: install, socket, peer check, version"
+spec = "docs/specs/d7-runtime.md#d71"
+depends_on = ["S3", "D9.3"]
+size = "M"
+done_when = [
+    "cargo test -p helper server::tests::answers_version_to_the_configured_uid",
+    "cargo test -p helper server::tests::refuses_a_peer_with_another_uid",
+    "cargo test -p helper protocol::tests::requests_survive_a_postcard_round_trip",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q14, Q19"
+
+[[task]]
+id = "D7.2"
+title = "e2e machines with containerd and a local registry"
+spec = "docs/specs/d7-runtime.md#d72"
+depends_on = ["D7.1"]
+size = "M"
+done_when = [
+    "grep -q 'fn helper_check_reaches_the_helper_on_a_joined_node()' crates/e2e/tests/runtime.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q15"
+
+[[task]]
+id = "D7.3"
+title = "Container requests: the helper builds the OCI spec"
+spec = "docs/specs/d7-runtime.md#d73"
+depends_on = ["D7.2"]
+size = "M"
+done_when = [
+    "cargo test -p helper oci::tests::the_spec_has_the_image_command_and_the_env",
+    "cargo test -p helper oci::tests::limits_become_cgroup_values",
+    "cargo test -p helper oci::tests::nothing_in_the_request_adds_a_mount_or_capability",
+    "cargo test -p helper containerd::tests::refuses_an_invalid_image_or_env_key",
+    "grep -q 'fn helper_check_runs_the_test_image()' crates/e2e/tests/runtime.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q14, Q15"
+
+[[task]]
+id = "D7.4"
+title = "The daemon runs containers through the helper"
+spec = "docs/specs/d7-runtime.md#d74"
+depends_on = ["D7.3"]
+size = "M"
+done_when = [
+    "cargo test -p daemon runtime::tests::helper_runtime_translates_calls",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q2, Q14"
+
+[[task]]
+id = "D8.1"
+title = "Rendezvous owners"
+spec = "docs/specs/d8-scheduler.md#d81"
+depends_on = ["D9.2"]
+size = "S"
+done_when = [
+    "cargo test -p daemon scheduler::owner::tests::the_owner_is_the_same_whatever_the_order_of_nodes",
+    "cargo test -p daemon scheduler::owner::tests::losing_a_node_moves_only_its_containers",
+    "cargo test -p daemon scheduler::owner::tests::no_alive_nodes_means_no_owner",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q1"
+
+[[task]]
+id = "D8.2"
+title = "Placement records"
+spec = "docs/specs/d8-scheduler.md#d82"
+depends_on = ["D8.1"]
+size = "M"
+done_when = [
+    "cargo test -p daemon placement::tests::the_highest_fencing_token_wins",
+    "cargo test -p daemon placement::tests::an_entry_whose_author_is_not_its_writer_is_ignored",
+    "cargo test -p daemon placement::tests::an_entry_of_a_non_member_is_ignored",
+    "cargo test -p daemon placement::tests::a_tie_is_broken_the_same_way_everywhere",
+    "cargo test -p daemon placement::tests::store_round_trips_through_the_document",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q11"
+
+[[task]]
+id = "D8.3"
+title = "Scoring"
+spec = "docs/specs/d8-scheduler.md#d83"
+depends_on = ["D8.1"]
+size = "S"
+done_when = [
+    "cargo test -p daemon scheduler::score::tests::prefers_the_node_with_more_free_resources",
+    "cargo test -p daemon scheduler::score::tests::never_places_two_replicas_on_one_node",
+    "cargo test -p daemon scheduler::score::tests::skips_nodes_without_enough_memory",
+    "cargo test -p daemon scheduler::score::tests::ties_are_broken_deterministically",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q2"
+
+[[task]]
+id = "D8.4"
+title = "The owner loop writes placements"
+spec = "docs/specs/d8-scheduler.md#d84"
+depends_on = ["D8.2", "D8.3"]
+size = "M"
+done_when = [
+    "cargo test -p daemon scheduler::owner::tests::the_owner_places_every_replica_of_a_new_deployment",
+    "cargo test -p daemon scheduler::owner::tests::a_non_owner_writes_nothing",
+    "cargo test -p daemon scheduler::owner::tests::a_placement_on_a_removed_node_is_replaced_with_a_higher_fencing_token",
+    "cargo test -p daemon scheduler::owner::tests::scaling_down_unplaces_the_extra_replicas",
+    "cargo test -p daemon scheduler::owner::tests::without_a_majority_the_owner_writes_nothing",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q11"
+
+[[task]]
+id = "D8.5"
+title = "The node runs what is placed on it"
+spec = "docs/specs/d8-scheduler.md#d85"
+depends_on = ["D8.4", "D7.4"]
+size = "M"
+done_when = [
+    "cargo test -p daemon reconciler::tests::starts_what_is_missing_and_stops_what_is_extra",
+    "cargo test -p daemon reconciler::tests::a_changed_spec_or_a_redeploy_restarts",
+    "cargo test -p daemon reconciler::tests::a_replica_that_moved_away_is_stopped",
+    "cargo test -p testkit a_deployed_container_starts_on_one_node",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q10, Q11"
+
+[[task]]
+id = "D8.6"
+title = "orchester ps, and the first container on a real node"
+spec = "docs/specs/d8-scheduler.md#d86"
+depends_on = ["D8.5"]
+size = "M"
+done_when = [
+    "cargo test -p orchester ps::tests::render_lists_containers_sorted_by_path_and_replica",
+    "grep -q 'fn a_deployed_container_runs_on_a_node()' crates/e2e/tests/scheduler.rs",
+    "grep -q 'fn replicas_spread_over_nodes()' crates/e2e/tests/scheduler.rs",
+    "grep -q 'fn undeploy_stops_the_containers()' crates/e2e/tests/scheduler.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q19"
+
+[[task]]
+id = "D8.7"
+title = "Pins"
+spec = "docs/specs/d8-scheduler.md#d87"
+depends_on = ["D8.6"]
+size = "M"
+done_when = [
+    "cargo test -p daemon scheduler::owner::tests::a_pinned_replica_goes_only_to_its_node",
+    "cargo test -p daemon scheduler::owner::tests::an_ambiguous_name_leaves_the_replica_unplaced",
+    "cargo test -p state fold::tests::set_and_clear_pin",
+    "grep -q 'fn pin_set_moves_a_container_to_the_named_node()' crates/e2e/tests/scheduler.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q10, Q11, Q19"
+
+[[task]]
+id = "D8.8"
+title = "Drain and cordon"
+spec = "docs/specs/d8-scheduler.md#d88"
+depends_on = ["D8.7"]
+size = "M"
+done_when = [
+    "cargo test -p daemon scheduler::owner::tests::a_draining_node_is_emptied_and_a_cordoned_one_keeps_its_replicas",
+    "grep -q 'fn drain_moves_containers_off_a_node()' crates/e2e/tests/scheduler.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q19"
+
+[[task]]
+id = "D8.9"
+title = "orchester logs"
+spec = "docs/specs/d8-scheduler.md#d89"
+depends_on = ["D8.6"]
+size = "S"
+done_when = [
+    "grep -q 'fn logs_show_the_output_of_a_container()' crates/e2e/tests/scheduler.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q19"
+
+[[task]]
+id = "D6.1"
+title = "Subnet claims"
+spec = "docs/specs/d6-network.md#d61"
+depends_on = ["D8.6"]
+size = "S"
+done_when = [
+    "cargo test -p daemon net::subnets::tests::the_earlier_claim_wins_a_collision",
+    "cargo test -p daemon net::subnets::tests::next_claim_skips_taken_subnets_and_is_stable_per_node",
+    "cargo test -p daemon net::subnets::tests::claims_of_non_members_are_ignored",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q13"
+
+[[task]]
+id = "D6.2"
+title = "Helper network requests"
+spec = "docs/specs/d6-network.md#d62"
+depends_on = ["D6.1"]
+size = "M"
+done_when = [
+    "cargo test -p helper net::tests::names_are_derived_from_the_id_and_fit_in_ifnamsiz",
+    "cargo test -p helper net::tests::refuses_addresses_outside_the_overlay",
+    "grep -q 'fn helper_creates_the_tun_device_for_the_daemon_user()' crates/e2e/tests/network.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q12, Q14"
+
+[[task]]
+id = "D6.3"
+title = "Packets travel between nodes over iroh"
+spec = "docs/specs/d6-network.md#d63"
+depends_on = ["D6.2"]
+size = "M"
+done_when = [
+    "cargo test -p daemon net::forward::tests::routes_by_subnet_and_drops_unknown_destinations",
+    "cargo test -p daemon net::forward::tests::a_packet_crosses_two_nodes",
+    "cargo test -p daemon net::forward::tests::a_spoofed_source_is_dropped",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q12"
+
+[[task]]
+id = "D6.4"
+title = "Containers get overlay addresses"
+spec = "docs/specs/d6-network.md#d64"
+depends_on = ["D6.3"]
+size = "M"
+done_when = [
+    "cargo test -p daemon reconciler::tests::addresses_are_unique_and_reused_after_stop",
+    "grep -q 'fn containers_on_two_nodes_reach_each_other()' crates/e2e/tests/network.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q12, Q13"
+
+[[task]]
+id = "D6.5"
+title = "Space isolation"
+spec = "docs/specs/d6-network.md#d65"
+depends_on = ["D6.4"]
+size = "M"
+done_when = [
+    "cargo test -p daemon net::isolation::tests::parents_children_and_the_same_space_are_related_siblings_are_not",
+    "cargo test -p daemon net::isolation::tests::allowed_sources_cover_other_nodes",
+    "grep -q 'fn a_container_reaches_its_parent_space_but_not_its_sibling()' crates/e2e/tests/network.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q14"
+
+[[task]]
+id = "D9.4"
+title = "Owners reschedule replicas of dead nodes"
+spec = "docs/specs/d9-health.md#d94"
+depends_on = ["D8.4"]
+size = "S"
+done_when = [
+    "cargo test -p daemon scheduler::owner::tests::a_replica_on_a_dead_node_moves",
+    "cargo test -p daemon scheduler::owner::tests::a_replica_on_a_suspect_node_stays",
+    "cargo test -p daemon scheduler::owner::tests::without_a_majority_nothing_moves",
+    "cargo test -p daemon scheduler::owner::tests::a_sticky_replica_waits_for_its_node",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q11"
+
+[[task]]
+id = "D9.5"
+title = "Self-healing end to end"
+spec = "docs/specs/d9-health.md#d95"
+depends_on = ["D9.4", "D8.6"]
+size = "M"
+done_when = [
+    "grep -q 'fn a_container_moves_when_its_node_stops()' crates/e2e/tests/healing.rs",
+    "grep -q 'fn a_returning_node_stops_its_moved_container()' crates/e2e/tests/healing.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q1"
+
+[[task]]
+id = "D9.6"
+title = "The minority side of a partition starts nothing"
+spec = "docs/specs/d9-health.md#d96"
+depends_on = ["D9.5"]
+size = "M"
+done_when = [
+    "grep -q 'fn the_minority_side_of_a_partition_starts_nothing()' crates/e2e/tests/healing.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q1"
+
+[[task]]
+id = "D10.1"
+title = "Secret operations and the fold"
+spec = "docs/specs/d10-secrets.md#d101"
+depends_on = ["D4.1"]
+size = "M"
+done_when = [
+    "cargo test -p state fold::tests::secrets_key_generations_must_count_up",
+    "cargo test -p state fold::tests::a_secret_of_an_unknown_generation_is_invalid",
+    "cargo test -p state fold::tests::a_cluster_wide_secret_needs_the_root_key",
+    "cargo test -p types secret_path::tests::parses_scope_and_name",
+    "cargo test -p types secret_path::tests::rejects_invalid_names",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q17"
+
+[[task]]
+id = "D10.2"
+title = "Nodes hold the secrets key"
+spec = "docs/specs/d10-secrets.md#d102"
+depends_on = ["D10.1", "D3.3"]
+size = "M"
+done_when = [
+    "cargo test -p daemon secrets::tests::a_node_unwraps_its_entry_in_the_signed_operation",
+    "cargo test -p daemon secrets::tests::a_wrap_that_decrypts_to_another_key_is_refused",
+    "cargo test -p daemon secrets::tests::a_joining_node_gets_the_key_from_a_member",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q17"
+
+[[task]]
+id = "D10.3"
+title = "orchester secrets set, list, delete"
+spec = "docs/specs/d10-secrets.md#d103"
+depends_on = ["D10.2", "D3.6"]
+size = "M"
+done_when = [
+    "cargo test -p orchester secrets::tests::the_value_is_encrypted_to_the_newest_recipient",
+    "grep -q 'fn secrets_set_then_list_shows_it_without_the_value()' crates/e2e/tests/secrets.rs",
+    "grep -q 'fn secrets_delete_removes_it()' crates/e2e/tests/secrets.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q17, Q19"
+
+[[task]]
+id = "D10.4"
+title = "Rotate the secrets key on node removal"
+spec = "docs/specs/d10-secrets.md#d104"
+depends_on = ["D10.3"]
+size = "S"
+done_when = [
+    "grep -q 'fn removing_a_node_with_rotation_starts_a_new_generation()' crates/e2e/tests/secrets.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q17, Q19"
+
+[[task]]
+id = "D13.1"
+title = "Resolve secret placeholders at container start"
+spec = "docs/specs/d13-placeholders.md#d131"
+depends_on = ["D10.3", "D8.6"]
+size = "M"
+done_when = [
+    "cargo test -p daemon placeholders::tests::a_placeholder_is_replaced_inside_other_text",
+    "cargo test -p daemon placeholders::tests::the_nearest_scope_wins",
+    "cargo test -p daemon placeholders::tests::a_sibling_scope_is_not_visible",
+    "cargo test -p daemon placeholders::tests::a_literal_placeholder_obeys_the_same_rules",
+    "cargo test -p daemon placeholders::tests::placeholders_inside_a_secret_value_stay_as_they_are",
+    "cargo test -p daemon placeholders::tests::an_escaped_placeholder_is_literal",
+    "cargo test -p daemon placeholders::tests::errors_never_contain_a_value",
+    "grep -q 'fn a_container_gets_its_secret_in_its_environment()' crates/e2e/tests/secrets.rs",
+    "grep -q 'fn a_container_cannot_read_a_sibling_spaces_secret()' crates/e2e/tests/secrets.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q2"
+
+[[task]]
+id = "D11.1"
+title = "DNS records from the cluster state"
+spec = "docs/specs/d11-dns.md#d111"
+depends_on = ["D6.4", "D2.3"]
+size = "S"
+done_when = [
+    "cargo test -p daemon dns::zone::tests::the_fqdn_reverses_the_space",
+    "cargo test -p daemon dns::zone::tests::stale_records_expire",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q16"
+
+[[task]]
+id = "D11.2"
+title = "A resolver on every node"
+spec = "docs/specs/d11-dns.md#d112"
+depends_on = ["D11.1", "D6.5", "D9.5"]
+size = "M"
+done_when = [
+    "cargo test -p daemon dns::server::tests::answers_a_name_in_the_same_space_and_hides_a_sibling",
+    "cargo test -p daemon dns::server::tests::forwards_other_names",
+    "grep -q 'fn a_container_resolves_a_service_in_its_parent_space()' crates/e2e/tests/dns.rs",
+    "grep -q 'fn a_container_cannot_resolve_a_sibling_space()' crates/e2e/tests/dns.rs",
+    "grep -q 'fn names_follow_a_moved_container()' crates/e2e/tests/dns.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q14, Q16"
+
+[[task]]
+id = "D12.1"
+title = "The upgrade operation"
+spec = "docs/specs/d12-upgrades.md#d121"
+depends_on = ["D3.2"]
+size = "S"
+done_when = [
+    "cargo test -p state fold::tests::an_upgrade_needs_the_root_key",
+    "cargo test -p state fold::tests::an_older_version_is_refused_unless_it_is_a_rollback",
+    "cargo test -p state fold::tests::a_rollback_must_name_an_earlier_upgrade",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q18"
+
+[[task]]
+id = "D12.2"
+title = "Upgrade binaries into the cluster's blob store"
+spec = "docs/specs/d12-upgrades.md#d122"
+depends_on = ["D12.1", "D3.6"]
+size = "M"
+done_when = [
+    "cargo test -p orchester cluster::tests::parses_binaries_as_target_and_path",
+    "grep -q 'fn upgrade_publishes_the_binary()' crates/e2e/tests/upgrade.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q18, Q19"
+
+[[task]]
+id = "D12.3"
+title = "Nodes upgrade one at a time"
+spec = "docs/specs/d12-upgrades.md#d123"
+depends_on = ["D12.2", "D9.2"]
+size = "M"
+done_when = [
+    "cargo test -p daemon upgrade::tests::waits_for_the_nodes_before_it",
+    "cargo test -p daemon upgrade::tests::refuses_a_downgrade_without_rollback",
+    "cargo test -p daemon upgrade::tests::a_corrupt_blob_is_not_installed",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q10, Q18"
+
+[[task]]
+id = "D12.4"
+title = "Self-check and rollback"
+spec = "docs/specs/d12-upgrades.md#d124"
+depends_on = ["D12.3"]
+size = "M"
+done_when = [
+    "cargo test -p daemon upgrade::tests::a_failed_start_restores_the_previous_binary",
+    "grep -q 'fn an_upgrade_rolls_through_all_nodes()' crates/e2e/tests/upgrade.rs",
+    "grep -q 'fn a_binary_that_fails_its_self_check_is_not_installed()' crates/e2e/tests/upgrade.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q18"
+
+[[task]]
+id = "D14.1"
+title = "PowerControl and Waker, with the magic packet"
+spec = "docs/specs/d14-power.md#d141"
+depends_on = ["D9.2"]
+size = "M"
+done_when = [
+    "cargo test -p daemon power::magic::tests::the_packet_is_six_ff_and_sixteen_macs",
+    "cargo test -p daemon power::magic::tests::picks_the_interface_on_the_targets_subnet",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q19"
+
+[[task]]
+id = "D14.2"
+title = "The power report"
+spec = "docs/specs/d14-power.md#d142"
+depends_on = ["D14.1"]
+size = "M"
+done_when = [
+    "cargo test -p daemon health::tests::an_asleep_node_is_not_suspect_until_a_wake_fails",
+    "cargo test -p daemon power::tests::prepare_for_sleep_writes_asleep_then_awake",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q10"
+
+[[task]]
+id = "D14.3"
+title = "cluster.rhai and orchester cluster apply"
+spec = "docs/specs/d14-power.md#d143"
+depends_on = ["D14.2", "D3.6"]
+size = "M"
+done_when = [
+    "cargo test -p compose a_cluster_file_defines_power_per_node",
+    "cargo test -p compose wake_hook_is_refused_in_the_cluster_file",
+    "cargo test -p compose defaults_are_disabled_thirty_minutes_suspend",
+    "grep -q 'fn cluster_apply_records_the_config()' crates/e2e/tests/power.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q19"
+
+[[task]]
+id = "D14.4"
+title = "Idle nodes suspend; one keeper per island stays awake"
+spec = "docs/specs/d14-power.md#d144"
+depends_on = ["D14.3", "D8.5"]
+size = "M"
+done_when = [
+    "cargo test -p daemon power::policy::tests::the_keeper_never_suspends",
+    "cargo test -p daemon power::policy::tests::a_node_alone_in_its_island_needs_a_wake_hook",
+    "cargo test -p daemon power::policy::tests::a_running_container_holds_the_node_by_default",
+    "cargo test -p daemon power::policy::tests::a_busy_only_container_lets_an_idle_node_sleep",
+    "cargo test -p daemon power::policy::tests::nobody_sleeps_while_the_keeper_is_unreachable",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q2"
+
+[[task]]
+id = "D14.5"
+title = "Waking nodes"
+spec = "docs/specs/d14-power.md#d145"
+depends_on = ["D14.4", "D11.2"]
+size = "M"
+done_when = [
+    "cargo test -p daemon power::tests::a_wake_request_is_sent_by_a_member_on_the_same_subnet",
+    "cargo test -p daemon power::tests::a_node_asleep_for_a_day_gets_a_check_wake",
+    "grep -q 'fn node_sleep_then_wake_with_the_fake()' crates/e2e/tests/power.rs",
+    "grep -q 'fn an_idle_node_suspends_and_the_keeper_stays_awake()' crates/e2e/tests/power.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q19"
