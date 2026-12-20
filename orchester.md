@@ -2,7 +2,7 @@
 
 > A peer-to-peer container orchestrator written in Rust. Opinionated, self-healing, and designed for sysadmins who want things to just work.
 
-This file is the single source of truth for orchester: what it is for, how it is designed, what is built, what is decided, what is still open, and how to work on it. When code and this file disagree, fix one of them in the same change.
+This file is the single source of truth for orchester's design: what it is for, how it is designed, what is built, what is decided and what is still open. It belongs to Felix. Work is broken down into phase specs under `docs/specs/` and tasks in `tasks/tasks.toml`; agents follow `docs/specs/README.md` and never edit this file. When an agent finds this file and the code disagree, it asks in `docs/questions.md`.
 
 **Status markers** used throughout:
 
@@ -657,7 +657,7 @@ Reviewed at commit `7836994`. Fixes are folded into the sections named; open tas
 
 ## 23. Roadmap
 
-Each phase needs its own design pass before implementation; this section is an outline in rough order.
+Each phase needs a supervised design pass that writes `docs/specs/<phase>.md` and adds its tasks to `tasks/tasks.toml` before an agent starts on it; this section is an outline in rough order. R1–R7, S1 and S2 are specified in `docs/specs/review-fixes.md`.
 
 ### Review tasks on existing code (do first, small)
 
@@ -769,4 +769,5 @@ Dev node N uses `.dev/nodeN` and iroh port 11203 + N. `scripts/dev-ssh` stands i
 - Wire enums (`ControlRequest`, `ControlResponse`, anything stored with postcard) only grow at the end. With postcard, never use `skip_serializing_if`.
 - Add crates with `cargo add` when a phase needs them, not ahead of time. Planned: `biscuit-auth` (D4), `boringtun` (D6), `tonic`, `prost`, `prost-build` (D7), `age` (D10), `zbus` (D14).
 - One branch per feature, forked from the previous one when they build on each other, so each is reviewed as a small diff.
-- Update this file in the same change as the code it describes.
+- Agents work one task per session from `tasks/tasks.toml`, following `docs/specs/README.md`: tests from `done_when` first, `just check` before every commit, an entry in `PROGRESS.md`, and questions in `docs/questions.md` instead of edits to this file or a spec.
+- After a phase is done, a supervised session updates this file's status markers and §2.
