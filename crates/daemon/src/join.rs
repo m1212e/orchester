@@ -294,13 +294,16 @@ mod tests {
     #[test]
     fn verify_join_accepts_a_token_signed_by_the_root_key() {
         let key = root_key();
-        let token = token(&key, &claims());
+        // One `claims()` value: a second call can land in the next second and
+        // carry another `expires_at`.
+        let claims = claims();
+        let token = token(&key, &claims);
 
         assert_eq!(
             token
                 .verify_join(key.public_key(), CLUSTER, node(1))
                 .unwrap(),
-            claims()
+            claims
         );
     }
 

@@ -27,13 +27,54 @@ A spike is a task whose output is knowledge, not code: its `done_when` is a find
 
 ## Session routine for an agent
 
-1. Read `CLAUDE.md`, the last entries of `PROGRESS.md`, `git log --oneline -20` and `tasks/tasks.toml`.
-2. Run `just check`. If it fails on `main`, fixing that is the task; log it.
-3. Pick the first task with `status = "todo"` whose `depends_on` are all `done`. Set it to `in_progress` and commit that.
-4. Read its spec section and the `orchester.md` sections it cites.
-5. Write the tests named in `done_when` first and watch them fail for the right reason.
-6. Implement until every `done_when` command passes. Do not change other tests to make them pass; never skip, ignore or delete a test.
-7. Set `status = "done"`, append to `PROGRESS.md`, commit with a message naming the task id, push the branch `task/<id>` and open a pull request into `main` on GitHub with auto-merge enabled. CI (`.github/workflows/ci.yml`) runs `just check` and `just e2e`; the PR merges itself when both are green. If CI fails, fix it on the same branch; never merge by hand or disable a check.
-8. If the spec is unclear or wrong: add a question to `docs/questions.md`, set the task to `blocked`, revert unfinished code, log it, and pick another task.
+Only one agent session runs at a time. Sessions run one after another, so a
+task's `in_progress` status, `tasks.toml` and `PROGRESS.md` never conflict
+between two open pull requests.
 
-Work on a branch `task/<id>` forked from the latest `main`. One task per session. Do not start a second task in the same session, and do not edit `orchester.md` or any spec.
+1. Read `CLAUDE.md`, the last entries of `PROGRESS.md`, `git log --oneline -20` and `tasks/tasks.toml`.
+2. **Open agent PRs first.** If a pull request titled `<id>: …` or `FIX: …` is still open, this session finishes it instead of starting a task: check out its branch, read its CI failure, fix it on that branch (see "When CI fails"). Never open a second agent PR next to an open one.
+3. **Red main.** Run `just check` on the latest `main`. If it fails, open a pull request titled `FIX: <what failed>` that fixes only that, with an entry in `PROGRESS.md`, and end the session.
+4. Pick the first task with `status = "todo"` whose `depends_on` are all `done`. If there is none, the queue is empty: end the session and say so; do not invent or split tasks. Set it to `in_progress` and commit that on the branch `task/<id>`, forked from the latest `main`.
+5. Read its spec section and the `orchester.md` sections it cites.
+6. Write the tests named in `done_when` first. Run `scripts/done-when <id> --red`: every named test must exist and fail for the right reason. Keep that output for the PR.
+7. Implement until `scripts/done-when <id>` passes. It runs every `done_when` command and fails if a named test did not run. Do not change other tests to make them pass; never skip, ignore or delete a test.
+8. Review your own diff before opening the PR (with `/code-review` where it is available). Fix every correctness finding with a test that fails first; list minor findings in the PR instead.
+9. Set `status = "done"`, append to `PROGRESS.md`, commit with a message naming the task id, push `task/<id>` and open a pull request into `main` titled `<id>: <title>`. The body holds the `--red` output, the rulings you made (see below) and anything the next session must know. Enable auto-merge. CI runs `check` (`just check`), `e2e` (`just e2e`) and `guard` (`scripts/guard-pr`, then `scripts/done-when <id>`); the PR merges itself when all three are green. Never merge by hand or disable a check.
+10. If the spec is unclear or wrong in a way the rules below do not let you decide: add a question to `docs/questions.md`, set the task to `blocked` with `blocked_by = "docs/questions.md Q<n>"`, revert unfinished code, log it, and open the PR with only those changes. Then the session ends.
+
+One task per session. Do not start a second task in the same session, and do not edit `orchester.md`, `CLAUDE.md`, `justfile`, `scripts/`, `.github/` or any spec except `docs/specs/findings/`. `scripts/guard-pr` fails the PR if you do.
+
+## What you decide yourself, and what you ask
+
+A spec cannot name everything. Decide these yourself, without asking:
+
+- Names, signatures and placement of private helpers, test helpers and test fixtures.
+- How a test builds its inputs, as long as it asserts what the spec says.
+- Error and log wording, except text the spec quotes, which is exact.
+- Small refactors inside the files the task touches that the change needs.
+- Adding a dev-dependency, or a feature of a crate already in `Cargo.toml`.
+- Which of two equivalent ways to write something, when the spec does not say.
+
+Write each such choice as a ruling in the PR body and in `PROGRESS.md`:
+`Ruling: <what you decided> — <why> — <what it costs if wrong>`.
+
+Stop and ask (step 10) when the step would:
+
+- change a wire format, a postcard or `redb` layout, or a wire enum other than appending at the end;
+- change security behaviour beyond what the spec says: what is accepted, refused, trusted or signed;
+- change the CLI surface (commands, flags, output that scripts read) beyond the spec;
+- add a runtime dependency the spec or `orchester.md` §26 does not name;
+- contradict `orchester.md`, the code, or another spec;
+- need a test outside `done_when` to be changed, or the spec's tests cannot be written as described.
+
+## When CI fails
+
+- Read the failing job's log and fix the cause on the same branch.
+- A failure in code the PR did not touch may be a flaky test: re-run the failed jobs once. If it passes, note the flaky test in `PROGRESS.md` and in the PR. If it fails again, treat it as real.
+- After three pushes that do not make CI green, stop: convert the PR to a draft, add a question to `docs/questions.md` with what you tried, and end the session. The next session's step 2 finds the draft and does not start new work; Felix decides.
+
+## Starting sessions
+
+Felix (or a scheduled trigger) starts each session in this repository with a prompt such as:
+"Work on orchester following docs/specs/README.md: one session routine, then stop."
+When the queue is empty, D0–D14 need a supervised design pass (`orchester.md` §23) before agents can continue.

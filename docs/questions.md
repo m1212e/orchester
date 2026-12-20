@@ -2,7 +2,7 @@
 
 When a spec is wrong, unclear or contradicts the code, an agent does not
 change the spec. It adds a question here, sets the task to "blocked" with
-`blocked_by = "docs/questions.md#<id>"`, and moves on to another task.
+`blocked_by = "docs/questions.md Q<n>"`, and ends the session.
 Felix answers below the question and updates the spec; then the task goes
 back to "todo".
 

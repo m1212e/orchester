@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Check that an agent's pull request keeps the rules in docs/specs/README.md.
+
+    scripts/guard-pr <base-sha> <head-sha> "<pull request title>"
+
+An agent PR is one whose title starts with a task id from tasks/tasks.toml
+("R2: …") or with "FIX:" (a fix for a red main). Any other PR passes
+untouched. For an agent PR this fails when it:
+
+- changes a file only Felix or a supervised session may change;
+- changes anything in tasks/tasks.toml but `status` / `blocked_by` of its own task;
+- has fewer tests, or more ignored tests, than its base;
+- marks its task done while scripts/done-when does not hold (run by CI), or
+  blocks it without a question in docs/questions.md.
+"""
+
+import os
+import re
+import subprocess
+import sys
+import tomllib
+
+PROTECTED = re.compile(
+    r"^(orchester\.md|CLAUDE\.md|justfile|\.github/|\.claude/|scripts/|docs/specs/(?!findings/))"
+)
+TEST_ATTR = re.compile(r"#\[(?:tokio::)?test\b")
+# e2e tests are ignored on purpose until `just e2e` runs them.
+IGNORE_ATTR = re.compile(r'#\[ignore(?! = "needs Docker)')
+
+
+def git(*args):
+    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+
+
+def tasks_at(sha):
+    return {t["id"]: t for t in tomllib.loads(git("show", f"{sha}:tasks/tasks.toml"))["task"]}
+
+
+def count_at(sha, pattern):
+    files = [f for f in git("ls-tree", "-r", "--name-only", sha, "crates").split() if f.endswith(".rs")]
+    return sum(len(pattern.findall(git("show", f"{sha}:{f}"))) for f in files)
+
+
+def main():
+    base, head, title = sys.argv[1:4]
+    base_tasks = tasks_at(base)
+    match = re.match(r"^([A-Z]+\d*):", title)
+    kind = match[1] if match else None
+    if kind != "FIX" and kind not in base_tasks:
+        print("Not an agent pull request; nothing to check.")
+        return
+
+    problems = []
+    changed = git("diff", "--name-only", f"{base}...{head}").split()
+
+    for path in changed:
+        if PROTECTED.match(path):
+            problems.append(f"changes {path}, which agents must not change")
+
+    head_tasks = tasks_at(head)
+    if set(head_tasks) != set(base_tasks):
+        problems.append("adds or removes tasks in tasks/tasks.toml")
+    for task_id, before in base_tasks.items():
+        after = head_tasks.get(task_id, {})
+        strip = lambda t: {k: v for k, v in t.items() if k not in ("status", "blocked_by")}
+        if strip(before) != strip(after):
+            problems.append(f"changes fields of {task_id} other than status and blocked_by")
+        elif task_id != kind and before != after:
+            problems.append(f"changes the status of {task_id}, which is not this PR's task")
+
+    tests_before, tests_after = count_at(base, TEST_ATTR), count_at(head, TEST_ATTR)
+    if tests_after < tests_before:
+        problems.append(f"has {tests_after} tests, its base {tests_before}: never delete a test")
+    ignored_before, ignored_after = count_at(base, IGNORE_ATTR), count_at(head, IGNORE_ATTR)
+    if ignored_after > ignored_before:
+        problems.append("ignores a test that its base runs: never skip or ignore a test")
+
+    if kind != "FIX":
+        status = head_tasks[kind]["status"]
+        if "PROGRESS.md" not in changed:
+            problems.append("has no entry in PROGRESS.md")
+        if status == "blocked":
+            if "docs/questions.md" not in changed:
+                problems.append(f"blocks {kind} without a question in docs/questions.md")
+        elif status != "done":
+            problems.append(f'leaves {kind} at status "{status}"; a PR sets it to "done" or "blocked"')
+
+    if problems:
+        print("This pull request breaks the agent rules (docs/specs/README.md):", file=sys.stderr)
+        for problem in problems:
+            print(f"- {problem}", file=sys.stderr)
+        sys.exit(1)
+    print(f"{kind}: agent rules hold.")
+    if kind != "FIX" and head_tasks[kind]["status"] == "done":
+        # Tell CI which task's done_when to run.
+        if "GITHUB_OUTPUT" in os.environ:
+            with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                out.write(f"done_task={kind}\n")
+
+
+if __name__ == "__main__":
+    main()

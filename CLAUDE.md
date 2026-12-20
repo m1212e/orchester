@@ -17,6 +17,7 @@ Peer-to-peer container orchestrator in Rust. Single binary — daemon + CLI. No 
 
 ```bash
 just check                           # fmt + clippy -D warnings + all tests; run before every commit
+scripts/done-when <id> [--red]       # a task's done_when; --red: its named tests exist and fail
 cargo test -p <crate> <test path>    # one test, e.g. cargo test -p daemon join::tests
 just e2e [filter]                    # end-to-end tests on Docker
 just up [N] / just down              # local dev cluster
@@ -25,7 +26,8 @@ cargo run -- <args>                  # run the CLI
 
 ## Rules
 
-- One task per session. Tests named in `done_when` first, and they must fail before you implement.
+- One task per session, one agent at a time. Tests named in `done_when` first; `scripts/done-when <id> --red` must show them failing before you implement.
+- Decide small things yourself and log them as rulings; ask only in the cases `docs/specs/README.md` lists.
 - Never skip, ignore, weaken or delete a test to get green.
 - Never change a wire enum except by appending a variant at the end.
-- Commit messages name the task id, e.g. `R2: refuse join tokens valid for more than 7 days`.
+- Commit messages and PR titles name the task id, e.g. `R2: refuse join tokens valid for more than 7 days`. CI's `guard` job (`scripts/guard-pr`) enforces these rules on such PRs.

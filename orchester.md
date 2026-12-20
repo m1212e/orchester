@@ -665,13 +665,14 @@ Each phase needs a supervised design pass that writes `docs/specs/<phase>.md` an
 - **R2** — Refuse join tokens valid for more than 7 days on the accepting node (`JoinToken::verify_join`), not only in the CLI.
 - **R3** — Join bootstrap: trust only the dialed peer (`NodeRegistry::open`), and after the first sync check it is the founder or holds a valid token before saving the registry id.
 - **R4** — Registry limits: entry size, entries per author, and ignore authors that are not member node ids except under `members/` and `removed-nodes/`.
-- **R5** — Cluster file: require `--cluster-file` to use `./cluster.toml`, or store the root key in the cluster file and refuse to sign for a mismatch.
+- **R5** — Cluster file: require `--cluster-file` to use `./cluster.toml`.
 - **R6** — A semaphore on the open join and removal protocols; a read timeout on the control socket.
 - **R7** — Rename the `config` crate (e.g. `orchester-config`): it shares its name with the `config` dependency, which breaks rustdoc's doctest step (`doctest = false` is the current workaround).
 
 ### Spikes (before the phase that needs them)
 
 - **S1** — Biscuit root block signed by ssh-agent (§7), before D4. Done when a test signs a Biscuit token through a real ssh-agent and `biscuit-auth` verifies it with the root public key.
+- **S2** — Can iroh-docs refuse or prune remote entries during sync (§8), before R4.
 
 ### Phases
 
@@ -773,5 +774,5 @@ Dev node N uses `.dev/nodeN` and iroh port 11203 + N. `scripts/dev-ssh` stands i
 - Wire enums (`ControlRequest`, `ControlResponse`, anything stored with postcard) only grow at the end. With postcard, never use `skip_serializing_if`.
 - Add crates with `cargo add` when a phase needs them, not ahead of time. Planned: `biscuit-auth` (D4), `boringtun` (D6), `tonic`, `prost`, `prost-build` (D7), `age` (D10), `zbus` (D14).
 - One branch per feature, forked from the previous one when they build on each other, so each is reviewed as a small diff.
-- Agents work one task per session from `tasks/tasks.toml`, following `docs/specs/README.md`: tests from `done_when` first, `just check` before every commit, an entry in `PROGRESS.md`, and questions in `docs/questions.md` instead of edits to this file or a spec.
+- Agents work one task per session, one session at a time, from `tasks/tasks.toml`, following `docs/specs/README.md`: tests from `done_when` first (`scripts/done-when <id> --red`), `just check` before every commit, an entry in `PROGRESS.md`, rulings for what they decide themselves, and questions in `docs/questions.md` instead of edits to this file or a spec. CI's `guard` job (`scripts/guard-pr`) enforces the rules on agent PRs; `check`, `e2e` and `guard` are the required checks on `main`.
 - After a phase is done, a supervised session updates this file's status markers and §2.
