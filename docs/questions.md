@@ -79,7 +79,7 @@ recommendation).
 
 - Context: §5 specifies a root-signed `Signed<SessionClaims>`. A CI runner should not hold the root key.
 - Recommendation: build D0 after D4. A session is `Session { claims: SessionClaims { cluster_id, client_id, expires_at }, token, signature }` (namespace `orchester-session`), signed by the root key or by a delegated key with its Biscuit token; sessions live at most 1 h. On `orchester/client/0` (open in the gate) the client sends the session on the first stream, then one `ControlRequest` / `ControlResponse` per stream, the same enums as the control socket. CLI: `--iroh` on every command that takes `--via`/`--local` (dial the nodes of the cluster file over iroh instead of SSH), and a global `--identity <file>` / `ORCHESTER_IDENTITY` (sign with an OpenSSH private key file instead of the agent).
-- Answer:
+- Answer: Recommendation accepted (Felix, 2026-12-20).
 
 ## Q9 — D2 — Gossip messages
 
