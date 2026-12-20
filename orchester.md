@@ -722,6 +722,10 @@ Prometheus metrics and OpenTelemetry traces; multi-cluster federation; a Rhai la
 
 ## 26. Development
 
+### Hosting
+
+The repository lives on GitHub at `github.com/m1212e/orchester` since 2026-12-20. It moved from Codeberg so agents can work unsupervised: one pull request per task, auto-merged once the required checks `check` and `e2e` of `.github/workflows/ci.yml` pass (GitHub Actions has Docker for the e2e tests). Codeberg's commit history was not carried over, because this repository uses SHA-256 object ids; the import commit names the Codeberg commit it copies.
+
 ### Workspace
 
 | Crate | Purpose |
