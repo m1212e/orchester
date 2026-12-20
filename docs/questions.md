@@ -138,7 +138,7 @@ recommendation).
 
 - Context: §12 decides one cluster secrets key wrapped to each node key, but not the encoding or who writes the wraps.
 - Recommendation: the key is an age X25519 identity. It is wrapped to each node with age's `ssh-ed25519` recipient built from the node id (node ids are Ed25519 keys), so nodes need no extra key. The admin's CLI generates it on the first `secrets set` and signs `SetSecretsKey { recipient, wrapped, generation }`. For nodes that join later, any member that holds the key writes `secrets-key/<node id>` (node-written); a node accepts a wrap only if it decrypts to a key whose recipient matches the signed operation. `node remove --rotate-secrets-key` signs a new generation wrapped only to the remaining members. The admin's machine never holds the key, so it cannot re-encrypt existing values: secrets set under the old generation stay readable by the nodes that have it (including the removed one) until the admin sets them again, and the command lists them. This matches §12 ("rotating the secret values themselves is the admin's call").
-- Answer:
+- Answer: Recommendation accepted (Felix, 2026-12-20): age X25519 key wrapped to node ids via age ssh-ed25519; members wrap for new nodes.
 
 ## Q18 — D12 — Upgrade binaries
 
