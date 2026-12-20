@@ -126,7 +126,7 @@ recommendation).
 
 - Context: §16 plans own bindings via `tonic` + `prost-build`. The containerd project publishes `containerd-client` (0.9, tonic 0.14), generated from its protobufs. The e2e machines have no container runtime today.
 - Recommendation: use `containerd-client` (a spike S3 confirms it against containerd 2.x first). e2e node machines get containerd and runc and run `privileged: true`; a `registry` service in the e2e compose file serves a tiny test image built from `scratch`, so tests never pull from the internet.
-- Answer:
+- Answer: Recommendation accepted (Felix, 2026-12-20): containerd-client crate after spike S3; privileged e2e nodes with containerd+runc and a local registry with a test image.
 
 ## Q16 — D11 — DNS zone and resolver
 
