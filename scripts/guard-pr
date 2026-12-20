@@ -4,7 +4,7 @@
     scripts/guard-pr <base-sha> <head-sha> "<pull request title>"
 
 An agent PR is one whose title starts with a task id from tasks/tasks.toml
-("R2: …") or with "FIX:" (a fix for a red main). Any other PR passes
+("R2: …", "D3.1: …") or with "FIX:" (a fix for a red main). Any other PR passes
 untouched. For an agent PR this fails when it:
 
 - changes a file only Felix or a supervised session may change;
@@ -44,7 +44,7 @@ def count_at(sha, pattern):
 def main():
     base, head, title = sys.argv[1:4]
     base_tasks = tasks_at(base)
-    match = re.match(r"^([A-Z]+\d*):", title)
+    match = re.match(r"^([A-Z]+\d*(?:\.\d+)?):", title)
     kind = match[1] if match else None
     if kind != "FIX" and kind not in base_tasks:
         print("Not an agent pull request; nothing to check.")
