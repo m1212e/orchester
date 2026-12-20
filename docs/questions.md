@@ -29,7 +29,7 @@ recommendation).
 
 - Context: `orchester.md` §23 lists D0–D14 "in rough order". Several phases need later ones: D0 sessions for CI should accept delegated keys (D4); placement owners (D8) need liveness from heartbeats (D9); self-healing (D9) needs placement (D8). D1 and D5 have no work left (D1's `orchester/peer/0` placeholder gets its first use in D8 `logs` forwarding only if needed, see `d8-scheduler.md`).
 - Recommendation: build in this order: D3 → D4 → D0 → D2 → D9 part 1 (heartbeats, liveness, majority) → D7 → D8 → D6 → D9 part 2 (self-healing) → D10 → D13 → D11 → D12 → D14. D1 and D5 get no tasks. `orchester.md` §23 would be updated to say so.
-- Answer:
+- Answer: Recommendation accepted (Felix, 2026-12-20).
 
 ## Q2 — scope — What is v1, and what is deferred?
 
