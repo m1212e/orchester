@@ -33,7 +33,7 @@ A spike is a task whose output is knowledge, not code: its `done_when` is a find
 4. Read its spec section and the `orchester.md` sections it cites.
 5. Write the tests named in `done_when` first and watch them fail for the right reason.
 6. Implement until every `done_when` command passes. Do not change other tests to make them pass; never skip, ignore or delete a test.
-7. Set `status = "done"`, append to `PROGRESS.md`, commit with a message naming the task id, push the branch `task/<id>` and open a pull request into `main`. CI runs `just check` and `just e2e`; the PR merges itself when CI is green. If CI fails, fix it on the same branch; never merge by hand or disable a check.
+7. Set `status = "done"`, append to `PROGRESS.md`, commit with a message naming the task id, push the branch `task/<id>` and open a pull request into `main` on GitHub with auto-merge enabled. CI (`.github/workflows/ci.yml`) runs `just check` and `just e2e`; the PR merges itself when both are green. If CI fails, fix it on the same branch; never merge by hand or disable a check.
 8. If the spec is unclear or wrong: add a question to `docs/questions.md`, set the task to `blocked`, revert unfinished code, log it, and pick another task.
 
 Work on a branch `task/<id>` forked from the latest `main`. One task per session. Do not start a second task in the same session, and do not edit `orchester.md` or any spec.
