@@ -29,6 +29,8 @@ D12  rolling upgrades                                      d12-upgrades.md
 D14  power management                                      d14-power.md
 ```
 
+After D14 come D15 (proxy), D16 (static volumes), D17 (live TUI) and D18 (dynamic, replicated volumes); each needs its own design pass first (Q2).
+
 D1 and D5 have no tasks: D1's remaining placeholder (`orchester/peer/0`) is
 left as it is, and D5 is covered because all state lives in the registry
 document (Q3), which joining nodes already sync.

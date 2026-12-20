@@ -37,7 +37,7 @@ recommendation).
 - Recommendation:
   - New phases after D14: **D15** proxy integration (Caddy admin API, Traefik HTTP provider, §11), **D16** static volumes (adds `host_path` to `VolumeSpec`, `HostAccess` only), **D17** live TUI data. Specs for these follow in a second design pass.
   - Deferred past v1: dynamic (replicated) volumes, the measured topology graph and islands (§9; v1 uses "same subnet" wherever §19 says "until islands exist"), automatic resource adjustment (§18; v1 applies `resources` as cgroup limits), learned scheduler weights and weight overrides in `compose.rhai` (v1 uses fixed weights), `keys.rhai` and `secrets.rhai`, the `ReadSecrets` capability, the podman runtime.
-- Answer:
+- Answer: (Felix, 2026-12-20) The recommendation, but dynamic (replicated) volumes are in v1 too, as their own phase after D16 (call it D18); it needs its own design pass. Everything else in the deferred list stays deferred.
 
 ## Q3 — D3 — Store operations in the node registry document?
 
