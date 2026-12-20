@@ -91,7 +91,7 @@ recommendation).
 
 - Context: `Pin::Node("node-4")` and `cluster.rhai` sections pin nodes "by name", but nodes have no names anywhere. Later phases need more node-written facts (WireGuard/overlay data, power state, version, running containers). `NodeRegistryEntry` is postcard, so it cannot grow fields.
 - Recommendation: each new fact is its own author-checked registry key, written by the node about itself like `nodes/<id>`: `names/<id>` (the machine's hostname, sent at every start), `net/<id>` (D6), `power/<id>` (D14), `version/<id>` (D12), `status/<id>` (running containers, D8). A name that two members report is ambiguous: a pin by that name is refused with a clear error. `orchester nodes` gets a `NAME` column.
-- Answer:
+- Answer: Recommendation accepted (Felix, 2026-12-20).
 
 ## Q11 — D8 — Placement records, and where `Pin::Auto` is locked
 
