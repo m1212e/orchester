@@ -61,7 +61,7 @@ recommendation).
 - Context: §7 says every object carries a version and an operation names the version it replaces (`supersedes`), but not what an object is or what happens on a mismatch.
 - Recommendation: objects are a deployment (keyed by its root space, the deployed directory's name), a pin (container path), a secret (secret path), a node's scheduling state (node id), the secrets key, the cluster config and the upgrade (singletons). An object's version is the hash of the operation that last changed it; `supersedes` is `None` to create. In `(clock, hash)` order, an operation whose `supersedes` is not the current version is a **conflict**: kept out of the fold and reported. The CLI reads the current version from a node before it signs, waits for the outcome and reports "changed by someone else, run again" on a conflict.
 - Update after Q3: versions are now per-object sequence numbers (`seq`), not `supersedes` hashes, so old versions can be pruned (see `roadmap.md` "Retention"). The question is whether that model and the conflict behaviour are right.
-- Answer:
+- Answer: Recommendation accepted with per-object sequence numbers (Felix, 2026-12-20).
 
 ## Q6 — D4 — Revocation and root key rotation: what stays valid?
 
