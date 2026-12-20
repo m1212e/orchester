@@ -132,7 +132,7 @@ recommendation).
 
 - Context: §14 shows `db`, `db.api`, `db.api.my-app` but no zone, and no resolver address or library.
 - Recommendation: zone `internal.` (reserved by ICANN for private use): `db.api.my-app.internal`. Each container's `resolv.conf` names its node's overlay address and the search list of its space and ancestors (`api.my-app.internal my-app.internal internal`). The resolver is `hickory-server` on port 53 of the node's overlay address (socket bound by the helper); names outside `internal.` go to the host's upstream resolvers. A container asking for a name in a sibling space gets NXDOMAIN.
-- Answer:
+- Answer: Recommendation accepted (Felix, 2026-12-20): zone internal., hickory-server on the node's overlay address, search list per space.
 
 ## Q17 — D10 — The cluster secrets key
 
