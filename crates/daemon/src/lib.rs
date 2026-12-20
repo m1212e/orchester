@@ -112,6 +112,12 @@ pub async fn run_until(
     gate.set_members(node_registry.clone());
 
     let removed = Arc::new(Notify::new());
+    let (removal_notices, received_removals) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(keep_received_removal(
+        node_registry.clone(),
+        received_removals,
+        removed.clone(),
+    ));
     tokio::spawn(watch_removals(
         node_registry.clone(),
         gate.clone(),
@@ -154,7 +160,7 @@ pub async fn run_until(
                 root_key,
                 cluster_id,
                 own_id,
-                removed: removed.clone(),
+                removed: removal_notices,
             },
         )
         .accept(ALPN, PeerProtocol)
@@ -221,6 +227,23 @@ async fn watch_removals(
             Err(e) => tracing::warn!(%node_id, error = %e, "could not check a removal"),
         }
     }
+}
+
+/// Keeps this node's removal when another node delivers it, so the daemon
+/// refuses to start again even before the registry has synced the removal,
+/// then reports that this node was removed.
+async fn keep_received_removal(
+    registry: NodeRegistry,
+    mut received: tokio::sync::mpsc::Receiver<removal::NodeRemoval>,
+    removed: Arc<Notify>,
+) {
+    let Some(removal) = received.recv().await else {
+        return;
+    };
+    if let Err(e) = registry.remove(&removal).await {
+        tracing::warn!(error = %e, "could not keep this node's removal");
+    }
+    removed.notify_one();
 }
 
 /// Tells a removed node that it was removed, so it stops.

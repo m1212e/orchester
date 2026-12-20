@@ -7,9 +7,8 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr};
 use serde::{Deserialize, Serialize};
 use ssh_key::PublicKey;
-use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::mpsc;
 
 use crate::cluster_id::ClusterId;
 use crate::signed::{Claims, Signed};
@@ -70,26 +69,28 @@ pub(crate) struct RemovalNotices {
     pub(crate) root_key: PublicKey,
     pub(crate) cluster_id: ClusterId,
     pub(crate) own_id: iroh::PublicKey,
-    /// Notified once this node was removed.
-    pub(crate) removed: Arc<Notify>,
+    /// Gets this node's removal once another node delivered it, so the
+    /// daemon can keep it before it stops.
+    pub(crate) removed: mpsc::Sender<NodeRemoval>,
 }
 
 impl RemovalNotices {
-    async fn receive(&self, connection: &Connection) -> anyhow::Result<()> {
+    async fn receive(&self, connection: &Connection) -> anyhow::Result<NodeRemoval> {
         let mut recv = connection.accept_uni().await?;
         let removal = NodeRemoval::from_bytes(&recv.read_to_end(MAX_REMOVAL_BYTES).await?)?;
         let removed = removal.verify_for(&self.root_key, self.cluster_id)?;
         anyhow::ensure!(removed == self.own_id, "the removal is for another node");
-        Ok(())
+        Ok(removal)
     }
 }
 
 impl ProtocolHandler for RemovalNotices {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         match tokio::time::timeout(TIMEOUT, self.receive(&connection)).await {
-            Ok(Ok(())) => {
+            Ok(Ok(removal)) => {
                 tracing::warn!(from = %connection.remote_id(), "told that this node was removed");
-                self.removed.notify_one();
+                // A full channel already holds this node's removal.
+                let _ = self.removed.try_send(removal);
             }
             Ok(Err(e)) => {
                 tracing::debug!(from = %connection.remote_id(), error = %e, "ignoring removal notice")
@@ -171,12 +172,12 @@ mod tests {
     /// it took it as its own removal.
     async fn deliver(key: &PrivateKey, removal_of: Option<iroh::PublicKey>) -> bool {
         let receiving = endpoint().await;
-        let removed = Arc::new(Notify::new());
+        let (removed, mut received) = mpsc::channel(1);
         let notices = RemovalNotices {
             root_key: key.public_key().clone(),
             cluster_id: CLUSTER,
             own_id: receiving.id(),
-            removed: removed.clone(),
+            removed,
         };
         let router = Router::builder(receiving).accept(ALPN, notices).spawn();
 
@@ -186,9 +187,13 @@ mod tests {
             .await
             .unwrap();
 
-        tokio::time::timeout(Duration::from_millis(500), removed.notified())
-            .await
-            .is_ok()
+        match tokio::time::timeout(Duration::from_millis(500), received.recv()).await {
+            Ok(Some(received)) => {
+                assert_eq!(received, removal, "it keeps the removal it was sent");
+                true
+            }
+            _ => false,
+        }
     }
 
     #[tokio::test]
@@ -207,12 +212,12 @@ mod tests {
     async fn a_node_ignores_a_removal_not_signed_by_its_root_key() {
         let receiving_key = root_key();
         let receiving = endpoint().await;
-        let removed = Arc::new(Notify::new());
+        let (removed, mut received) = mpsc::channel(1);
         let notices = RemovalNotices {
             root_key: receiving_key.public_key().clone(),
             cluster_id: CLUSTER,
             own_id: receiving.id(),
-            removed: removed.clone(),
+            removed,
         };
         let router = Router::builder(receiving).accept(ALPN, notices).spawn();
 
@@ -224,7 +229,7 @@ mod tests {
             .await
             .unwrap();
 
-        let notified = tokio::time::timeout(Duration::from_millis(500), removed.notified()).await;
-        assert!(notified.is_err());
+        let received = tokio::time::timeout(Duration::from_millis(500), received.recv()).await;
+        assert!(received.is_err());
     }
 }
