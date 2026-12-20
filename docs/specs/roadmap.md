@@ -16,7 +16,7 @@ R1–R7, S1, S2      review fixes and spikes (review-fixes.md)
 D3   cluster state: signed operations, fold, deploy        d3-state.md
 D4   delegated keys, revocation, root rotation             d4-delegation.md   (needs S1)
 D0   management without SSH                                d0-client.md
-D2   gossip topics and peer addresses                      d2-gossip.md
+D2   gossip topics, peer addresses, gateway relays (S4)    d2-gossip.md
 D9a  heartbeats, liveness, majority                        d9-health.md
 D7   privileged helper, containerd runtime                 d7-runtime.md      (spike S3 first)
 D8   placement and running containers                      d8-scheduler.md

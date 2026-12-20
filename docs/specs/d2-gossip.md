@@ -92,3 +92,40 @@ Steps:
 Tests (write first):
 
 - `cluster_state::tests::an_announced_operation_is_fetched_from_the_announcer` — two nodes whose docs are not syncing (no `start_sync` between them); A submits; B, which only gets the announcement, has the operation in its snapshot within 10 s.
+
+---
+
+## S4
+
+**Spike: island gateways as iroh relays.**
+
+Every island (until islands exist: nodes that share a subnet, see Q2) keeps
+at least one member that is reachable from outside (§19 keeper, Felix
+2026-12-20). That member can be the relay of the cluster, so no third-party
+relay (n0) and no extra server is needed.
+
+Questions to answer in `docs/specs/findings/S4.md`:
+
+1. Can a node run `iroh-relay`'s server (feature `server`) inside the daemon process next to its endpoint, on the same or a second port? Which version matches `iroh` 1.0.3?
+2. How does an iroh client verify a relay's TLS certificate when the relay has no domain? Options to test: a self-signed certificate whose fingerprint the relay node publishes in its registry report and clients pin (custom `rustls` verifier through the endpoint builder's relay/TLS settings); the relay's iroh node key; plain HTTP plus iroh's own end-to-end encryption (relayed traffic is encrypted end to end anyway, but the relay connection itself must not be hijackable). Say which works with the public API.
+3. With a `RelayMap` made only of member relays and `--n0-services false`: do two nodes behind different NATs (Docker networks with masquerading) establish a connection, hole-punch to a direct path when possible, and fall back to relayed traffic when not?
+4. What does a relay cost on the gateway (CPU, memory) for 10 MB/s relayed?
+
+Proof: scratch crate `spikes/s4/` and a Docker compose setup with two NATed networks and one public one; paste commands and output.
+
+---
+
+## D2.5
+
+**Gateways relay for the cluster.** (After S4; steps follow its findings.)
+
+Steps:
+
+1. A member whose reported addresses include a public one (or `relay = true` in its `config.toml`, for setups where that is not visible) runs the embedded relay and reports it in a new node report `relay/<id>` (`RelayReport { node_id, url, cert_fingerprint /* per S4 */ }`, author-checked).
+2. Every node builds its `RelayMap` from the members' relay reports (all of them; iroh picks the closest) and updates it when they change; the certificate check follows S4.
+3. With at least one member relay, `--n0-services` defaults to false; without any, the daemon logs once "No member can relay; nodes behind NAT can only reach members they have a direct path to. Set relay = true on a reachable node or pass --n0-services true." (The flag stays and wins when given.)
+
+Tests (write first; names may be refined by the S4 findings in a supervised pass):
+
+- `relay::tests::the_relay_map_lists_member_relays_only`.
+- e2e `crates/e2e/tests/relay.rs` `two_nodes_behind_nat_connect_through_a_member_relay` — compose networks with NAT for node2 and node3, node1 public; node2 and node3 list each other and sync with `--n0-services false`.

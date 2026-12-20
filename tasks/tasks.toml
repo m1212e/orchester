@@ -494,6 +494,34 @@ status = "blocked"
 blocked_by = "docs/questions.md Q9"
 
 [[task]]
+id = "S4"
+title = "Spike: island gateways as iroh relays"
+spec = "docs/specs/d2-gossip.md#s4"
+depends_on = ["D2.1"]
+size = "M"
+done_when = [
+    "test -s docs/specs/findings/S4.md",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q1"
+
+[[task]]
+id = "D2.5"
+title = "Gateways relay for the cluster"
+spec = "docs/specs/d2-gossip.md#d25"
+depends_on = ["S4", "D2.3"]
+size = "M"
+# A supervised pass checks the steps and test names against the S4 findings.
+done_when = [
+    "cargo test -p daemon relay::tests::the_relay_map_lists_member_relays_only",
+    "grep -q 'fn two_nodes_behind_nat_connect_through_a_member_relay()' crates/e2e/tests/relay.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "Needs the S4 findings and a supervised check of the spec"
+
+[[task]]
 id = "D9.1"
 title = "Heartbeats and a liveness state machine"
 spec = "docs/specs/d9-health.md#d91"
@@ -863,6 +891,20 @@ done_when = [
 ]
 status = "blocked"
 blocked_by = "docs/questions.md Q19"
+
+[[task]]
+id = "D6.8"
+title = "Overlay packets through a member when two nodes have no path"
+spec = "docs/specs/d6-network.md#d68"
+depends_on = ["D6.7", "D2.5"]
+size = "M"
+done_when = [
+    "cargo test -p daemon net::forward::tests::next_hop_prefers_the_destination_then_a_shared_member",
+    "cargo test -p daemon net::forward::tests::a_forwarded_packet_is_not_forwarded_again",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q13"
 
 [[task]]
 id = "D9.4"

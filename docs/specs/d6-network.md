@@ -157,3 +157,24 @@ Tests (write first):
 - `net::path::tests::a_new_peer_waits_before_switching`.
 - `net::path::tests::heavy_relayed_traffic_warns_and_direct_traffic_does_not`.
 - e2e `crates/e2e/tests/network.rs` `blocked_udp_falls_back_to_iroh` — 2 nodes; drop UDP port 51820 between them (`iptables -A INPUT -p udp --dport 51820 -j DROP` on node2, helper `Cluster::exec`); containers on both still reach each other, and `nodes` shows `iroh` for the pair; after removing the rule, the pair moves to `wireguard`.
+
+---
+
+## D6.8
+
+**Overlay packets through a member when two nodes have no path at all.**
+
+If the iroh connection between A and B fails (no direct path and no relay
+reaches both), A forwards overlay packets for B's subnet to a member that
+reaches both (an island gateway, D2.5), which passes them on. This is the
+last fallback; D6.7's relay warning covers it too.
+
+Steps:
+
+1. Pure `net::forward::next_hop(dst_node, reachable: &BTreeMap<PublicKey, BTreeSet<PublicKey>>, own) -> Option<PublicKey>`: B itself if reachable, else the member with the highest rendezvous hash among those that report reaching B. Nodes gossip their reachable set on `Topic::Topology` as `TopologyMessage::Reachable { peers: Vec<[u8; 32]> }` (appended) every 10 s.
+2. A forwarding node accepts packets whose destination is another member's subnet and whose source is the sending peer's subnet, and sends them on; it never forwards a packet back to where it came from (no loops), and a packet is forwarded at most once (a 1-byte hop marker in front of the datagram payload).
+
+Tests (write first):
+
+- `net::forward::tests::next_hop_prefers_the_destination_then_a_shared_member`.
+- `net::forward::tests::a_forwarded_packet_is_not_forwarded_again`.
