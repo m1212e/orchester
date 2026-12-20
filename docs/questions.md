@@ -164,4 +164,4 @@ recommendation).
 
 - Context: D3 is the first phase that stores `ContainerSpec` with postcard (inside signed operations, kept forever). Postcard cannot add fields later without a schema version and a compatibility path. Later phases need fields the spec does not have: §19's `power` (`AwakeWhen`), a host path for static volumes (§15, Q2's D16), and an explicit command (most images need one, and the e2e tests do).
 - Recommendation: add them in D3.1, before anything is stored: `ContainerSpec::command: Option<Vec<String>>`, `ContainerSpec::power: Option<AwakeWhen>`, `VolumeSpec::host_path: Option<String>`, all optional in Rhai. Unused fields are ignored until their phase.
-- Answer:
+- Answer: Recommendation accepted (Felix, 2026-12-20): add the three optional fields in D3.1.

@@ -4,10 +4,11 @@ The phase specs `d*.md` turn `orchester.md` §23 into tasks. This file holds
 what they share: the order, the types and modules several phases build on,
 and conventions. Read it before any D task.
 
-Every D task is `blocked` until Felix answers the design questions in
-`docs/questions.md` (Q1–Q20) that it names. The specs are written with the
-recommended answer to each question; if an answer differs, a supervised
-session rewrites the affected sections before the tasks become `todo`.
+Felix answered every design question in `docs/questions.md` (Q1–Q20) on
+2026-12-20, and the specs follow those answers. Some answers change decisions
+in `orchester.md` (§6/§7 keep lists, §13, §17 WireGuard, §20 upgrade rights,
+§23 order and phases D15–D18). Until a supervised session updates
+`orchester.md`, the answers and these specs win where the two disagree.
 
 ## Order (Q1)
 

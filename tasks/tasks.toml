@@ -148,8 +148,7 @@ done_when = [
     "! test -e crates/types/src/operation.rs",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q3, Q4, Q20"
+status = "todo"
 
 [[task]]
 id = "D3.2"
@@ -169,8 +168,7 @@ done_when = [
     "cargo test -p state fold::tests::an_entry_under_the_wrong_hash_is_invalid",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q5"
+status = "todo"
 
 [[task]]
 id = "D3.3"
@@ -186,8 +184,7 @@ done_when = [
     "cargo test -p daemon cluster_state::tests::the_state_document_is_the_one_the_founder_named",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q3"
+status = "todo"
 
 [[task]]
 id = "D3.4"
@@ -201,8 +198,7 @@ done_when = [
     "cargo test -p testkit an_operation_submitted_to_one_node_is_applied_on_all",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q19"
+status = "todo"
 
 [[task]]
 id = "D3.5"
@@ -218,8 +214,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q19"
+status = "todo"
 
 [[task]]
 id = "D3.6"
@@ -234,8 +229,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q19"
+status = "todo"
 
 [[task]]
 id = "D3.7"
@@ -252,8 +246,7 @@ done_when = [
     "cargo test -p daemon cluster_state::tests::a_node_deletes_its_own_pruned_entries",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q5"
+status = "todo"
 
 [[task]]
 id = "D4.1"
@@ -272,8 +265,7 @@ done_when = [
     "cargo test -p state fold::tests::a_delegated_deploy_is_applied_and_a_foreign_one_is_invalid",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q7"
+status = "todo"
 
 [[task]]
 id = "D4.2"
@@ -288,8 +280,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q7, Q19"
+status = "todo"
 
 [[task]]
 id = "D4.3"
@@ -303,8 +294,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q19"
+status = "todo"
 
 [[task]]
 id = "D4.4"
@@ -320,8 +310,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q6"
+status = "todo"
 
 [[task]]
 id = "D4.5"
@@ -336,8 +325,7 @@ done_when = [
     "cargo test -p daemon rotation::tests::two_rotations_chain",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q6"
+status = "todo"
 
 [[task]]
 id = "D4.6"
@@ -352,8 +340,7 @@ done_when = [
     "cargo test -p testkit rotate_root_key_keeps_the_cluster_running",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q6"
+status = "todo"
 
 [[task]]
 id = "D4.7"
@@ -366,8 +353,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q6, Q19"
+status = "todo"
 
 [[task]]
 id = "D4.8"
@@ -383,8 +369,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q19"
+status = "todo"
 
 [[task]]
 id = "D0.1"
@@ -400,8 +385,7 @@ done_when = [
     "cargo test -p daemon client::tests::a_stranger_without_a_session_gets_nothing",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q8"
+status = "todo"
 
 [[task]]
 id = "D0.2"
@@ -414,8 +398,7 @@ done_when = [
     "cargo test -p testkit client_over_iroh_lists_nodes",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q8, Q19"
+status = "todo"
 
 [[task]]
 id = "D0.3"
@@ -430,8 +413,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q8, Q19"
+status = "todo"
 
 [[task]]
 id = "D2.1"
@@ -445,8 +427,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q1"
+status = "todo"
 
 [[task]]
 id = "D2.2"
@@ -461,8 +442,7 @@ done_when = [
     "cargo test -p daemon gossip::envelope::tests::topic_ids_differ_between_clusters",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q9"
+status = "todo"
 
 [[task]]
 id = "D2.3"
@@ -477,8 +457,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q9"
+status = "todo"
 
 [[task]]
 id = "D2.4"
@@ -490,8 +469,7 @@ done_when = [
     "cargo test -p daemon cluster_state::tests::an_announced_operation_is_fetched_from_the_announcer",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q9"
+status = "todo"
 
 [[task]]
 id = "S4"
@@ -502,8 +480,7 @@ size = "M"
 done_when = [
     "test -s docs/specs/findings/S4.md",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q1"
+status = "todo"
 
 [[task]]
 id = "D2.5"
@@ -534,8 +511,7 @@ done_when = [
     "cargo test -p daemon health::tests::a_new_member_starts_suspect",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q1, Q9"
+status = "todo"
 
 [[task]]
 id = "D9.2"
@@ -547,8 +523,7 @@ done_when = [
     "cargo test -p daemon health::tests::majority_counts_self_and_needs_more_than_half",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q1"
+status = "todo"
 
 [[task]]
 id = "D9.3"
@@ -562,8 +537,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q10, Q19"
+status = "todo"
 
 [[task]]
 id = "S3"
@@ -574,8 +548,7 @@ size = "M"
 done_when = [
     "test -s docs/specs/findings/S3.md",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q15"
+status = "todo"
 
 [[task]]
 id = "D7.1"
@@ -589,8 +562,7 @@ done_when = [
     "cargo test -p helper protocol::tests::requests_survive_a_postcard_round_trip",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q14, Q19"
+status = "todo"
 
 [[task]]
 id = "D7.2"
@@ -603,8 +575,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q15"
+status = "todo"
 
 [[task]]
 id = "D7.3"
@@ -621,8 +592,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q14, Q15"
+status = "todo"
 
 [[task]]
 id = "D7.4"
@@ -634,8 +604,7 @@ done_when = [
     "cargo test -p daemon runtime::tests::helper_runtime_translates_calls",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q2, Q14"
+status = "todo"
 
 [[task]]
 id = "D8.1"
@@ -649,8 +618,7 @@ done_when = [
     "cargo test -p daemon scheduler::owner::tests::no_alive_nodes_means_no_owner",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q1"
+status = "todo"
 
 [[task]]
 id = "D8.2"
@@ -666,8 +634,7 @@ done_when = [
     "cargo test -p daemon placement::tests::store_round_trips_through_the_document",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q11"
+status = "todo"
 
 [[task]]
 id = "D8.3"
@@ -682,8 +649,7 @@ done_when = [
     "cargo test -p daemon scheduler::score::tests::ties_are_broken_deterministically",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q2"
+status = "todo"
 
 [[task]]
 id = "D8.4"
@@ -699,8 +665,7 @@ done_when = [
     "cargo test -p daemon scheduler::owner::tests::without_a_majority_the_owner_writes_nothing",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q11"
+status = "todo"
 
 [[task]]
 id = "D8.5"
@@ -715,8 +680,7 @@ done_when = [
     "cargo test -p testkit a_deployed_container_starts_on_one_node",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q10, Q11"
+status = "todo"
 
 [[task]]
 id = "D8.6"
@@ -732,8 +696,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q19"
+status = "todo"
 
 [[task]]
 id = "D8.7"
@@ -749,8 +712,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q10, Q11, Q19"
+status = "todo"
 
 [[task]]
 id = "D8.8"
@@ -764,8 +726,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q19"
+status = "todo"
 
 [[task]]
 id = "D8.9"
@@ -778,8 +739,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q19"
+status = "todo"
 
 [[task]]
 id = "D6.1"
@@ -793,8 +753,7 @@ done_when = [
     "cargo test -p daemon net::subnets::tests::claims_of_non_members_are_ignored",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q13"
+status = "todo"
 
 [[task]]
 id = "D6.2"
@@ -809,8 +768,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q14"
+status = "todo"
 
 [[task]]
 id = "D6.3"
@@ -824,8 +782,7 @@ done_when = [
     "cargo test -p daemon net::forward::tests::a_spoofed_source_is_dropped",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q13"
+status = "todo"
 
 [[task]]
 id = "D6.4"
@@ -839,8 +796,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q13"
+status = "todo"
 
 [[task]]
 id = "D6.5"
@@ -855,8 +811,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q14"
+status = "todo"
 
 [[task]]
 id = "D6.6"
@@ -871,8 +826,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q13, Q14"
+status = "todo"
 
 [[task]]
 id = "D6.7"
@@ -889,8 +843,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q19"
+status = "todo"
 
 [[task]]
 id = "D6.8"
@@ -903,8 +856,7 @@ done_when = [
     "cargo test -p daemon net::forward::tests::a_forwarded_packet_is_not_forwarded_again",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q13"
+status = "todo"
 
 [[task]]
 id = "D6.9"
@@ -921,8 +873,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q14"
+status = "todo"
 
 [[task]]
 id = "D9.4"
@@ -937,8 +888,7 @@ done_when = [
     "cargo test -p daemon scheduler::owner::tests::a_sticky_replica_waits_for_its_node",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q11"
+status = "todo"
 
 [[task]]
 id = "D9.5"
@@ -952,8 +902,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q1"
+status = "todo"
 
 [[task]]
 id = "D9.6"
@@ -966,8 +915,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q1"
+status = "todo"
 
 [[task]]
 id = "D10.1"
@@ -983,8 +931,7 @@ done_when = [
     "cargo test -p types secret_path::tests::rejects_invalid_names",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q17"
+status = "todo"
 
 [[task]]
 id = "D10.2"
@@ -998,8 +945,7 @@ done_when = [
     "cargo test -p daemon secrets::tests::a_joining_node_gets_the_key_from_a_member",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q17"
+status = "todo"
 
 [[task]]
 id = "D10.3"
@@ -1014,8 +960,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q17, Q19"
+status = "todo"
 
 [[task]]
 id = "D10.4"
@@ -1028,8 +973,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q17, Q19"
+status = "todo"
 
 [[task]]
 id = "D13.1"
@@ -1050,8 +994,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q2"
+status = "todo"
 
 [[task]]
 id = "D11.1"
@@ -1064,8 +1007,7 @@ done_when = [
     "cargo test -p daemon dns::zone::tests::stale_records_expire",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q16"
+status = "todo"
 
 [[task]]
 id = "D11.2"
@@ -1082,8 +1024,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q14, Q16"
+status = "todo"
 
 [[task]]
 id = "D12.1"
@@ -1097,8 +1038,7 @@ done_when = [
     "cargo test -p state fold::tests::a_rollback_must_name_an_earlier_upgrade",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q18"
+status = "todo"
 
 [[task]]
 id = "D12.2"
@@ -1112,8 +1052,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q18, Q19"
+status = "todo"
 
 [[task]]
 id = "D12.3"
@@ -1127,8 +1066,7 @@ done_when = [
     "cargo test -p daemon upgrade::tests::a_corrupt_blob_is_not_installed",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q10, Q18"
+status = "todo"
 
 [[task]]
 id = "D12.4"
@@ -1143,8 +1081,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q18"
+status = "todo"
 
 [[task]]
 id = "D14.1"
@@ -1157,8 +1094,7 @@ done_when = [
     "cargo test -p daemon power::magic::tests::picks_the_interface_on_the_targets_subnet",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q19"
+status = "todo"
 
 [[task]]
 id = "D14.2"
@@ -1171,8 +1107,7 @@ done_when = [
     "cargo test -p daemon power::tests::prepare_for_sleep_writes_asleep_then_awake",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q10"
+status = "todo"
 
 [[task]]
 id = "D14.3"
@@ -1188,8 +1123,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q19"
+status = "todo"
 
 [[task]]
 id = "D14.4"
@@ -1205,8 +1139,7 @@ done_when = [
     "cargo test -p daemon power::policy::tests::nobody_sleeps_while_the_keeper_is_unreachable",
     "just check",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q2"
+status = "todo"
 
 [[task]]
 id = "D14.5"
@@ -1222,5 +1155,4 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "docs/questions.md Q19"
+status = "todo"
