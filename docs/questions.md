@@ -158,7 +158,7 @@ recommendation).
   - `orchester nodes` gets `NAME`, `STATUS` (alive/suspect/dead) and later `POWER` columns.
   - From Q7/Q12/D2.5: `keys add --space '*'` for space-less rights, an `orchester nodes` `NET` column (wg/iroh/forwarded/relayed per peer) with the relay-traffic warning, and `relay = true` in the node config.
   - Hidden plumbing commands for SSH (like today's `--removal-file`): `orchester op submit --local --op-file -`, `orchester op status --local <hash>`, `orchester op version --local <object>`, `orchester blob add --local --file -`.
-- Answer:
+- Answer: Recommendation accepted as listed (Felix, 2026-12-20).
 
 ## Q20 — D3 — Freeze `ContainerSpec` before operations store it
 
