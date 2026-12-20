@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# The admin's machine: an SSH agent holding the root key of the cluster,
+# which is also the key the nodes let in over SSH.
+set -euo pipefail
+trap 'exit 0' INT TERM
+
+key=/root/.ssh/id_ed25519
+[ -f "$key" ] || ssh-keygen -q -t ed25519 -N '' -C orchester-e2e-root -f "$key"
+cp "$key.pub" /keys/admin.pub
+
+rm -f "$SSH_AUTH_SOCK"
+ssh-agent -a "$SSH_AUTH_SOCK" >/dev/null
+ssh-add -q "$key"
+
+sleep infinity &
+wait

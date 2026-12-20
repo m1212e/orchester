@@ -1,0 +1,260 @@
+//! Harness of the end-to-end tests: a cluster of orchester nodes in Docker
+//! containers, set up from an admin container over SSH the way an admin sets
+//! up real machines. See `docker/compose.yaml`; `just e2e` runs the tests.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const COMPOSE_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/docker/compose.yaml");
+/// The port every node listens on; each has its own network address.
+pub const IROH_PORT: u16 = 11204;
+/// How long [`eventually`] waits for the cluster to get somewhere.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// What a command run on a machine printed, and whether it succeeded.
+#[derive(Debug)]
+pub struct Output {
+    pub stdout: String,
+    pub stderr: String,
+    pub success: bool,
+}
+
+impl Output {
+    /// The command's stdout. Panics with its stderr if it failed.
+    #[track_caller]
+    pub fn expect_success(self) -> String {
+        assert!(self.success, "the command failed:\n{}", self.stderr);
+        self.stdout
+    }
+
+    /// The command's stderr. Panics if it succeeded.
+    #[track_caller]
+    pub fn expect_failure(self) -> String {
+        assert!(!self.success, "the command succeeded:\n{}", self.stdout);
+        self.stderr
+    }
+}
+
+/// The machines of one test: `admin`, and `node1`, `node2`, … which are not
+/// part of a cluster until the test sets them up. Stopped and wiped when
+/// dropped, unless `ORCHESTER_E2E_KEEP` is set.
+pub struct Cluster {
+    project: String,
+}
+
+impl Cluster {
+    /// Starts the admin's machine and the given number of machines, at most
+    /// four. `name` tells the clusters of tests running side by side apart.
+    pub fn start(name: &str, nodes: usize) -> Self {
+        let cluster = Self {
+            project: format!("orchester-e2e-{name}"),
+        };
+        // What an interrupted run may have left behind.
+        cluster.compose(&["down", "--volumes"], None);
+
+        let mut up = vec!["up", "--detach", "--wait", "admin"];
+        let machines: Vec<String> = (1..=nodes).map(machine).collect();
+        up.extend(machines.iter().map(String::as_str));
+        let started = cluster.compose(&up, None);
+        assert!(
+            started.success,
+            "could not start the machines; did `just e2e-build` run?\n{}",
+            started.stderr
+        );
+
+        cluster
+    }
+
+    /// Runs orchester on the admin's machine, with the root key in its SSH
+    /// agent.
+    pub fn admin(&self, args: &[&str]) -> Output {
+        self.orchester("admin", args, None)
+    }
+
+    /// Runs orchester on the machine `nodeN`.
+    pub fn node(&self, n: usize, args: &[&str]) -> Output {
+        self.orchester(&machine(n), args, None)
+    }
+
+    /// Runs orchester on the machine `nodeN` with the given text on stdin.
+    pub fn node_with_stdin(&self, n: usize, args: &[&str], stdin: &str) -> Output {
+        self.orchester(&machine(n), args, Some(stdin))
+    }
+
+    /// Runs any command on a machine.
+    pub fn exec(&self, machine: &str, command: &[&str], stdin: Option<&str>) -> Output {
+        let mut args = vec!["exec", "--no-TTY", machine];
+        args.extend(command);
+        self.compose(&args, stdin)
+    }
+
+    /// The id of the node on the machine `nodeN`. A machine that is not a
+    /// node yet gets its id here, as it does before it joins.
+    #[track_caller]
+    pub fn node_id(&self, n: usize) -> String {
+        self.node_info(n, "node_id")
+            .expect("`orchester id` prints the node id")
+    }
+
+    /// The id of the cluster the machine `nodeN` is part of, if any.
+    #[track_caller]
+    pub fn cluster_id(&self, n: usize) -> Option<String> {
+        self.node_info(n, "cluster_id")
+    }
+
+    /// Makes the machine `node1` the first node of a new cluster and returns
+    /// its id.
+    #[track_caller]
+    pub fn init(&self) -> String {
+        self.admin(&["init", "node1"]).expect_success();
+        self.node_id(1)
+    }
+
+    /// Joins the machine `nodeN` to the cluster over SSH and returns its id.
+    #[track_caller]
+    pub fn join(&self, n: usize) -> String {
+        self.admin(&["join", &machine(n)]).expect_success();
+        self.node_id(n)
+    }
+
+    /// The cluster file on the admin's machine.
+    #[track_caller]
+    pub fn cluster_file(&self) -> String {
+        self.exec("admin", &["cat", "/root/.orchester/cluster.toml"], None)
+            .expect_success()
+    }
+
+    /// What the daemon on the machine `nodeN` logged so far.
+    pub fn daemon_log(&self, n: usize) -> String {
+        let logs = self.compose(&["logs", "--no-log-prefix", &machine(n)], None);
+        logs.stdout + &logs.stderr
+    }
+
+    /// Waits until the daemon on the machine `nodeN` logged the given text.
+    #[track_caller]
+    pub fn eventually_logs(&self, n: usize, text: &str) {
+        eventually(&format!("node{n} logs `{text}`"), || {
+            self.daemon_log(n).contains(text)
+        });
+    }
+
+    /// What the daemon on the machine `nodeN` lists as the members of the
+    /// cluster, or nothing while it does not answer yet.
+    fn listed_by(&self, n: usize) -> String {
+        let nodes = self.node(n, &["nodes", "--local"]);
+        if nodes.success {
+            nodes.stdout
+        } else {
+            String::new()
+        }
+    }
+
+    /// Waits until the daemon on the machine `nodeN` lists the node.
+    #[track_caller]
+    pub fn eventually_lists(&self, n: usize, node_id: &str) {
+        eventually(&format!("node{n} lists {node_id}"), || {
+            self.listed_by(n).contains(node_id)
+        });
+    }
+
+    /// Waits until the daemon on the machine `nodeN` answers and no longer
+    /// lists the node.
+    #[track_caller]
+    pub fn eventually_drops(&self, n: usize, node_id: &str) {
+        eventually(&format!("node{n} drops {node_id}"), || {
+            let listed = self.listed_by(n);
+            !listed.is_empty() && !listed.contains(node_id)
+        });
+    }
+
+    /// Stops the machine `nodeN` the way a shutdown does and starts it
+    /// again, with its state kept.
+    #[track_caller]
+    pub fn restart(&self, n: usize) {
+        let restarted = self.compose(&["restart", &machine(n)], None);
+        assert!(restarted.success, "{}", restarted.stderr);
+    }
+
+    #[track_caller]
+    fn node_info(&self, n: usize, key: &str) -> Option<String> {
+        let info = self.node(n, &["id"]).expect_success();
+        info.lines()
+            .filter_map(|line| line.split_once('='))
+            .find(|(k, _)| *k == key)
+            .map(|(_, value)| value.to_owned())
+    }
+
+    fn orchester(&self, machine: &str, args: &[&str], stdin: Option<&str>) -> Output {
+        let mut command = vec!["orchester"];
+        command.extend(args);
+        self.exec(machine, &command, stdin)
+    }
+
+    fn compose(&self, args: &[&str], stdin: Option<&str>) -> Output {
+        let mut child = Command::new("docker")
+            .args(["compose", "--file", COMPOSE_FILE, "--project-name"])
+            .arg(&self.project)
+            .args(args)
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("docker should be installed");
+
+        if let Some(input) = stdin {
+            // Dropping the handle closes the pipe so the command sees EOF.
+            let mut pipe = child.stdin.take().expect("stdin is piped");
+            pipe.write_all(input.as_bytes())
+                .expect("the command should read its stdin");
+        }
+
+        let output = child.wait_with_output().expect("docker compose should run");
+        Output {
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            success: output.status.success(),
+        }
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let logs = self.compose(&["logs"], None);
+            eprintln!("--- machines of {} ---\n{}", self.project, logs.stdout);
+        }
+        if std::env::var_os("ORCHESTER_E2E_KEEP").is_some() {
+            eprintln!("keeping the machines of {}", self.project);
+            return;
+        }
+        // Stopping lets the daemons shut down cleanly, which is when they
+        // write their coverage.
+        self.compose(&["down", "--volumes"], None);
+    }
+}
+
+/// The compose service of the machine `nodeN`, which is also its host name.
+fn machine(n: usize) -> String {
+    format!("node{n}")
+}
+
+/// A node as the `--peer` of a join: how another machine reaches it.
+pub fn peer(node_id: &str, n: usize) -> String {
+    format!("{node_id}@{}:{IROH_PORT}", machine(n))
+}
+
+/// Waits until the condition holds. Panics if it does not within half a
+/// minute.
+#[track_caller]
+pub fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !condition() {
+        assert!(Instant::now() < deadline, "gave up waiting until {what}");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}

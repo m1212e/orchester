@@ -1,8 +1,13 @@
 [workspace]
 members = [
     "crates/orchester",
+    "crates/daemon",
     "crates/db",
     "crates/config",
+    "crates/types",
+    "crates/compose",
+    "crates/testkit",
+    "crates/e2e",
 ]
 resolver = "2"
 
@@ -14,7 +19,12 @@ tracing             = "0.1"
 tracing-subscriber  = { version = "0.3", features = ["env-filter"] }
 thiserror           = "2"
 anyhow              = "1"
-clap                = { version = "4", features = ["derive"] }
-url                 = "2"
+clap                = { version = "4", features = ["derive", "env"] }
 ssh-key             = "0"
 redb                = "4"
+# The dev profile, but taking the paths of a release build (see
+# `cfg!(debug_assertions)`). The Docker cluster in crates/e2e runs it.
+[profile.e2e]
+inherits = "dev"
+debug-assertions = false
+debug = "line-tables-only"

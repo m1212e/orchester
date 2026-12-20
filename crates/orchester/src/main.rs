@@ -1,38 +1,160 @@
+mod cluster;
 mod daemon;
+mod deploy;
+mod discover;
+mod id;
 mod init;
-mod node_registry;
-mod service;
+mod join;
+mod keys;
+mod logs;
+// Shared by the commands run from the admin's machine.
+mod known_nodes;
+mod node;
+mod nodes;
+mod pin;
+mod redeploy;
+mod remote;
+mod root_key;
+mod secrets;
+mod status;
+mod token;
+mod undeploy;
+mod validate;
 
 use clap::{Args, Parser, Subcommand};
 use db::Db;
+use std::path::PathBuf;
 
+use crate::cluster::ClusterCommand;
 use crate::daemon::DaemonArgs;
+use crate::deploy::DeployArgs;
+use crate::discover::DiscoverArgs;
 use crate::init::InitArgs;
+use crate::join::JoinArgs;
+use crate::keys::KeysCommand;
+use crate::logs::LogsArgs;
+use crate::node::NodeCommand;
+use crate::nodes::NodesArgs;
+use crate::pin::PinCommand;
+use crate::redeploy::RedeployArgs;
+use crate::secrets::SecretsCommand;
+use crate::token::TokenCommand;
+use crate::undeploy::UndeployArgs;
+use crate::validate::ValidateArgs;
 
 #[derive(Parser)]
 #[command(name = "orchester", about = "Peer-to-peer container orchestrator")]
 struct Cli {
+    #[command(flatten)]
+    config: ConfigArgs,
+    #[arg(short, long, global = true, help = "Print debug logs")]
+    verbose: bool,
     #[command(subcommand)]
     command: Commands,
 }
 
-#[derive(Args, Debug)]
-struct GlobalArgs {
-    #[arg(name = "peer", long, short, help = "The peer to connect to", value_parser = parse_host)]
-    peer: Option<url::Host<String>>,
+impl Cli {
+    /// The log level used unless `RUST_LOG` says otherwise: the daemon
+    /// reports what it does, other commands only what went wrong.
+    fn default_log_filter(&self) -> &'static str {
+        match (self.verbose, &self.command) {
+            (true, _) => "debug",
+            (false, Commands::Daemon { .. }) => "info",
+            (false, _) => "warn",
+        }
+    }
 }
 
-fn parse_host(s: &str) -> Result<url::Host<String>, String> {
-    url::Host::parse(s).map_err(|e| e.to_string())
+/// Settings every command shares. Each can be given as a flag or as an
+/// environment variable; the flag wins.
+#[derive(Args, Debug)]
+#[command(next_help_heading = "Configuration")]
+struct ConfigArgs {
+    #[arg(
+        long,
+        global = true,
+        env = "ORCHESTER_CONFIG",
+        value_name = "FILE",
+        help = "The config file to read [default: ~/.orchester/config.toml, if it exists]"
+    )]
+    config: Option<PathBuf>,
+    #[arg(
+        long,
+        global = true,
+        env = "ORCHESTER_DATA_DIR",
+        help = "Where this node keeps its state [default: the user data directory]"
+    )]
+    data_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        global = true,
+        env = "ORCHESTER_IROH_PORT",
+        help = "The port this node listens on for other nodes and clients [default: 11204]"
+    )]
+    iroh_port: Option<u16>,
+    #[arg(
+        long,
+        global = true,
+        env = "ORCHESTER_CLIENT_DIR",
+        help = "Where this machine keeps what it knows about clusters it manages [default: ~/.orchester]"
+    )]
+    client_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        global = true,
+        env = "ORCHESTER_CLUSTER_FILE",
+        help = "The cluster file to use, instead of ./cluster.toml or the one in the client directory"
+    )]
+    cluster_file: Option<PathBuf>,
+    #[arg(
+        long,
+        global = true,
+        env = "ORCHESTER_N0_SERVICES",
+        value_name = "BOOL",
+        action = clap::ArgAction::Set,
+        help = "Use number 0's public relays and address lookup, which help nodes reach each other behind NAT but publish node ids and addresses to n0's servers [default: true]"
+    )]
+    n0_services: Option<bool>,
+    #[arg(
+        long,
+        global = true,
+        env = "ORCHESTER_RUNTIME",
+        help = "The container runtime of this node: containerd or podman [default: containerd]"
+    )]
+    runtime: Option<config::Runtime>,
+}
+
+impl ConfigArgs {
+    /// Overrides the loaded config with the settings given on the command
+    /// line or in the environment.
+    fn apply(&self, config: &mut config::AppConfig) {
+        let text = |path: &PathBuf| path.to_string_lossy().into_owned();
+
+        if let Some(data_dir) = &self.data_dir {
+            config.data_dir = text(data_dir);
+        }
+        if let Some(iroh_port) = self.iroh_port {
+            config.iroh_port = iroh_port;
+        }
+        if let Some(client_dir) = &self.client_dir {
+            config.client_dir = text(client_dir);
+        }
+        if let Some(cluster_file) = &self.cluster_file {
+            config.cluster_file = Some(text(cluster_file));
+        }
+        if let Some(n0_services) = self.n0_services {
+            config.n0_services = n0_services;
+        }
+        if let Some(runtime) = self.runtime {
+            config.runtime = runtime;
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// initialize a new cluster. This should be run on the first node of the cluster.
+    /// initialize a new cluster on this machine, or on another one over SSH. This should be run for the first node of the cluster.
     Init {
-        // #[command(flatten)]
-        // global: GlobalArgs,
-
         #[command(flatten)]
         init_args: InitArgs,
     },
@@ -41,6 +163,130 @@ enum Commands {
         #[command(flatten)]
         daemon_args: DaemonArgs,
     },
+    /// print this node's id and port, as needed to reach it from another machine.
+    Id,
+    /// look up a node's id over SSH and remember how to reach it.
+    Discover {
+        #[command(flatten)]
+        discover_args: DiscoverArgs,
+    },
+    /// join this machine to a cluster with a join token, or join another machine over SSH.
+    Join {
+        #[command(flatten)]
+        join_args: JoinArgs,
+    },
+    /// manage join tokens.
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
+    /// manage the nodes of the cluster.
+    Node {
+        #[command(subcommand)]
+        command: NodeCommand,
+    },
+    /// list the members of the cluster.
+    Nodes {
+        #[command(flatten)]
+        nodes_args: NodesArgs,
+    },
+    /// deploy the compose.rhai files in a directory to the cluster.
+    Deploy {
+        #[command(flatten)]
+        deploy_args: DeployArgs,
+    },
+    /// check the compose.rhai files in a directory without deploying them.
+    Validate {
+        #[command(flatten)]
+        validate_args: ValidateArgs,
+    },
+    /// remove a space or container from the cluster.
+    Undeploy {
+        #[command(flatten)]
+        undeploy_args: UndeployArgs,
+    },
+    /// deploy a space or container again.
+    Redeploy {
+        #[command(flatten)]
+        redeploy_args: RedeployArgs,
+    },
+    /// open the terminal UI showing the cluster.
+    Status,
+    /// show the logs of a container.
+    Logs {
+        #[command(flatten)]
+        logs_args: LogsArgs,
+    },
+    /// pin containers to nodes.
+    Pin {
+        #[command(subcommand)]
+        command: PinCommand,
+    },
+    /// manage secrets.
+    Secrets {
+        #[command(subcommand)]
+        command: SecretsCommand,
+    },
+    /// manage the keys that can manage the cluster.
+    Keys {
+        #[command(subcommand)]
+        command: KeysCommand,
+    },
+    /// manage the cluster as a whole.
+    Cluster {
+        #[command(subcommand)]
+        command: ClusterCommand,
+    },
+}
+
+/// For commands that parse their arguments but do nothing yet.
+pub(crate) fn not_implemented(command: &str) -> anyhow::Result<()> {
+    anyhow::bail!("`orchester {command}` is not implemented yet")
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+
+    // Logs go to stderr; stdout is for command output that scripts and
+    // other orchester instances read.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(cli.default_log_filter())),
+        )
+        .init();
+
+    let mut config = config::AppConfig::load(cli.config.config.as_deref())?;
+    cli.config.apply(&mut config);
+
+    // Only commands that run on the node itself open its database.
+    match &cli.command {
+        Commands::Init { init_args } => init::handle(init_args, &config).await?,
+        Commands::Daemon { daemon_args } => {
+            let db = Db::open(&config)?;
+            daemon::handle(daemon_args, &db, &config).await?
+        }
+        Commands::Id => id::handle(&config).await?,
+        Commands::Discover { discover_args } => discover::handle(discover_args, &config)?,
+        Commands::Join { join_args } => join::handle(join_args, &config).await?,
+        Commands::Token { command } => token::handle(command, &config)?,
+        Commands::Node { command } => node::handle(command, &config).await?,
+        Commands::Nodes { nodes_args } => nodes::handle(nodes_args, &config).await?,
+        Commands::Deploy { deploy_args } => deploy::handle(deploy_args)?,
+        Commands::Validate { validate_args } => validate::handle(validate_args)?,
+        Commands::Undeploy { undeploy_args } => undeploy::handle(undeploy_args)?,
+        Commands::Redeploy { redeploy_args } => redeploy::handle(redeploy_args)?,
+        Commands::Status => status::handle().await?,
+        Commands::Logs { logs_args } => logs::handle(logs_args)?,
+        Commands::Pin { command } => pin::handle(command)?,
+        Commands::Secrets { command } => secrets::handle(command)?,
+        Commands::Keys { command } => keys::handle(command)?,
+        Commands::Cluster { command } => cluster::handle(command)?,
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -63,6 +309,122 @@ mod tests {
     }
 
     #[test]
+    fn parses_init_with_remote_target() {
+        let cli = Cli::parse_from(["orchester", "init", "admin@server1"]);
+        match cli.command {
+            super::Commands::Init { init_args } => {
+                assert_eq!(init_args.target.as_deref(), Some("admin@server1"));
+                assert_eq!(init_args.remote.remote_bin, "orchester");
+            }
+            _ => panic!("expected Init command"),
+        }
+    }
+
+    #[test]
+    fn parses_discover_with_remote_bin() {
+        let cli = Cli::parse_from([
+            "orchester",
+            "discover",
+            "server1",
+            "--remote-bin",
+            "/opt/orchester",
+        ]);
+        match cli.command {
+            super::Commands::Discover { discover_args } => {
+                assert_eq!(discover_args.target, "server1");
+                assert_eq!(discover_args.remote.remote_bin, "/opt/orchester");
+            }
+            _ => panic!("expected Discover command"),
+        }
+    }
+
+    #[test]
+    fn parses_cluster_file_before_or_after_the_command() {
+        for args in [
+            ["orchester", "--cluster-file", "/tmp/c.toml", "id"],
+            ["orchester", "id", "--cluster-file", "/tmp/c.toml"],
+        ] {
+            let cli = Cli::parse_from(args);
+            assert_eq!(
+                cli.config.cluster_file,
+                Some(std::path::PathBuf::from("/tmp/c.toml"))
+            );
+        }
+    }
+
+    #[test]
+    fn parses_the_config_file_before_or_after_the_command() {
+        for args in [
+            ["orchester", "--config", "/tmp/c.toml", "id"],
+            ["orchester", "id", "--config", "/tmp/c.toml"],
+        ] {
+            let cli = Cli::parse_from(args);
+            assert_eq!(
+                cli.config.config,
+                Some(std::path::PathBuf::from("/tmp/c.toml"))
+            );
+        }
+    }
+
+    #[test]
+    fn parses_verbose_before_or_after_the_command() {
+        for args in [
+            ["orchester", "--verbose", "id"],
+            ["orchester", "id", "--verbose"],
+            ["orchester", "id", "-v"],
+        ] {
+            assert!(Cli::parse_from(args).verbose);
+        }
+        assert!(!Cli::parse_from(["orchester", "id"]).verbose);
+    }
+
+    #[test]
+    fn only_the_daemon_logs_info_by_default() {
+        let filter = |args: &[&str]| {
+            Cli::parse_from(["orchester"].into_iter().chain(args.iter().copied()))
+                .default_log_filter()
+        };
+
+        assert_eq!(filter(&["daemon"]), "info");
+        assert_eq!(filter(&["id"]), "warn");
+        assert_eq!(filter(&["daemon", "--verbose"]), "debug");
+        assert_eq!(filter(&["id", "-v"]), "debug");
+    }
+
+    #[test]
+    fn config_flags_override_the_loaded_config() {
+        let cli = Cli::parse_from([
+            "orchester",
+            "id",
+            "--data-dir",
+            "/tmp/data",
+            "--iroh-port",
+            "4242",
+            "--client-dir",
+            "/tmp/client",
+            "--n0-services",
+            "false",
+            "--runtime",
+            "podman",
+        ]);
+        let mut config = config::AppConfig::default();
+
+        cli.config.apply(&mut config);
+
+        assert_eq!(config.data_dir, "/tmp/data");
+        assert_eq!(config.iroh_port, 4242);
+        assert_eq!(config.client_dir, "/tmp/client");
+        assert_eq!(config.cluster_file, None);
+        assert!(!config.n0_services);
+        assert_eq!(config.runtime, config::Runtime::Podman);
+    }
+
+    #[test]
+    fn rejects_an_unknown_runtime() {
+        assert!(Cli::try_parse_from(["orchester", "id", "--runtime", "docker"]).is_err());
+    }
+
+    #[test]
     fn parses_daemon_with_default_wg_backend() {
         let cli = Cli::parse_from(["orchester", "daemon"]);
         match cli.command {
@@ -81,35 +443,192 @@ mod tests {
         let cli = Cli::parse_from(["orchester", "daemon", "--wg-backend", "kernel"]);
         match cli.command {
             super::Commands::Daemon { daemon_args } => {
-                assert!(matches!(daemon_args.wg_backend, crate::daemon::WgBackend::Kernel));
+                assert!(matches!(
+                    daemon_args.wg_backend,
+                    crate::daemon::WgBackend::Kernel
+                ));
             }
             _ => panic!("expected Daemon command"),
         }
     }
 
     #[test]
+    fn parses_remote_join() {
+        let cli = Cli::parse_from(["orchester", "join", "admin@server2", "--expires", "30m"]);
+        match cli.command {
+            super::Commands::Join { join_args } => {
+                assert_eq!(join_args.target.as_deref(), Some("admin@server2"));
+                assert_eq!(
+                    join_args.token.expires,
+                    std::time::Duration::from_secs(30 * 60)
+                );
+            }
+            _ => panic!("expected Join command"),
+        }
+    }
+
+    #[test]
+    fn parses_join_with_a_token_file() {
+        let cli = Cli::parse_from(["orchester", "join", "--token-file", "/tmp/token"]);
+        match cli.command {
+            super::Commands::Join { join_args } => {
+                assert_eq!(
+                    join_args.token_file,
+                    Some(std::path::PathBuf::from("/tmp/token"))
+                );
+            }
+            _ => panic!("expected Join command"),
+        }
+    }
+
+    #[test]
+    fn join_takes_no_token_on_the_command_line() {
+        assert!(Cli::try_parse_from(["orchester", "join", "--token", "abc"]).is_err());
+    }
+
+    #[test]
+    fn token_generate_needs_the_node() {
+        assert!(Cli::try_parse_from(["orchester", "token", "generate"]).is_err());
+    }
+
+    #[test]
+    fn join_needs_a_target_or_a_token() {
+        assert!(Cli::try_parse_from(["orchester", "join"]).is_err());
+    }
+
+    #[test]
+    fn join_rejects_a_target_and_a_token_together() {
+        assert!(
+            Cli::try_parse_from(["orchester", "join", "server2", "--token-file", "/tmp/t"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_node_remove() {
+        let node_id = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let cli = Cli::parse_from([
+            "orchester",
+            "node",
+            "remove",
+            &node_id.to_string(),
+            "--local",
+        ]);
+        match cli.command {
+            super::Commands::Node {
+                command: crate::node::NodeCommand::Remove { remove_args },
+            } => {
+                assert_eq!(remove_args.node_id, node_id);
+                assert!(remove_args.target.local);
+            }
+            _ => panic!("expected node remove"),
+        }
+    }
+
+    #[test]
+    fn node_remove_rejects_local_and_via_together() {
+        let node_id = iroh::SecretKey::from_bytes(&[7; 32]).public().to_string();
+        assert!(
+            Cli::try_parse_from([
+                "orchester",
+                "node",
+                "remove",
+                &node_id,
+                "--local",
+                "--via",
+                "server1"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_the_commands_that_are_not_implemented_yet() {
+        let node_id = iroh::SecretKey::from_bytes(&[7; 32]).public().to_string();
+        for args in [
+            vec!["deploy", "./my-app"],
+            vec!["validate", "./my-app"],
+            vec!["undeploy", "my-app"],
+            vec!["redeploy", "my-app"],
+            vec!["status"],
+            vec!["logs", "my-app/api"],
+            vec!["node", "drain", &node_id],
+            vec!["node", "drain", &node_id, "--cancel"],
+            vec!["node", "cordon", &node_id],
+            vec!["pin", "set", "my-app/api", "node-1"],
+            vec!["pin", "set", "my-app/api", "--auto"],
+            vec!["pin", "clear", "my-app/api"],
+            vec!["pin", "show", "my-app/api"],
+            vec!["secrets", "set", "my-app/db_password"],
+            vec!["secrets", "list"],
+            vec!["secrets", "list", "my-app"],
+            vec!["secrets", "delete", "my-app/db_password"],
+            vec!["keys", "add", "ci"],
+            vec!["keys", "add", "ci", "--pubkey", "/tmp/ci.pub"],
+            vec!["keys", "list"],
+            vec!["keys", "revoke", "ci"],
+            vec!["cluster", "upgrade", "--version", "1.2.0"],
+            vec!["cluster", "upgrade", "--status"],
+            vec!["cluster", "upgrade", "--rollback"],
+        ] {
+            let parsed = Cli::try_parse_from(["orchester"].into_iter().chain(args.iter().copied()));
+            assert!(
+                parsed.is_ok(),
+                "`orchester {}` did not parse",
+                args.join(" ")
+            );
+        }
+    }
+
+    #[test]
+    fn pin_set_needs_a_node_or_auto() {
+        assert!(Cli::try_parse_from(["orchester", "pin", "set", "my-app/api"]).is_err());
+    }
+
+    #[test]
+    fn pin_set_rejects_a_node_and_auto_together() {
+        assert!(
+            Cli::try_parse_from(["orchester", "pin", "set", "my-app/api", "node-1", "--auto"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn upgrade_needs_exactly_one_action() {
+        assert!(Cli::try_parse_from(["orchester", "cluster", "upgrade"]).is_err());
+        assert!(
+            Cli::try_parse_from(["orchester", "cluster", "upgrade", "--status", "--rollback"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_command_without_logic_fails_with_not_implemented() {
+        let error = super::not_implemented("status").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "`orchester status` is not implemented yet"
+        );
+    }
+
+    #[test]
+    fn parses_nodes_local() {
+        let cli = Cli::parse_from(["orchester", "nodes", "--local"]);
+        match cli.command {
+            super::Commands::Nodes { nodes_args } => assert!(nodes_args.target.local),
+            _ => panic!("expected nodes"),
+        }
+    }
+
+    #[test]
+    fn nodes_rejects_local_and_via_together() {
+        assert!(
+            Cli::try_parse_from(["orchester", "nodes", "--local", "--via", "server1"]).is_err()
+        );
+    }
+
+    #[test]
     fn rejects_unknown_command() {
         assert!(Cli::try_parse_from(["orchester", "bogus"]).is_err());
     }
-}
-
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-    let cli = Cli::parse();
-
-    let config = config::AppConfig::load()?;
-    let db = Db::open(&config)?;
-
-    match &cli.command {
-        Commands::Init { init_args } => init::handle(init_args, &db).await?,
-        Commands::Daemon { daemon_args } => daemon::handle(daemon_args, &db, &config).await?,
-    }
-
-    Ok(())
 }

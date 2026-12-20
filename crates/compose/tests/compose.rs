@@ -1,0 +1,275 @@
+use compose::evaluate;
+use std::path::{Path, PathBuf};
+use types::Container;
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/my-app")
+}
+
+/// Writes `files` (path, content) into `<tempdir>/<name>/` and returns the
+/// tempdir and the root.
+fn tree(name: &str, files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join(name);
+    for (path, content) in files {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    (dir, root)
+}
+
+fn container<'a>(containers: &'a [Container], space: &str, name: &str) -> &'a Container {
+    containers
+        .iter()
+        .find(|c| c.space.as_str() == space && c.name == name)
+        .unwrap_or_else(|| panic!("no container {space}/{name} in {containers:#?}"))
+}
+
+#[test]
+fn evaluates_the_fixture() {
+    let containers = evaluate(&fixture()).unwrap();
+
+    let mut found: Vec<_> = containers
+        .iter()
+        .map(|c| format!("{}:{}", c.space, c.name))
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "my-app/api:api",
+            "my-app/workers/heavy:crunch",
+            "my-app:db",
+            "my-app:web-server",
+        ]
+    );
+
+    let db = container(&containers, "my-app", "db");
+    assert_eq!(db.spec.image, "postgres:16");
+    assert_eq!(db.spec.replicas, 3);
+    assert_eq!(db.spec.env["POSTGRES_PASSWORD"], "${secret:db_password}");
+    assert_eq!(db.spec.volumes[0].replicas, Some(2));
+    assert_eq!(db.spec.ports[0].container, 5432);
+    assert_eq!(db.spec.resources.as_ref().unwrap().memory_mb, Some(512));
+    assert_eq!(db.spec.pin, Some(types::Pin::Auto));
+
+    let web = container(&containers, "my-app", "web-server");
+    assert_eq!(web.spec.replicas, 1);
+    assert_eq!(web.spec.pin, Some(types::Pin::Node("node-4".to_owned())));
+    assert_eq!(web.spec.backend, Some(types::ProxyBackend::Caddy));
+    let proxy = web.spec.proxy.as_ref().unwrap();
+    assert_eq!(proxy.strategy, types::LoadBalance::LeastConnections);
+    assert_eq!(proxy.health_check.as_ref().unwrap().interval_seconds, 10);
+
+    let api = container(&containers, "my-app/api", "api");
+    assert_eq!(
+        api.spec.env["DATABASE_URL"],
+        "postgres://app:${secret:db_password}@db/myapp"
+    );
+    assert_eq!(
+        api.spec.pin,
+        Some(types::Pin::NodeId("a3f9c12e".to_owned()))
+    );
+}
+
+#[test]
+fn an_unknown_field_is_reported_with_the_line_of_its_container() {
+    let (_dir, root) = tree(
+        "my-app",
+        &[(
+            "compose.rhai",
+            "let a = 1;\nlet db = container(#{\n    image: \"x\",\n    imag: \"y\",\n});\n",
+        )],
+    );
+
+    let errors = evaluate(&root).unwrap_err();
+
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].line, Some(2));
+    assert!(errors[0].file.ends_with("my-app/compose.rhai"));
+    assert!(
+        errors[0].message.contains("unknown field `imag`"),
+        "{}",
+        errors[0]
+    );
+}
+
+#[test]
+fn a_wrong_type_is_reported() {
+    let (_dir, root) = tree(
+        "my-app",
+        &[(
+            "compose.rhai",
+            "let db = container(#{ image: \"x\", replicas: \"many\" });",
+        )],
+    );
+
+    let errors = evaluate(&root).unwrap_err();
+
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].line, Some(1));
+}
+
+#[test]
+fn a_wrong_nested_type_is_reported_at_its_constructor() {
+    let (_dir, root) = tree(
+        "my-app",
+        &[(
+            "compose.rhai",
+            "let db = container(#{\n image: \"x\",\n ports: [port(#{ container: \"http\" })],\n});",
+        )],
+    );
+
+    let errors = evaluate(&root).unwrap_err();
+
+    assert_eq!(errors[0].line, Some(3));
+}
+
+#[test]
+fn a_missing_image_is_reported() {
+    let (_dir, root) = tree(
+        "my-app",
+        &[("compose.rhai", "let db = container(#{ replicas: 2 });")],
+    );
+
+    let errors = evaluate(&root).unwrap_err();
+
+    assert!(
+        errors[0].message.contains("missing field `image`"),
+        "{}",
+        errors[0]
+    );
+}
+
+#[test]
+fn import_is_not_allowed() {
+    let (_dir, root) = tree(
+        "my-app",
+        &[
+            ("compose.rhai", "import \"other\" as other;"),
+            ("other.rhai", "let x = 1;"),
+        ],
+    );
+
+    assert_eq!(evaluate(&root).unwrap_err().len(), 1);
+}
+
+#[test]
+fn an_endless_loop_is_stopped() {
+    let (_dir, root) = tree("my-app", &[("compose.rhai", "loop { }")]);
+
+    let errors = evaluate(&root).unwrap_err();
+
+    assert!(errors[0].message.contains("perations"), "{}", errors[0]);
+}
+
+#[test]
+fn helper_variables_are_ignored() {
+    let (_dir, root) = tree(
+        "my-app",
+        &[(
+            "compose.rhai",
+            "let image = \"x\";\nlet count = 3;\nlet api = container(#{ image: image });",
+        )],
+    );
+
+    let containers = evaluate(&root).unwrap();
+
+    assert_eq!(containers.len(), 1);
+    assert_eq!(containers[0].name, "api");
+}
+
+#[test]
+fn underscores_in_a_variable_name_become_dashes() {
+    let (_dir, root) = tree(
+        "my-app",
+        &[(
+            "compose.rhai",
+            "let web_server = container(#{ image: \"x\" });",
+        )],
+    );
+
+    assert_eq!(evaluate(&root).unwrap()[0].name, "web-server");
+}
+
+#[test]
+fn an_invalid_container_name_is_reported() {
+    let (_dir, root) = tree(
+        "my-app",
+        &[("compose.rhai", "let Web = container(#{ image: \"x\" });")],
+    );
+
+    let errors = evaluate(&root).unwrap_err();
+
+    assert_eq!(errors[0].line, None);
+    assert!(errors[0].message.contains("`Web`"));
+}
+
+#[test]
+fn errors_of_all_files_are_reported() {
+    let (_dir, root) = tree(
+        "my-app",
+        &[
+            ("compose.rhai", "let a = container(#{ });"),
+            ("api/compose.rhai", "let b = container(#{ });"),
+        ],
+    );
+
+    assert_eq!(evaluate(&root).unwrap_err().len(), 2);
+}
+
+#[test]
+fn an_invalid_directory_name_is_reported() {
+    let (_dir, root) = tree(
+        "my-app",
+        &[(
+            "Bad_Dir/compose.rhai",
+            "let a = container(#{ image: \"x\" });",
+        )],
+    );
+
+    let errors = evaluate(&root).unwrap_err();
+
+    assert!(errors[0].file.ends_with("Bad_Dir/compose.rhai"));
+    assert!(errors[0].message.contains("Bad_Dir"));
+}
+
+#[test]
+fn an_invalid_root_name_is_reported() {
+    let (_dir, root) = tree("My App", &[("compose.rhai", "")]);
+
+    assert!(evaluate(&root).is_err());
+}
+
+#[test]
+fn a_path_that_is_no_directory_is_reported() {
+    let (_dir, root) = tree("my-app", &[("compose.rhai", "")]);
+
+    let errors = evaluate(&root.join("compose.rhai")).unwrap_err();
+
+    assert!(errors[0].message.contains("not a directory"));
+}
+
+#[test]
+fn hidden_directories_are_skipped() {
+    let (_dir, root) = tree(
+        "my-app",
+        &[(".git/compose.rhai", "let a = container(#{ });")],
+    );
+
+    assert!(evaluate(&root).unwrap().is_empty());
+}
+
+#[test]
+fn defining_a_name_twice_is_an_error() {
+    let (_dir, root) = tree(
+        "my-app",
+        &[(
+            "compose.rhai",
+            "let a = container(#{ image: \"x\" });\nlet a = container(#{ image: \"y\" });",
+        )],
+    );
+
+    assert!(evaluate(&root).is_err());
+}

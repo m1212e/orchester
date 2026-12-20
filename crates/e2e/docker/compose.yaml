@@ -1,0 +1,75 @@
+# The cluster the end-to-end tests run against: up to four machines that
+# become nodes, and the admin's machine, which sets them up over SSH the way
+# an admin sets up real machines. `just e2e-build` builds what it needs.
+#
+# To try things by hand:
+#
+#   just e2e-up
+#   just e2e-admin init node1
+#   just e2e-admin join node2
+#   just e2e-down
+name: orchester-e2e
+
+x-machine: &machine
+  image: orchester-e2e-machine
+  build:
+    context: .
+    target: machine
+  environment: &environment
+    # No traffic to servers outside the cluster.
+    ORCHESTER_N0_SERVICES: "false"
+    RUST_LOG: ${RUST_LOG:-info,iroh=warn,iroh_docs=warn}
+    NO_COLOR: "1"
+    # Where the coverage of every orchester run ends up, next to the unit
+    # tests' (see the builder script).
+    LLVM_PROFILE_FILE: /target/orchester-e2e-%16m.profraw
+  stop_grace_period: 10s
+
+x-node: &node
+  <<: *machine
+  entrypoint: node-entrypoint
+  volumes:
+    - target:/target
+    - keys:/keys:ro
+  # The daemon shuts down cleanly on SIGINT only.
+  stop_signal: SIGINT
+  healthcheck:
+    test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/22"]
+    interval: 500ms
+    retries: 40
+
+services:
+  admin:
+    <<: *machine
+    entrypoint: admin-entrypoint
+    hostname: admin
+    environment:
+      <<: *environment
+      SSH_AUTH_SOCK: /run/ssh-agent.sock
+    volumes:
+      - target:/target
+      - keys:/keys
+    healthcheck:
+      test: ["CMD", "ssh-add", "-l"]
+      interval: 500ms
+      retries: 40
+
+  node1:
+    <<: *node
+    hostname: node1
+  node2:
+    <<: *node
+    hostname: node2
+  node3:
+    <<: *node
+    hostname: node3
+  node4:
+    <<: *node
+    hostname: node4
+
+volumes:
+  # The builder's target directory, with the orchester binary.
+  target:
+    name: orchester-e2e-target
+    external: true
+  keys:

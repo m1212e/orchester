@@ -1,0 +1,16 @@
+[package]
+name = "testkit"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow   = { workspace = true }
+tokio    = { workspace = true }
+config   = { path = "../config" }
+daemon   = { path = "../daemon", features = ["test-util"] }
+db       = { path = "../db" }
+types    = { path = "../types" }
+iroh     = "1.0.3"
+ssh-key  = { workspace = true }
+tempfile = "3.27.0"
+futures-core = "0.3.34"

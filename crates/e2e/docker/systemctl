@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Stand-in for systemctl on a node: knows only what `orchester init` and
+# `orchester join` run to start the daemon as a user service. node-entrypoint
+# plays the service manager.
+case "$*" in
+    "--user daemon-reload") ;;
+    "--user enable --now orchester.service")
+        mkdir -p /run/orchester && touch /run/orchester/enabled
+        ;;
+    *)
+        echo "systemctl stand-in: unsupported arguments: $*" >&2
+        exit 1
+        ;;
+esac

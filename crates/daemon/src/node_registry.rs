@@ -1,0 +1,868 @@
+use db::Db;
+use iroh::{EndpointAddr, PublicKey, SecretKey, TransportAddr};
+use iroh_blobs::api::Store as BlobsStore;
+use iroh_docs::api::protocol::{AddrInfoOptions, ShareMode};
+use iroh_docs::api::{Doc, DocsApi};
+use iroh_docs::engine::LiveEvent;
+use iroh_docs::store::Query;
+use iroh_docs::{AuthorId, ContentStatus, DocTicket, NamespaceId};
+use n0_future::{Stream, StreamExt};
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::cluster_id::ClusterId;
+use crate::gate::Members;
+use crate::join::JoinToken;
+use crate::removal::NodeRemoval;
+use types::NodeRegistryEntry;
+
+/// The addresses each node reports for itself, written under the node's own
+/// key as the docs author, which iroh-docs signs every entry with.
+const NODES_PREFIX: &[u8] = b"nodes/";
+/// The join token of each node that joined: what makes it a member.
+const MEMBERS_PREFIX: &[u8] = b"members/";
+/// The signed removal of each node that is out of the cluster for good.
+const REMOVED_PREFIX: &[u8] = b"removed-nodes/";
+
+const FIRST_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The iroh-docs document holding the cluster's node registry, shared by all
+/// nodes of the cluster.
+///
+/// Every member can write to the document, so membership does not rest on
+/// what is in it but on what the root key signed: a node is a member if it
+/// founded the cluster or its join token is in the registry, and it is out
+/// for good once a removal signed by the root key is. Each node checks the
+/// signatures itself. A node's report of its addresses only counts if the
+/// node wrote it: the node key is also its docs author key.
+#[derive(Debug, Clone)]
+pub struct NodeRegistry {
+    blobs: BlobsStore,
+    doc: Doc,
+    author: AuthorId,
+    root_key: ssh_key::PublicKey,
+    cluster_id: ClusterId,
+    /// The nodes that let this node join. They count as members until the
+    /// first sync brought the registry, which then lists them.
+    bootstrap: Arc<Mutex<HashSet<PublicKey>>>,
+}
+
+type LiveEvents = Pin<Box<dyn Stream<Item = anyhow::Result<LiveEvent>> + Send>>;
+
+/// The first sync of a node that just joined, see [`NodeRegistry::open`].
+pub struct FirstSync {
+    events: LiveEvents,
+    peers: Vec<EndpointAddr>,
+}
+
+impl NodeRegistry {
+    /// Opens the registry this node already has, imports the one received
+    /// when joining, or creates a new one for a new cluster.
+    ///
+    /// After joining, it returns the first sync with the nodes from the
+    /// ticket. Pass it to [`NodeRegistry::finish_first_sync`] once the node
+    /// accepts connections, since the sync needs both directions.
+    ///
+    /// The node writes to the registry as the docs author with its node key.
+    pub async fn open(
+        db: &Db,
+        docs: &DocsApi,
+        blobs: &BlobsStore,
+        node_key: &SecretKey,
+    ) -> anyhow::Result<(Self, Option<FirstSync>)> {
+        let not_in_cluster = || anyhow::anyhow!("This node is not part of a cluster");
+        let root_key = db.root_key().get()?.ok_or_else(not_in_cluster)?;
+        let cluster_id = ClusterId::load(db)?.ok_or_else(not_in_cluster)?;
+
+        let store = db.registry();
+        let mut bootstrap = HashSet::new();
+        let mut first_sync = None;
+
+        let doc = if let Some(id) = store.id()? {
+            docs.open(NamespaceId::from(id))
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("the node registry document is missing"))?
+        } else if let Some(ticket) = store.ticket()? {
+            let ticket: DocTicket = ticket.parse()?;
+            bootstrap.extend(ticket.nodes.iter().map(|node| node.id));
+            // Sync starts later, once the node lets the cluster connect.
+            let doc = docs.import_namespace(ticket.capability).await?;
+            first_sync = Some(FirstSync {
+                events: Box::pin(doc.subscribe().await?),
+                peers: ticket.nodes,
+            });
+            doc
+        } else {
+            let doc = docs.create().await?;
+            store.set_id(doc.id().as_bytes())?;
+            doc
+        };
+
+        let author = iroh_docs::Author::from_bytes(&node_key.to_bytes());
+        docs.author_import(author.clone()).await?;
+        docs.author_set_default(author.id()).await?;
+
+        let registry = Self {
+            blobs: blobs.clone(),
+            doc,
+            author: author.id(),
+            root_key,
+            cluster_id,
+            bootstrap: Arc::new(Mutex::new(bootstrap)),
+        };
+        Ok((registry, first_sync))
+    }
+
+    /// Waits for the first sync after joining. Fails if it does not finish
+    /// in time; the next start then tries again.
+    pub async fn finish_first_sync(&self, db: &Db, first_sync: FirstSync) -> anyhow::Result<()> {
+        self.doc.start_sync(first_sync.peers).await?;
+        tokio::time::timeout(FIRST_SYNC_TIMEOUT, wait_for_sync(first_sync.events))
+            .await
+            .map_err(|_| anyhow::anyhow!("Timed out syncing with the cluster"))??;
+
+        db.registry().set_id(self.doc.id().as_bytes())?;
+        self.bootstrap
+            .lock()
+            .expect("bootstrap lock is not poisoned")
+            .clear();
+        Ok(())
+    }
+
+    /// Starts syncing with the other nodes in the registry.
+    pub async fn start_sync(&self, own_id: PublicKey) -> anyhow::Result<()> {
+        let peers: Vec<EndpointAddr> = self
+            .list_nodes()
+            .await?
+            .into_iter()
+            .filter(|entry| entry.node_id != *own_id.as_bytes())
+            .filter_map(|entry| {
+                let id = PublicKey::from_bytes(&entry.node_id).ok()?;
+                Some(EndpointAddr::from_parts(
+                    id,
+                    entry.addrs.into_iter().map(TransportAddr::Ip),
+                ))
+            })
+            .collect();
+
+        if !peers.is_empty() {
+            self.doc.start_sync(peers).await?;
+        }
+        Ok(())
+    }
+
+    /// Records the addresses and capabilities a node reports for itself.
+    pub async fn register(
+        &self,
+        node_id: PublicKey,
+        capabilities: Vec<String>,
+        addrs: Vec<SocketAddr>,
+    ) -> anyhow::Result<()> {
+        let entry = NodeRegistryEntry {
+            node_id: *node_id.as_bytes(),
+            capabilities,
+            addrs,
+        };
+        let value = postcard::to_stdvec(&entry)?;
+        self.doc
+            .set_bytes(self.author, prefixed_key(NODES_PREFIX, &node_id), value)
+            .await?;
+        Ok(())
+    }
+
+    /// Makes a node a member, if its join token lets it join now.
+    pub async fn admit(&self, node_id: PublicKey, token: &JoinToken) -> anyhow::Result<()> {
+        token.verify_join(&self.root_key, self.cluster_id, node_id)?;
+        if self.is_removed(node_id).await? {
+            anyhow::bail!(
+                "This node was removed from the cluster. Set it up again so it gets a new node id."
+            );
+        }
+
+        self.doc
+            .set_bytes(
+                self.author,
+                prefixed_key(MEMBERS_PREFIX, &node_id),
+                token.to_bytes()?,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Checks that the root key signed a removal for this cluster and returns
+    /// the node it removes.
+    pub fn verify_removal(&self, removal: &NodeRemoval) -> anyhow::Result<PublicKey> {
+        removal.verify_for(&self.root_key, self.cluster_id)
+    }
+
+    /// Removes a node from the cluster. Returns false if it is not a member.
+    pub async fn remove(&self, removal: &NodeRemoval) -> anyhow::Result<bool> {
+        let node_id = self.verify_removal(removal)?;
+        if !self.is_member(node_id).await? {
+            return Ok(false);
+        }
+
+        self.doc
+            .set_bytes(
+                self.author,
+                prefixed_key(REMOVED_PREFIX, &node_id),
+                removal.to_bytes()?,
+            )
+            .await?;
+        Ok(true)
+    }
+
+    pub async fn is_removed(&self, node_id: PublicKey) -> anyhow::Result<bool> {
+        Ok(self.removal_of(node_id).await?.is_some())
+    }
+
+    /// The removal signed by the root key that put the node out of the
+    /// cluster, if it was removed.
+    pub async fn removal_of(&self, node_id: PublicKey) -> anyhow::Result<Option<NodeRemoval>> {
+        self.find_valid(REMOVED_PREFIX, node_id, |bytes| {
+            let removal = NodeRemoval::from_bytes(bytes)?;
+            let removed = self.verify_removal(&removal)?;
+            anyhow::ensure!(removed == node_id, "the removal is for another node");
+            Ok(removal)
+        })
+        .await
+    }
+
+    /// The addresses a node last reported for itself, member or not.
+    pub async fn reported_addrs(&self, node_id: PublicKey) -> anyhow::Result<Vec<SocketAddr>> {
+        let query = Query::author(author_of(node_id))
+            .key_exact(prefixed_key(NODES_PREFIX, &node_id))
+            .build();
+        let Some(entry) = self.doc.get_one(query).await? else {
+            return Ok(Vec::new());
+        };
+        let bytes = self.blobs.blobs().get_bytes(entry.content_hash()).await?;
+        Ok(postcard::from_bytes::<NodeRegistryEntry>(&bytes)?.addrs)
+    }
+
+    /// Nodes that may have been removed from now on, by this node or others,
+    /// announced once the removal's content is here. Check each with
+    /// [`NodeRegistry::is_removed`]: any member can write such an entry.
+    pub async fn removal_candidates(
+        &self,
+    ) -> anyhow::Result<impl Stream<Item = PublicKey> + use<>> {
+        let events = self.doc.subscribe().await?;
+        // Removals synced from other nodes whose content is still
+        // downloading, by content hash.
+        let mut pending = HashMap::new();
+        Ok(events.filter_map(move |event| {
+            let (entry, ready) = match event.ok()? {
+                LiveEvent::InsertLocal { entry } => (entry, true),
+                LiveEvent::InsertRemote {
+                    entry,
+                    content_status,
+                    ..
+                } => (entry, content_status == ContentStatus::Complete),
+                LiveEvent::ContentReady { hash } => return pending.remove(&hash),
+                _ => return None,
+            };
+            let id = entry.key().strip_prefix(REMOVED_PREFIX)?;
+            let id: PublicKey = std::str::from_utf8(id).ok()?.parse().ok()?;
+            if ready {
+                Some(id)
+            } else {
+                pending.insert(entry.content_hash(), id);
+                None
+            }
+        }))
+    }
+
+    /// The members of the cluster, with what they reported for themselves.
+    pub async fn list_nodes(&self) -> anyhow::Result<Vec<NodeRegistryEntry>> {
+        // Every author may write under any key, so a report only counts if
+        // the node it is about wrote it. All authors are queried, since a
+        // newer entry of another member would hide the node's own.
+        let query = Query::key_prefix(NODES_PREFIX).build();
+        let stream = self.doc.get_many(query).await?;
+        let mut stream = std::pin::pin!(stream);
+        let mut entries = Vec::new();
+        while let Some(entry) = stream.next().await.transpose()? {
+            let Some(reporter) = node_of_key(NODES_PREFIX, entry.key()) else {
+                continue;
+            };
+            if entry.author() != author_of(reporter) {
+                tracing::debug!(node_id = %reporter, "ignoring a report written by another node");
+                continue;
+            }
+            // The content of an entry synced from another node may still be
+            // downloading.
+            let bytes = match self.blobs.blobs().get_bytes(entry.content_hash()).await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    tracing::debug!(error = %e, "skipping registry entry without content");
+                    continue;
+                }
+            };
+            // A broken entry must not keep the node from listing the others.
+            match postcard::from_bytes::<NodeRegistryEntry>(&bytes) {
+                Ok(report) if report.node_id == *reporter.as_bytes() => entries.push(report),
+                Ok(_) => {
+                    tracing::debug!(node_id = %reporter, "ignoring a report about another node")
+                }
+                Err(e) => tracing::warn!(error = %e, "skipping invalid registry entry"),
+            }
+        }
+
+        let mut listed = Vec::new();
+        for entry in entries {
+            let member = match PublicKey::from_bytes(&entry.node_id) {
+                Ok(id) => self.is_member(id).await?,
+                Err(_) => false,
+            };
+            if member {
+                listed.push(entry);
+            }
+        }
+        Ok(listed)
+    }
+
+    /// A ticket that lets a new node read and write the registry.
+    pub async fn share(&self) -> anyhow::Result<DocTicket> {
+        self.doc
+            .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
+            .await
+    }
+
+    /// The first entry for the node under `prefix` that passes `check`.
+    /// Every node writes as its own author, and any of them may have written
+    /// the key, so each entry counts on its own signature, not by being the
+    /// newest: nobody can hide a valid entry behind a newer one.
+    async fn find_valid<T>(
+        &self,
+        prefix: &[u8],
+        node_id: PublicKey,
+        check: impl Fn(&[u8]) -> anyhow::Result<T>,
+    ) -> anyhow::Result<Option<T>> {
+        let stream = self
+            .doc
+            .get_many(Query::key_exact(prefixed_key(prefix, &node_id)))
+            .await?;
+        let mut stream = std::pin::pin!(stream);
+        while let Some(entry) = stream.next().await.transpose()? {
+            // Content still downloading counts once it is here.
+            let Ok(bytes) = self.blobs.blobs().get_bytes(entry.content_hash()).await else {
+                continue;
+            };
+            match check(&bytes) {
+                Ok(valid) => return Ok(Some(valid)),
+                Err(e) => tracing::debug!(%node_id, error = %e, "ignoring invalid registry entry"),
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Members for NodeRegistry {
+    async fn is_member(&self, node_id: PublicKey) -> anyhow::Result<bool> {
+        if self.is_removed(node_id).await? {
+            return Ok(false);
+        }
+        let bootstrap = self
+            .bootstrap
+            .lock()
+            .expect("bootstrap lock is not poisoned")
+            .contains(&node_id);
+        if bootstrap || self.cluster_id.is_founder(node_id) {
+            return Ok(true);
+        }
+
+        let token = self
+            .find_valid(MEMBERS_PREFIX, node_id, |bytes| {
+                JoinToken::from_bytes(bytes)?.verify_member(
+                    &self.root_key,
+                    self.cluster_id,
+                    node_id,
+                )
+            })
+            .await?;
+        Ok(token.is_some())
+    }
+}
+
+/// Waits until a sync with another node finished and the content it brought
+/// is downloaded.
+async fn wait_for_sync(mut events: LiveEvents) -> anyhow::Result<()> {
+    let mut synced = false;
+    while let Some(event) = events.next().await {
+        match event? {
+            LiveEvent::SyncFinished(sync) => match sync.result {
+                Ok(_) => synced = true,
+                Err(e) => {
+                    tracing::warn!(peer = %sync.peer, error = %e, "sync with the cluster failed")
+                }
+            },
+            LiveEvent::PendingContentReady if synced => return Ok(()),
+            _ => {}
+        }
+    }
+    anyhow::bail!("Stopped syncing with the cluster before it finished")
+}
+
+/// The docs author of a node: its node key.
+fn author_of(node_id: PublicKey) -> AuthorId {
+    AuthorId::from(node_id.as_bytes())
+}
+
+/// The node a key of the form `<prefix><node id>` is about.
+fn node_of_key(prefix: &[u8], key: &[u8]) -> Option<PublicKey> {
+    std::str::from_utf8(key.strip_prefix(prefix)?)
+        .ok()?
+        .parse()
+        .ok()
+}
+
+fn prefixed_key(prefix: &[u8], node_id: &PublicKey) -> Vec<u8> {
+    let mut key = prefix.to_vec();
+    key.extend_from_slice(node_id.to_string().as_bytes());
+    key
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::join::JoinClaims;
+    use crate::removal::RemovalClaims;
+    use crate::signed::tests::root_key;
+    use iroh_docs::protocol::Docs;
+    use iroh_gossip::net::Gossip;
+    use ssh_key::PrivateKey;
+
+    struct TestNode {
+        _dir: tempfile::TempDir,
+        db: Db,
+        key: SecretKey,
+        endpoint: iroh::Endpoint,
+        blobs: iroh_blobs::store::mem::MemStore,
+        docs: Docs,
+        _router: iroh::protocol::Router,
+    }
+
+    impl TestNode {
+        fn id(&self) -> PublicKey {
+            self.endpoint.id()
+        }
+
+        /// Initializes a cluster on this node, as `orchester init` does.
+        fn found(&self, key: &PrivateKey) -> ClusterId {
+            let cluster_id = ClusterId::founded_by(self.id());
+            self.db
+                .enter_cluster(key.public_key(), cluster_id.as_bytes(), None)
+                .unwrap();
+            cluster_id
+        }
+
+        async fn registry(&self) -> NodeRegistry {
+            NodeRegistry::open(&self.db, &self.docs, &self.blobs, &self.key)
+                .await
+                .unwrap()
+                .0
+        }
+    }
+
+    async fn test_node() -> TestNode {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config::AppConfig {
+            data_dir: dir.path().join("data").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let db = Db::open(&config).unwrap();
+        let key = crate::node_identity::load_or_create(&db).unwrap();
+        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+            .secret_key(key.clone())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .expect("endpoint should bind");
+        let blobs = iroh_blobs::store::mem::MemStore::new();
+        let gossip = Gossip::builder().spawn(endpoint.clone());
+        let docs = Docs::memory()
+            .spawn(endpoint.clone(), (*blobs).clone(), gossip.clone())
+            .await
+            .expect("docs engine should spawn");
+        // Serves the document, so another test node can sync with this one.
+        let router = iroh::protocol::Router::builder(endpoint.clone())
+            .accept(
+                iroh_blobs::ALPN,
+                iroh_blobs::BlobsProtocol::new(&blobs, None),
+            )
+            .accept(iroh_gossip::ALPN, gossip)
+            .accept(iroh_docs::ALPN, docs.clone())
+            .spawn();
+
+        TestNode {
+            _dir: dir,
+            db,
+            key,
+            endpoint,
+            blobs,
+            docs,
+            _router: router,
+        }
+    }
+
+    fn token(key: &PrivateKey, cluster_id: ClusterId, node_id: PublicKey) -> JoinToken {
+        JoinToken::sign(
+            key,
+            &JoinClaims::new(cluster_id, node_id, Duration::from_secs(60)),
+        )
+    }
+
+    fn removal(key: &PrivateKey, cluster_id: ClusterId, node_id: PublicKey) -> NodeRemoval {
+        NodeRemoval::sign(key, &RemovalClaims::new(cluster_id, node_id))
+    }
+
+    fn stranger() -> PublicKey {
+        iroh::SecretKey::generate().public()
+    }
+
+    /// Writes an entry as another member would: with its own author.
+    async fn write_as_other_member(
+        registry: &NodeRegistry,
+        docs: &Docs,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) {
+        let other = docs.author_create().await.unwrap();
+        registry.doc.set_bytes(other, key, value).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn register_then_list_nodes_round_trips() {
+        let node = test_node().await;
+        node.found(&root_key());
+        let registry = node.registry().await;
+        let addr: SocketAddr = "127.0.0.1:11204".parse().unwrap();
+
+        registry
+            .register(node.id(), vec!["test".to_string()], vec![addr])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            registry.list_nodes().await.unwrap(),
+            vec![NodeRegistryEntry {
+                node_id: *node.id().as_bytes(),
+                capabilities: vec!["test".to_string()],
+                addrs: vec![addr],
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn open_reuses_the_stored_document() {
+        let node = test_node().await;
+        node.found(&root_key());
+
+        let first = node.registry().await;
+        let second = node.registry().await;
+
+        assert_eq!(first.doc.id(), second.doc.id());
+    }
+
+    #[tokio::test]
+    async fn open_imports_a_received_ticket_and_syncs_once() {
+        let key = root_key();
+        let existing = test_node().await;
+        let cluster_id = existing.found(&key);
+        let registry = existing.registry().await;
+        registry
+            .register(existing.id(), Vec::new(), Vec::new())
+            .await
+            .unwrap();
+
+        let joining = test_node().await;
+        registry
+            .admit(joining.id(), &token(&key, cluster_id, joining.id()))
+            .await
+            .unwrap();
+        let ticket = registry.share().await.unwrap().to_string();
+        joining
+            .db
+            .enter_cluster(key.public_key(), cluster_id.as_bytes(), Some(&ticket))
+            .unwrap();
+        let (imported, first_sync) =
+            NodeRegistry::open(&joining.db, &joining.docs, &joining.blobs, &joining.key)
+                .await
+                .unwrap();
+        // Until the first sync, the node from the ticket counts anyway.
+        assert!(imported.is_member(existing.id()).await.unwrap());
+        assert!(joining.db.registry().id().unwrap().is_none());
+
+        imported
+            .finish_first_sync(&joining.db, first_sync.expect("joining node syncs first"))
+            .await
+            .unwrap();
+
+        assert_eq!(imported.doc.id(), registry.doc.id());
+        assert_eq!(
+            joining.db.registry().id().unwrap(),
+            Some(*registry.doc.id().as_bytes())
+        );
+        assert!(imported.is_member(existing.id()).await.unwrap());
+        assert!(imported.is_member(joining.id()).await.unwrap());
+        assert_eq!(imported.list_nodes().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_founder_and_admitted_nodes_are_members() {
+        let key = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&key);
+        let registry = node.registry().await;
+        let admitted = stranger();
+
+        registry
+            .admit(admitted, &token(&key, cluster_id, admitted))
+            .await
+            .unwrap();
+
+        assert!(registry.is_member(node.id()).await.unwrap());
+        assert!(registry.is_member(admitted).await.unwrap());
+        assert!(!registry.is_member(stranger()).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn admit_needs_a_token_of_the_root_key_for_that_node() {
+        let key = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&key);
+        let registry = node.registry().await;
+        let joining = stranger();
+
+        let foreign_key = token(&root_key(), cluster_id, joining);
+        assert!(registry.admit(joining, &foreign_key).await.is_err());
+        let other_node = token(&key, cluster_id, stranger());
+        assert!(registry.admit(joining, &other_node).await.is_err());
+
+        assert!(!registry.is_member(joining).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn entries_written_by_members_do_not_make_a_node_a_member() {
+        let key = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&key);
+        let registry = node.registry().await;
+        let intruder = stranger();
+
+        // A report, garbage, and another node's valid token, each under the
+        // intruder's key.
+        registry
+            .register(intruder, Vec::new(), Vec::new())
+            .await
+            .unwrap();
+        let members_key = prefixed_key(MEMBERS_PREFIX, &intruder);
+        write_as_other_member(
+            &registry,
+            &node.docs,
+            members_key.clone(),
+            b"garbage".to_vec(),
+        )
+        .await;
+        let borrowed = token(&key, cluster_id, node.id()).to_bytes().unwrap();
+        write_as_other_member(&registry, &node.docs, members_key, borrowed).await;
+
+        assert!(!registry.is_member(intruder).await.unwrap());
+        assert!(registry.list_nodes().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_removed_node_is_no_member_and_not_listed() {
+        let key = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&key);
+        let registry = node.registry().await;
+        let removed = stranger();
+        registry
+            .admit(removed, &token(&key, cluster_id, removed))
+            .await
+            .unwrap();
+        registry
+            .register(node.id(), Vec::new(), Vec::new())
+            .await
+            .unwrap();
+        registry
+            .register(removed, Vec::new(), Vec::new())
+            .await
+            .unwrap();
+        let mut candidates = Box::pin(registry.removal_candidates().await.unwrap());
+
+        assert!(
+            registry
+                .remove(&removal(&key, cluster_id, removed))
+                .await
+                .unwrap()
+        );
+
+        assert!(!registry.is_member(removed).await.unwrap());
+        assert!(registry.is_member(node.id()).await.unwrap());
+        let listed: Vec<_> = registry
+            .list_nodes()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.node_id)
+            .collect();
+        assert_eq!(listed, vec![*node.id().as_bytes()]);
+        let announced = tokio::time::timeout(Duration::from_secs(5), candidates.next())
+            .await
+            .unwrap();
+        assert_eq!(announced, Some(removed));
+    }
+
+    #[tokio::test]
+    async fn a_removal_needs_the_root_key() {
+        let key = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&key);
+        let registry = node.registry().await;
+        let member = stranger();
+        registry
+            .admit(member, &token(&key, cluster_id, member))
+            .await
+            .unwrap();
+
+        let forged = removal(&root_key(), cluster_id, member);
+        assert!(registry.remove(&forged).await.is_err());
+        // Written straight into the document by a member.
+        write_as_other_member(
+            &registry,
+            &node.docs,
+            prefixed_key(REMOVED_PREFIX, &member),
+            forged.to_bytes().unwrap(),
+        )
+        .await;
+
+        assert!(registry.is_member(member).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_removal_cannot_be_undone() {
+        let key = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&key);
+        let registry = node.registry().await;
+        let removed = stranger();
+        let joined = token(&key, cluster_id, removed);
+        registry.admit(removed, &joined).await.unwrap();
+        registry
+            .remove(&removal(&key, cluster_id, removed))
+            .await
+            .unwrap();
+
+        // Newer entries from another member: garbage, and a deletion, whose
+        // empty entry hides older entries from "latest per key" queries.
+        let removed_key = prefixed_key(REMOVED_PREFIX, &removed);
+        write_as_other_member(
+            &registry,
+            &node.docs,
+            removed_key.clone(),
+            b"garbage".to_vec(),
+        )
+        .await;
+        let other = node.docs.author_create().await.unwrap();
+        registry.doc.del(other, removed_key).await.unwrap();
+
+        assert!(!registry.is_member(removed).await.unwrap());
+        assert!(registry.admit(removed, &joined).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn removing_a_node_that_is_no_member_reports_it() {
+        let key = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&key);
+        let registry = node.registry().await;
+
+        let unknown = stranger();
+        assert!(
+            !registry
+                .remove(&removal(&key, cluster_id, unknown))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_report_written_by_another_member_does_not_count() {
+        let node = test_node().await;
+        node.found(&root_key());
+        let registry = node.registry().await;
+        let own: SocketAddr = "127.0.0.1:11204".parse().unwrap();
+        registry
+            .register(node.id(), vec!["own".to_owned()], vec![own])
+            .await
+            .unwrap();
+
+        // Newer than the node's own report, under the same key.
+        let forged = NodeRegistryEntry {
+            node_id: *node.id().as_bytes(),
+            capabilities: vec!["forged".to_owned()],
+            addrs: vec!["10.9.9.9:1".parse().unwrap()],
+        };
+        write_as_other_member(
+            &registry,
+            &node.docs,
+            prefixed_key(NODES_PREFIX, &node.id()),
+            postcard::to_stdvec(&forged).unwrap(),
+        )
+        .await;
+
+        let listed = registry.list_nodes().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].capabilities, ["own"]);
+        assert_eq!(registry.reported_addrs(node.id()).await.unwrap(), [own]);
+    }
+
+    #[tokio::test]
+    async fn a_report_for_another_node_is_not_listed() {
+        let key = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&key);
+        let registry = node.registry().await;
+        let other_member = stranger();
+        registry
+            .admit(other_member, &token(&key, cluster_id, other_member))
+            .await
+            .unwrap();
+
+        // This node writes the report, not the member it is about.
+        registry
+            .register(other_member, Vec::new(), Vec::new())
+            .await
+            .unwrap();
+
+        assert!(registry.list_nodes().await.unwrap().is_empty());
+        assert!(
+            registry
+                .reported_addrs(other_member)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_report_does_not_hide_the_others() {
+        let node = test_node().await;
+        node.found(&root_key());
+        let registry = node.registry().await;
+        registry
+            .register(node.id(), Vec::new(), Vec::new())
+            .await
+            .unwrap();
+
+        let broken = prefixed_key(NODES_PREFIX, &stranger());
+        write_as_other_member(&registry, &node.docs, broken, b"\xff".to_vec()).await;
+
+        assert_eq!(registry.list_nodes().await.unwrap().len(), 1);
+    }
+}

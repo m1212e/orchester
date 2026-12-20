@@ -1,0 +1,299 @@
+//! The orchester daemon: the long-running process on each node.
+
+pub mod cluster_id;
+pub mod control;
+mod gate;
+pub mod join;
+pub mod node_identity;
+pub mod node_info;
+mod node_registry;
+pub mod removal;
+pub mod signed;
+
+use config::AppConfig;
+use db::Db;
+use iroh::{
+    PublicKey,
+    endpoint::{BindOpts, Builder, Connection, presets},
+    protocol::{AcceptError, ProtocolHandler, Router},
+};
+use iroh_blobs::{ALPN as BLOBS_ALPN, BlobsProtocol, store::fs::FsStore};
+use iroh_docs::{ALPN as DOCS_ALPN, protocol::Docs};
+use iroh_gossip::{ALPN as GOSSIP_ALPN, net::Gossip};
+use n0_future::StreamExt;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use cluster_id::ClusterId;
+use control::ControlServer;
+use gate::MembershipGate;
+use join::JoinProtocol;
+use node_info::NodeInfo;
+use node_registry::NodeRegistry;
+use removal::RemovalNotices;
+use std::future::Future;
+use std::sync::Arc;
+use tokio::sync::Notify;
+
+/// ALPN identifying the orchester peer protocol. Bumping the version breaks
+/// compatibility with nodes running an older/newer daemon.
+const ALPN: &[u8] = b"orchester/peer/0";
+
+/// An endpoint builder that uses number 0's public relays and address
+/// lookup only if the config allows it.
+pub fn endpoint_builder(config: &AppConfig) -> Builder {
+    if config.n0_services {
+        iroh::Endpoint::builder(presets::N0)
+    } else {
+        iroh::Endpoint::builder(presets::Minimal)
+    }
+}
+
+/// Runs the daemon until it is interrupted or the node is removed from the
+/// cluster.
+pub async fn run(db: &Db, config: &AppConfig) -> anyhow::Result<()> {
+    run_until(db, config, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+}
+
+/// Runs the daemon until `shutdown` completes or the node is removed from
+/// the cluster.
+pub async fn run_until(
+    db: &Db,
+    config: &AppConfig,
+    shutdown: impl Future<Output = ()>,
+) -> anyhow::Result<()> {
+    let cluster_id = ClusterId::load(db)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "This node is not part of a cluster yet. Run `orchester init` or `orchester join` first."
+        )
+    })?;
+    let root_key = db
+        .root_key()
+        .get()?
+        .ok_or_else(|| anyhow::anyhow!("This node has no root key"))?;
+    let secret_key = node_identity::load_or_create(db)?;
+    let registry_key = secret_key.clone();
+
+    // Joining is how a node becomes a member, and a removed node can only
+    // be told over an open protocol, so only those are open to everyone.
+    let gate = MembershipGate::new(&[join::ALPN, removal::ALPN]);
+
+    let endpoint = endpoint_builder(config)
+        .secret_key(secret_key)
+        .hooks(gate.clone())
+        .bind_addr(SocketAddr::new(
+            Ipv4Addr::UNSPECIFIED.into(),
+            config.iroh_port,
+        ))?
+        // IPv6 is optional so the daemon still starts on IPv4-only hosts.
+        .bind_addr_with_opts(
+            SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), config.iroh_port),
+            BindOpts::default().set_is_required(false),
+        )?
+        .bind()
+        .await?;
+
+    tracing::info!(node_id = %endpoint.id(), "starting orchester daemon");
+
+    let blobs = FsStore::load(config.iroh_blobs_path()).await?;
+    let gossip = Gossip::builder().spawn(endpoint.clone());
+    std::fs::create_dir_all(config.iroh_docs_path())?;
+    let docs = Docs::persistent(config.iroh_docs_path())
+        .spawn(endpoint.clone(), (*blobs).clone(), gossip.clone())
+        .await?;
+
+    let (node_registry, first_sync) = NodeRegistry::open(db, &docs, &blobs, &registry_key).await?;
+    let own_id = endpoint.id();
+    if node_registry.is_removed(own_id).await? {
+        anyhow::bail!("{REMOVED}");
+    }
+    gate.set_members(node_registry.clone());
+
+    let removed = Arc::new(Notify::new());
+    tokio::spawn(watch_removals(
+        node_registry.clone(),
+        gate.clone(),
+        endpoint.clone(),
+        removed.clone(),
+    ));
+
+    let iroh_port = endpoint
+        .bound_sockets()
+        .iter()
+        .find(|addr| addr.is_ipv4())
+        .map_or(config.iroh_port, |addr| addr.port());
+    let _control = ControlServer::start(
+        &config.control_socket_path(),
+        NodeInfo {
+            node_id: endpoint.id(),
+            iroh_port,
+            cluster_id: Some(cluster_id),
+        },
+        node_registry.clone(),
+    )?;
+    node_registry
+        .register(
+            endpoint.id(),
+            Vec::new(),
+            endpoint.addr().ip_addrs().copied().collect(),
+        )
+        .await?;
+
+    let router = Router::builder(endpoint.clone())
+        .accept(
+            join::ALPN,
+            JoinProtocol {
+                registry: node_registry.clone(),
+            },
+        )
+        .accept(
+            removal::ALPN,
+            RemovalNotices {
+                root_key,
+                cluster_id,
+                own_id,
+                removed: removed.clone(),
+            },
+        )
+        .accept(ALPN, PeerProtocol)
+        .accept(BLOBS_ALPN, BlobsProtocol::new(&blobs, None))
+        .accept(GOSSIP_ALPN, gossip)
+        .accept(DOCS_ALPN, docs)
+        .spawn();
+
+    // Only after the router is up, so the other nodes can sync back.
+    if let Some(first_sync) = first_sync {
+        node_registry.finish_first_sync(db, first_sync).await?;
+    }
+    node_registry.start_sync(endpoint.id()).await?;
+
+    tracing::info!(
+        nodes = ?node_registry.list_nodes().await?,
+        "registered self in the node registry"
+    );
+
+    tracing::info!("listening, press ctrl-c to stop");
+    let outcome = tokio::select! {
+        _ = shutdown => Ok(()),
+        _ = removed.notified() => Err(anyhow::anyhow!("{REMOVED}")),
+    };
+
+    tracing::info!("shutting down");
+    router.shutdown().await?;
+
+    outcome
+}
+
+const REMOVED: &str =
+    "This node was removed from the cluster. Set it up again to rejoin it with a new node id.";
+
+/// Closes the connections to nodes removed from the cluster and tells them,
+/// and reports when this node was removed.
+async fn watch_removals(
+    registry: NodeRegistry,
+    gate: MembershipGate<NodeRegistry>,
+    endpoint: iroh::Endpoint,
+    removed: Arc<Notify>,
+) {
+    let own_id = endpoint.id();
+    let mut candidates = match registry.removal_candidates().await {
+        Ok(candidates) => std::pin::pin!(candidates),
+        Err(e) => {
+            tracing::error!(error = %e, "cannot watch for removed nodes");
+            return;
+        }
+    };
+
+    while let Some(node_id) = candidates.next().await {
+        match registry.is_removed(node_id).await {
+            Ok(true) if node_id == own_id => {
+                removed.notify_one();
+                return;
+            }
+            Ok(true) => {
+                tracing::info!(%node_id, "node removed from the cluster");
+                gate.disconnect(node_id);
+                tokio::spawn(tell_removed(registry.clone(), endpoint.clone(), node_id));
+            }
+            Ok(false) => tracing::warn!(%node_id, "ignoring a removal not signed by the root key"),
+            Err(e) => tracing::warn!(%node_id, error = %e, "could not check a removal"),
+        }
+    }
+}
+
+/// Tells a removed node that it was removed, so it stops.
+async fn tell_removed(registry: NodeRegistry, endpoint: iroh::Endpoint, node_id: PublicKey) {
+    let told = async {
+        let removal = registry
+            .removal_of(node_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("the removal is gone"))?;
+        let addrs = registry.reported_addrs(node_id).await?;
+        let node =
+            iroh::EndpointAddr::from_parts(node_id, addrs.into_iter().map(iroh::TransportAddr::Ip));
+        removal::notify(&endpoint, node, &removal).await
+    };
+    if let Err(e) = told.await {
+        tracing::debug!(%node_id, error = %e, "could not tell the node it was removed");
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PeerProtocol;
+
+impl ProtocolHandler for PeerProtocol {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        tracing::info!(peer = %connection.remote_id(), "accepted connection");
+        connection.closed().await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::RelayMode;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn peer_protocol_accepts_direct_connection() {
+        let server_endpoint = iroh::Endpoint::builder(presets::N0)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .expect("server endpoint should bind");
+        let router = Router::builder(server_endpoint)
+            .accept(ALPN, PeerProtocol)
+            .spawn();
+
+        let server_addr = router.endpoint().addr();
+        let server_id = router.endpoint().id();
+
+        let client = iroh::Endpoint::builder(presets::N0)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .expect("client endpoint should bind");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let conn = client
+                .connect(server_addr, ALPN)
+                .await
+                .expect("client should connect to server over the orchester ALPN");
+
+            assert_eq!(conn.remote_id(), server_id);
+
+            conn.close(0u32.into(), b"bye");
+            client.close().await;
+        })
+        .await
+        .expect("connection did not complete within timeout");
+
+        router
+            .shutdown()
+            .await
+            .expect("router should shut down cleanly");
+    }
+}

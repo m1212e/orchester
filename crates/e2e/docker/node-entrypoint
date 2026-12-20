@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# What runs on a node besides orchester: sshd, which the admin's machine
+# reaches the node through, and a stand-in for the systemd user manager,
+# which runs the unit `orchester init` or `orchester join` installed and
+# restarts it when it fails.
+set -uo pipefail
+
+unit=/root/.config/systemd/user/orchester.service
+enabled=/run/orchester/enabled # written by the systemctl stand-in
+
+ssh-keygen -A >/dev/null
+# SSH sessions start with a fresh environment; pass on the settings the
+# container was started with.
+echo "SetEnv $(env | grep -E '^(ORCHESTER_|RUST_LOG=|NO_COLOR=|LLVM_PROFILE_FILE=)' | tr '\n' ' ')" \
+    >>/etc/ssh/sshd_config.d/orchester.conf
+/usr/sbin/sshd -e || exit 1
+
+# The daemon stops cleanly on SIGINT (ctrl-c), which also writes its
+# coverage profile.
+stopping=
+pid=
+trap 'stopping=1; [ -n "$pid" ] && kill -INT "$pid" 2>/dev/null' INT TERM
+
+while [ -z "$stopping" ]; do
+    if [ ! -e "$enabled" ]; then
+        sleep 0.2
+        continue
+    fi
+
+    $(sed -n 's/^ExecStart=//p' "$unit") &
+    pid=$!
+    wait "$pid"
+    status=$?
+    if [ -n "$stopping" ]; then
+        # The signal interrupted the wait, not the daemon.
+        wait "$pid"
+        break
+    fi
+    pid=
+
+    # Restart=on-failure
+    if [ "$status" = 0 ]; then
+        rm -f "$enabled"
+    else
+        echo "orchester.service failed with status $status, restarting" >&2
+        sleep 2 # RestartSec
+    fi
+done

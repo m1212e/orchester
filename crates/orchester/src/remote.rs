@@ -1,0 +1,226 @@
+use anyhow::Context;
+use clap::Args;
+use ssh_key::PublicKey;
+use std::ffi::OsString;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use daemon::node_info::NodeInfo;
+
+use crate::join::Peer;
+use crate::known_nodes::KnownNodes;
+
+/// Which node a command talks to.
+#[derive(Args, Debug)]
+pub struct TargetArgs {
+    #[arg(
+        long,
+        conflicts_with = "via",
+        help = "Ask the daemon on this machine, which must be a node of the cluster"
+    )]
+    pub local: bool,
+    #[arg(
+        long,
+        value_name = "[USER@]HOST",
+        help = "The node to ask, reached over SSH [default: the nodes in the cluster file]"
+    )]
+    pub via: Option<String>,
+    #[command(flatten)]
+    pub remote: RemoteArgs,
+}
+
+/// Runs `action` on the first node that answers: the one given with --via,
+/// else each node in the cluster file. `except` is a node id to leave out.
+pub fn on_any_node<T>(
+    target: &TargetArgs,
+    known: &KnownNodes,
+    except: Option<&str>,
+    action: impl Fn(&Remote) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let targets: Vec<String> = match &target.via {
+        Some(via) => vec![via.clone()],
+        None => known
+            .nodes
+            .iter()
+            .filter(|node| Some(node.node_id.as_str()) != except)
+            .filter_map(|node| node.ssh.clone())
+            .collect(),
+    };
+    if targets.is_empty() {
+        anyhow::bail!("No node to ask is known. Pass one with --via.");
+    }
+
+    for target_name in &targets {
+        match Remote::new(target_name, &target.remote).and_then(|remote| action(&remote)) {
+            Ok(result) => return Ok(result),
+            Err(e) => eprintln!("Could not reach {target_name}: {e:#}"),
+        }
+    }
+    anyhow::bail!("None of the nodes could be asked.")
+}
+
+/// How orchester is run on a machine reached over SSH.
+#[derive(Args, Debug)]
+#[command(next_help_heading = "Remote machine")]
+pub struct RemoteArgs {
+    #[arg(
+        long,
+        env = "ORCHESTER_REMOTE_BIN",
+        default_value = "orchester",
+        help = "The orchester binary to run on the remote machine, if it is not on the PATH of SSH sessions"
+    )]
+    pub remote_bin: String,
+    #[arg(
+        long,
+        env = "ORCHESTER_SSH",
+        default_value = "ssh",
+        help = "The ssh client to run"
+    )]
+    pub ssh: OsString,
+}
+
+/// A machine reached over SSH, as `[user@]host`, with orchester installed.
+pub struct Remote {
+    target: String,
+    bin: String,
+    ssh: OsString,
+}
+
+impl Remote {
+    pub fn new(target: &str, args: &RemoteArgs) -> anyhow::Result<Self> {
+        // ssh would read a leading dash as one of its own options.
+        if target.is_empty() || target.starts_with('-') {
+            anyhow::bail!("Invalid SSH target `{target}`. Expected [user@]host.");
+        }
+
+        Ok(Self {
+            target: target.to_owned(),
+            bin: args.remote_bin.clone(),
+            ssh: args.ssh.clone(),
+        })
+    }
+
+    /// Asks the remote node for its id.
+    pub fn node_info(&self) -> anyhow::Result<NodeInfo> {
+        NodeInfo::parse(&self.run(&format!("{} id", self.bin), None)?)
+    }
+
+    /// Initializes a cluster on the remote machine with the given root key
+    /// and returns the new node's id.
+    pub fn init(&self, root_key: &PublicKey) -> anyhow::Result<NodeInfo> {
+        let command = format!("{} init --pubkey -", self.bin);
+        NodeInfo::parse(&self.run(&command, Some(&root_key.to_openssh()?))?)
+    }
+
+    /// The target as given, `[user@]host` or an SSH alias.
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    /// Removes a node from the cluster through the node on the remote
+    /// machine, with a removal signed by the root key.
+    pub fn remove_node(&self, node_id: &iroh::PublicKey, removal: &str) -> anyhow::Result<()> {
+        let command = format!(
+            "{} node remove --local {node_id} --removal-file -",
+            self.bin
+        );
+        self.run(&command, Some(removal))?;
+        Ok(())
+    }
+
+    /// Asks the remote node for the members of the cluster, as text.
+    pub fn nodes(&self) -> anyhow::Result<String> {
+        self.run(&format!("{} nodes --local", self.bin), None)
+    }
+
+    /// Joins the remote machine to the cluster through one of the given
+    /// peers and returns the new node's id.
+    pub fn join(&self, token: &str, peers: &[Peer]) -> anyhow::Result<NodeInfo> {
+        // Peers only hold host name characters, but an IPv6 address comes in
+        // brackets, which the shell would expand.
+        let peer_args: String = peers
+            .iter()
+            .map(|peer| format!(" --peer '{peer}'"))
+            .collect();
+        let command = format!("{} join --token-file -{peer_args}", self.bin);
+        NodeInfo::parse(&self.run(&command, Some(token))?)
+    }
+
+    /// The host name ssh connects to for this target, with the user's SSH
+    /// config (aliases) applied.
+    pub fn host(&self) -> String {
+        let configured = Command::new(&self.ssh)
+            .args(["-G", "--", &self.target])
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .find_map(|line| line.strip_prefix("hostname ").map(str::to_owned))
+            });
+
+        configured.unwrap_or_else(|| host_of(&self.target).to_owned())
+    }
+
+    /// Runs a command in the remote shell and returns its stdout. The
+    /// remote's stderr goes to our own.
+    fn run(&self, command: &str, stdin: Option<&str>) -> anyhow::Result<String> {
+        let mut child = Command::new(&self.ssh)
+            .args(["--", &self.target, command])
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("Failed to run ssh")?;
+
+        if let Some(input) = stdin {
+            // Dropping the handle closes the pipe so the remote sees EOF.
+            let mut pipe = child.stdin.take().expect("stdin is piped");
+            pipe.write_all(input.as_bytes())?;
+        }
+
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "`{command}` on {} failed with {}",
+                self.target,
+                output.status
+            );
+        }
+
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+}
+
+fn host_of(target: &str) -> &str {
+    target.rsplit_once('@').map_or(target, |(_, host)| host)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Remote, RemoteArgs, host_of};
+
+    fn args() -> RemoteArgs {
+        RemoteArgs {
+            remote_bin: "orchester".into(),
+            ssh: "ssh".into(),
+        }
+    }
+
+    #[test]
+    fn rejects_targets_ssh_would_read_as_options() {
+        assert!(Remote::new("-oProxyCommand=evil", &args()).is_err());
+        assert!(Remote::new("", &args()).is_err());
+    }
+
+    #[test]
+    fn host_of_strips_the_user() {
+        assert_eq!(host_of("admin@server1"), "server1");
+        assert_eq!(host_of("server1"), "server1");
+    }
+}

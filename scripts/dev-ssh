@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Stand-in for ssh in the dev loop (set as ORCHESTER_SSH by `just client`):
+# the host "nodeN" is dev node N on this machine, with the same environment
+# the justfile gives it.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+
+if [ "$1" = "-G" ]; then
+    echo "hostname 127.0.0.1"
+    exit 0
+fi
+[ "$1" = "--" ] && shift
+target=$1
+shift
+
+n=${target##*node}
+if ! [[ "$n" =~ ^[0-9]+$ ]]; then
+    echo "dev-ssh: unknown host '$target' (expected nodeN)" >&2
+    exit 255
+fi
+
+dir="$root/.dev/node$n"
+mkdir -p -m 700 "$dir"
+export ORCHESTER_DATA_DIR="$dir" ORCHESTER_IROH_PORT=$((11203 + n))
+export PATH="$root/target/debug:$PATH"
+exec sh -c "$*"

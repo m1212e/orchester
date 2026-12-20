@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Entry point of the builder image, run in the mounted workspace.
+#
+#   builder build    build the instrumented orchester binary
+#   builder test     run the unit tests, recording coverage
+#   builder clean    forget the coverage recorded so far
+#   builder report   write the coverage report and print it as a tar archive
+set -euo pipefail
+
+# The e2e profile is the dev profile taking the paths of a release build.
+profile=e2e
+# Everything but the report goes to stderr; stdout is for the archive.
+exec 3>&1 1>&2
+
+eval "$(cargo llvm-cov show-env --sh 2>/dev/null)"
+
+case "${1:-}" in
+    build)
+        cargo build --locked --profile "$profile" -p orchester
+        ;;
+    test)
+        cargo test --locked --profile "$profile" --workspace --exclude e2e
+        ;;
+    clean)
+        cargo llvm-cov clean --profraw-only
+        ;;
+    report)
+        out=/target/coverage
+        rm -rf "$out" && mkdir -p "$out"
+        cargo llvm-cov report --profile "$profile" --html --output-dir "$out"
+        cargo llvm-cov report --profile "$profile" --lcov --output-path "$out/lcov.info"
+        cargo llvm-cov report --profile "$profile" >"$out/summary.txt"
+        tar -C "$out" -c . >&3
+        ;;
+    *)
+        echo "usage: builder build|test|clean|report" >&2
+        exit 2
+        ;;
+esac

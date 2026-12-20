@@ -1,0 +1,89 @@
+use redb::Database;
+
+use crate::value::StoredValue;
+
+pub(crate) const TICKET_NAME: &str = "registry_ticket";
+
+/// Where this node finds the cluster's node registry document: its id once
+/// the daemon has opened it, or the ticket received when joining, until the
+/// daemon has imported it.
+pub struct RegistryStore<'db> {
+    id: StoredValue<'db>,
+    ticket: StoredValue<'db>,
+}
+
+impl<'db> RegistryStore<'db> {
+    pub(crate) fn new(db: &'db Database) -> Self {
+        Self {
+            id: StoredValue::new(db, "registry_id"),
+            ticket: StoredValue::new(db, TICKET_NAME),
+        }
+    }
+
+    pub fn id(&self) -> anyhow::Result<Option<[u8; 32]>> {
+        self.id
+            .get()?
+            .map(|bytes| {
+                <[u8; 32]>::try_from(bytes)
+                    .map_err(|_| anyhow::anyhow!("stored registry id has unexpected length"))
+            })
+            .transpose()
+    }
+
+    /// Stores the id of the opened registry. The ticket is not needed any
+    /// more after that, so it is removed.
+    pub fn set_id(&self, id: &[u8; 32]) -> anyhow::Result<()> {
+        self.id.set(id)?;
+        self.ticket.remove()
+    }
+
+    pub fn ticket(&self) -> anyhow::Result<Option<String>> {
+        self.ticket
+            .get()?
+            .map(|bytes| {
+                String::from_utf8(bytes)
+                    .map_err(|_| anyhow::anyhow!("stored registry ticket is not valid text"))
+            })
+            .transpose()
+    }
+
+    pub fn set_ticket(&self, ticket: &str) -> anyhow::Result<()> {
+        self.ticket.set(ticket.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_support::temp_db;
+
+    #[test]
+    fn empty_store_has_neither_id_nor_ticket() {
+        let (_dir, db) = temp_db();
+        let store = db.registry();
+
+        assert!(store.id().unwrap().is_none());
+        assert!(store.ticket().unwrap().is_none());
+    }
+
+    #[test]
+    fn ticket_round_trips() {
+        let (_dir, db) = temp_db();
+        let store = db.registry();
+
+        store.set_ticket("docabc").unwrap();
+
+        assert_eq!(store.ticket().unwrap().as_deref(), Some("docabc"));
+    }
+
+    #[test]
+    fn setting_the_id_removes_the_ticket() {
+        let (_dir, db) = temp_db();
+        let store = db.registry();
+        store.set_ticket("docabc").unwrap();
+
+        store.set_id(&[3; 32]).unwrap();
+
+        assert_eq!(store.id().unwrap(), Some([3; 32]));
+        assert!(store.ticket().unwrap().is_none());
+    }
+}

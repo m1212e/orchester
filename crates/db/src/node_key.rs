@@ -1,48 +1,27 @@
-use redb::{Database, ReadableDatabase, WriteTransaction};
+use redb::Database;
 
-use crate::table::Table;
-
-const NODE_KEY: &str = "node_secret_key";
-
-struct NodeKeyTable;
-
-impl Table for NodeKeyTable {
-    type Key = &'static str;
-    type Value = &'static [u8];
-
-    const NAME: &'static str = "node_secret_key";
-}
-
-pub(crate) fn init_table(txn: &WriteTransaction) -> Result<(), redb::TableError> {
-    NodeKeyTable::init(txn)
-}
+use crate::value::StoredValue;
 
 pub struct NodeKeyStore<'db> {
-    db: &'db Database,
+    value: StoredValue<'db>,
 }
 
 impl<'db> NodeKeyStore<'db> {
     pub(crate) fn new(db: &'db Database) -> Self {
-        Self { db }
+        Self {
+            value: StoredValue::new(db, "node_secret_key"),
+        }
     }
 
     pub fn set(&self, secret_key_bytes: &[u8; 32]) -> anyhow::Result<()> {
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(NodeKeyTable::definition())?;
-            table.insert(NODE_KEY, secret_key_bytes.as_slice())?;
-        }
-        txn.commit()?;
-        Ok(())
+        self.value.set(secret_key_bytes)
     }
 
     pub fn get(&self) -> anyhow::Result<Option<[u8; 32]>> {
-        let txn = self.db.begin_read()?;
-        let table = txn.open_table(NodeKeyTable::definition())?;
-        table
-            .get(NODE_KEY)?
-            .map(|v| {
-                <[u8; 32]>::try_from(v.value())
+        self.value
+            .get()?
+            .map(|bytes| {
+                <[u8; 32]>::try_from(bytes)
                     .map_err(|_| anyhow::anyhow!("stored node key has unexpected length"))
             })
             .transpose()
