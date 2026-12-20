@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
 """Check that an agent's pull request keeps the rules in docs/specs/README.md.
 
-    scripts/guard-pr <base-sha> <head-sha> "<pull request title>"
+    scripts/guard-pr <base-sha> <head-sha> "<pull request title>" [<head branch>]
 
 An agent PR is one whose title starts with a task id from tasks/tasks.toml
-("R2: …", "D3.1: …") or with "FIX:" (a fix for a red main). Any other PR passes
-untouched. For an agent PR this fails when it:
+("R2: …", "D3.1: …") or with "FIX:" (a fix for a red main), or whose head
+branch is `task/…` or `fix/…` (agents always use those). A PR from such a
+branch without such a title fails, so a mistyped title cannot skip the checks.
+Any other PR passes untouched. For an agent PR this fails when it:
 
 - changes a file only Felix or a supervised session may change;
 - changes anything in tasks/tasks.toml but `status` / `blocked_by` of its own task;
-- has fewer tests, or more ignored tests, than its base;
-- marks its task done while scripts/done-when does not hold (run by CI), or
-  blocks it without a question in docs/questions.md.
+- works on a task that was not `todo` on its base, or whose `depends_on` were
+  not all `done` there;
+- has fewer tests, or more ignored tests, than its base (only e2e tests in
+  crates/e2e may be ignored as "needs Docker");
+- marks its task done while a test named in its done_when already existed on
+  the base (tests are written by the task; regression tests go in
+  `keeps_passing`), or while scripts/done-when does not hold (run by CI);
+- blocks its task without a question in docs/questions.md;
+- has no entry in PROGRESS.md.
 """
 
 import os
@@ -24,8 +32,11 @@ PROTECTED = re.compile(
     r"^(orchester\.md|CLAUDE\.md|justfile|\.github/|\.claude/|scripts/|docs/specs/(?!findings/))"
 )
 TEST_ATTR = re.compile(r"#\[(?:tokio::)?test\b")
-# e2e tests are ignored on purpose until `just e2e` runs them.
-IGNORE_ATTR = re.compile(r'#\[ignore(?! = "needs Docker)')
+IGNORE_ATTR = re.compile(r"#\[ignore\b")
+# e2e tests are ignored on purpose until `just e2e` runs them; only there.
+DOCKER_IGNORE = re.compile(r'#\[ignore = "needs Docker')
+CARGO_TEST = re.compile(r"^cargo test -p \S+ (?P<path>[A-Za-z_][\w:]*)$")
+AGENT_BRANCH = re.compile(r"^(task|fix)/")
 
 
 def git(*args):
@@ -36,17 +47,37 @@ def tasks_at(sha):
     return {t["id"]: t for t in tomllib.loads(git("show", f"{sha}:tasks/tasks.toml"))["task"]}
 
 
-def count_at(sha, pattern):
+def rust_files_at(sha):
     files = [f for f in git("ls-tree", "-r", "--name-only", sha, "crates").split() if f.endswith(".rs")]
-    return sum(len(pattern.findall(git("show", f"{sha}:{f}"))) for f in files)
+    return {f: git("show", f"{sha}:{f}") for f in files}
+
+
+def count_at(sources, pattern):
+    return sum(len(pattern.findall(text)) for text in sources.values())
+
+
+def ignored_at(sources):
+    """Ignored tests, not counting e2e tests ignored until `just e2e` runs them."""
+    total = 0
+    for path, text in sources.items():
+        total += len(IGNORE_ATTR.findall(text))
+        if path.startswith("crates/e2e/"):
+            total -= len(DOCKER_IGNORE.findall(text))
+    return total
 
 
 def main():
     base, head, title = sys.argv[1:4]
+    branch = sys.argv[4] if len(sys.argv) > 4 else ""
     base_tasks = tasks_at(base)
     match = re.match(r"^([A-Z]+\d*(?:\.\d+)?):", title)
     kind = match[1] if match else None
     if kind != "FIX" and kind not in base_tasks:
+        if AGENT_BRANCH.match(branch):
+            sys.exit(
+                f"The branch {branch} is an agent branch, but the title does not start with "
+                'a task id from tasks/tasks.toml or "FIX:" (docs/specs/README.md step 9).'
+            )
         print("Not an agent pull request; nothing to check.")
         return
 
@@ -68,17 +99,34 @@ def main():
         elif task_id != kind and before != after:
             problems.append(f"changes the status of {task_id}, which is not this PR's task")
 
-    tests_before, tests_after = count_at(base, TEST_ATTR), count_at(head, TEST_ATTR)
+    base_sources, head_sources = rust_files_at(base), rust_files_at(head)
+    tests_before, tests_after = count_at(base_sources, TEST_ATTR), count_at(head_sources, TEST_ATTR)
     if tests_after < tests_before:
         problems.append(f"has {tests_after} tests, its base {tests_before}: never delete a test")
-    ignored_before, ignored_after = count_at(base, IGNORE_ATTR), count_at(head, IGNORE_ATTR)
-    if ignored_after > ignored_before:
+    if ignored_at(head_sources) > ignored_at(base_sources):
         problems.append("ignores a test that its base runs: never skip or ignore a test")
 
+    if "PROGRESS.md" not in changed:
+        problems.append("has no entry in PROGRESS.md")
+
     if kind != "FIX":
+        base_task = base_tasks[kind]
         status = head_tasks[kind]["status"]
-        if "PROGRESS.md" not in changed:
-            problems.append("has no entry in PROGRESS.md")
+        if base_task["status"] != "todo":
+            problems.append(f'works on {kind}, which is "{base_task["status"]}" on the base, not "todo"')
+        for dependency in base_task.get("depends_on", []):
+            if base_tasks.get(dependency, {}).get("status") != "done":
+                problems.append(f"works on {kind}, but its dependency {dependency} is not done on the base")
+        if status == "done":
+            base_text = "\n".join(base_sources.values())
+            for command in base_task.get("done_when", []):
+                named = CARGO_TEST.match(command)
+                name = named["path"].split("::")[-1] if named else None
+                if name and re.search(rf"\bfn {re.escape(name)}\(", base_text):
+                    problems.append(
+                        f"names {name} in done_when, but the base already has it: a task writes its tests "
+                        "first (a test that should keep passing belongs in keeps_passing)"
+                    )
         if status == "blocked":
             if "docs/questions.md" not in changed:
                 problems.append(f"blocks {kind} without a question in docs/questions.md")

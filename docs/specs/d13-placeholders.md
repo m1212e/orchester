@@ -35,5 +35,5 @@ Tests (write first, `placeholders::tests`):
 - `placeholders_inside_a_secret_value_stay_as_they_are`.
 - `an_escaped_placeholder_is_literal`.
 - `errors_never_contain_a_value`.
-- e2e `crates/e2e/tests/secrets.rs` `a_container_gets_its_secret_in_its_environment` — `secrets set my-app/greeting` = `hello`; deploy a container with `env: #{ GREETING: secret("greeting") }` whose command writes `$GREETING` to its log; `logs` shows `hello`.
+- e2e `crates/e2e/tests/secrets.rs` `a_container_gets_its_secret_in_its_environment` — `secrets set my-app/greeting` = `hello`; deploy the test image with `env: #{ GREETING: secret("greeting") }` and `command: ["busybox", "sh", "-c", "echo $GREETING; exec busybox httpd -f -p 8080"]`; `logs` shows `hello`.
 - e2e `a_container_cannot_read_a_sibling_spaces_secret` — `ps` shows the replica failed with "is not visible".

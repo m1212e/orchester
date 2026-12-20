@@ -46,7 +46,7 @@ Steps:
 1. `cargo add -p state biscuit-auth` (the version S1 used).
 2. `crates/state/src/auth.rs`: replace the D3 body of `authorize`: root key with empty token → allowed. Otherwise parse `token` with `Biscuit::from(token, root_biscuit_key)` (fails: "the delegation token is not signed by the root key"), map the operation to its right and touched spaces (`fn touched_spaces(&Operation) -> Vec<SpacePath>`: for `Deploy` the root and every distinct container space, because a deploy replaces the whole root; for `Undeploy`/`Redeploy` the root), and run the authorizer above for each space. Any failure: `Err("the delegation token does not allow this: <first failed check>")`.
 3. Add `needs_host_access`.
-4. Keep the authorizer's limits small (`AuthorizerLimits` with max 1000 facts, 100 iterations, 1 ms in tests is too tight; use the defaults) and never use the node's time.
+4. Use `biscuit-auth`'s default `AuthorizerLimits` (do not shrink them; a 1 ms time limit makes tests flaky), and never use the node's time: the only `time` fact is the operation's clock.
 
 Tests (write first, `auth::tests`; mint tokens in the test with a `biscuit_auth::KeyPair` built from the test root key's Ed25519 private bytes):
 
@@ -67,7 +67,7 @@ Tests (write first, `auth::tests`; mint tokens in the test with a `biscuit_auth:
 
 Steps:
 
-1. `state::Operation` appends `RegisterKey { name: String, key: String /* OpenSSH public key */, rights: Vec<String>, spaces: Vec<SpacePath>, expires_at: Option<u64>, revocation_id: Vec<u8> /* root block */, seq: u64 }`. Root key only. `types::ObjectKey` appends `Key(String)`. The fold keeps `Snapshot::keys: BTreeMap<String, KeyInfo>` (append the field; `KeyInfo { version, key, rights, spaces, expires_at, revocation_id, revoked: bool }`). Key names are 1–63 characters `a-z0-9-` (reuse `is_valid_segment`); a name already registered conflicts unless superseded.
+1. `state::Operation` appends `RegisterKey { name: String, key: String /* OpenSSH public key */, rights: Vec<String>, spaces: Vec<SpacePath>, expires_at: Option<u64>, revocation_id: Vec<u8> /* root block */, seq: u64 }`. Root key only. `types::ObjectKey` appends `Key(String)`. The fold keeps `Snapshot::keys: BTreeMap<String, KeyInfo>` (append the field; `KeyInfo { version, key, rights, spaces, expires_at, revocation_id, revoked: bool }`). Key names are 1–63 characters `a-z0-9-` (reuse `is_valid_segment`). The object is `Key(name)`: registering a name again is the next version of that object (`seq` = current + 1, newest wins); a `RegisterKey` with a used `seq` is a `Conflict` like any other.
 2. `crates/orchester/src/keys.rs` `Add`: `name`, `--pubkey <file>` (default: the agent's single key that is not the root key; refuse ambiguity with "Pass --pubkey: the agent holds several keys"), `--allow <right,…>` (required; values from Q7, `host-access` allowed), `--space <prefix>` (repeatable, required), `--expires <humantime>` (optional), `--out <file>` (default `./<name>.biscuit`, mode 0600), plus `TargetArgs` and `RootKeyArgs`. Build the root block, sign it through the SSH agent exactly as `docs/specs/findings/S1.md` shows, write the token (base64url) to `--out`, then submit `RegisterKey` with `ops::submit`. Output: `Added key {name}; its token is in {path}`.
 3. Fix the help text of `--pubkey` ("[default: the key in the SSH agent that is not the root key]").
 4. `orchester deploy` and friends take `--token <file>` (in `RootKeyArgs`, renamed in help to "Signing key") — when given, they sign with the delegated key (`--pubkey` picks it from the agent) and attach the token. Put this in `root_key::sign_operation`.
@@ -168,7 +168,7 @@ Tests (write first):
 Steps:
 
 1. New `crates/orchester/src/root_key_cmd.rs` (`orchester root-key rotate --new-pubkey <file>` with `TargetArgs` and `RootKeyArgs`). Both keys must be in the agent. Read the members (`nodes`), the operations to keep (append `ControlRequest::RootSignedOperations` → `ControlResponse::KeptOperations`, reusing the D4.4 response), the next sequence (append `ControlRequest::RootSequence` → `ControlResponse::RootSequence { last: u64 }`), build the claims, sign them with the old key and the new key, and send them (`--local` via the control socket; over SSH via hidden `orchester root-key store --local --rotation-file -`).
-2. Output: `The root key is now {fingerprint}. Reissue delegation tokens with keys add.` and update the cluster file's recorded root key if R5 added one.
+2. Output: `The root key is now {fingerprint}. Reissue delegation tokens with keys add.` The cluster file records no root key, so nothing else changes on the admin's machine.
 
 Tests (write first):
 
@@ -187,12 +187,13 @@ them too.
 Steps:
 
 1. `crates/daemon/src/signed.rs`: `pub struct Endorsed<C> { pub statement: Signed<C> /* sshsig by the delegated key, same namespace */, pub token: Vec<u8> }` and `pub enum Statement<C> { Root(Signed<C>), Endorsed(Endorsed<C>) }` with `verify(&self, chain: &RootChain, right: &str, now_clock: Option<Hlc>) -> anyhow::Result<C>`: a `Root` statement as today; an `Endorsed` one checks the `sshsig` with the key inside it, then the Biscuit token (rooted in the current root key, not revoked, holder = signer, `right(<right>)`, `all_spaces(true)`; expiry against the claims' own time field: `expires_at` for join tokens, the removal's new `signed_at` field — add `RemovalClaimsV2 { cluster_id, node_id, signed_at }` for endorsed removals only, so stored root removals keep their layout).
-2. Registry values under `members/` and `removed-nodes/` may now hold either form: decode as `Signed<C>` first, then as `Endorsed<C>` (postcard formats differ; a test proves an endorsed value never decodes as a plain one). `find_valid` accepts both. `JoinProtocol` accepts an endorsed token.
+2. Endorsed statements get their own registry key prefixes, so a value is never decoded as two things: `members-endorsed/<node id>` and `removed-nodes-endorsed/<node id>` hold postcard `Endorsed<C>`; `members/` and `removed-nodes/` keep holding only root-signed `Signed<C>`, exactly as today. (Postcard cannot tell the two apart by content: an `Endorsed<C>` starts with a `Signed<C>` and `postcard::from_bytes` ignores trailing bytes.) The same author rules apply as for the plain prefixes. `find_valid` and the removal readers read both prefixes and accept a valid statement from either. `JoinProtocol` accepts an endorsed token and stores it under `members-endorsed/`. (R4, when its design pass happens, treats the two new prefixes like `members/` and `removed-nodes/`.)
 3. CLI: `token generate`, `join` and `node remove` take `--pubkey`/`--token` (D4.2) to sign as a delegated key.
 
 Tests (write first):
 
 - `signed::tests::an_endorsed_statement_verifies_with_its_token`.
 - `signed::tests::an_endorsed_statement_without_the_right_is_refused`.
+- `node_registry::tests::an_endorsed_value_under_the_plain_prefix_is_ignored` — an `Endorsed<JoinClaims>` written under `members/<id>` does not make the node a member (it is read only as `Signed<C>` there, and fails).
 - `node_registry::tests::a_node_admitted_with_a_delegated_token_is_a_member`.
 - e2e `crates/e2e/tests/keys.rs` `a_delegated_key_joins_and_removes_a_node` — `keys add ops --allow join,remove-node --space '*'`; `join node2 --pubkey ops.pub --token ops.biscuit` and later `node remove <node2> --pubkey … --token …` both work.

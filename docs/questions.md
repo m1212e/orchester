@@ -19,11 +19,10 @@ Format:
 
 # Design questions from the D0–D14 design pass (2026-12-20)
 
-The phase specs `docs/specs/d*.md` are written with the recommended answer
-to each question below. Every task that depends on a question is `blocked`
-with `blocked_by` naming it. Once Felix answers, a supervised session sets
-the tasks to `todo` (or rewrites the spec where the answer differs from the
-recommendation).
+All of Q1–Q20 were answered on 2026-12-20, and the specs and
+`orchester.md` follow the answers; the D tasks are `todo` (except those
+waiting for a spike's findings). The text below is kept as the record of
+what was asked and decided.
 
 ## Q1 — all D phases — Phase order, and splitting D9
 

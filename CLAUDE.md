@@ -11,13 +11,13 @@ Peer-to-peer container orchestrator in Rust. Single binary — daemon + CLI. No 
 - `tasks/tasks.toml` — the tasks. Change only `status` (and `blocked_by`).
 - `docs/specs/<phase>.md` — the steps and named tests for each task. Do not edit.
 - `PROGRESS.md` — append one entry per session.
-- `docs/questions.md` — where unclear or wrong specs go; then block the task and pick another.
+- `docs/questions.md` — where unclear or wrong specs go; then block the task, open the PR and end the session (one task per session).
 
 ## Commands
 
 ```bash
 just check                           # fmt + clippy -D warnings + all tests; run before every commit
-scripts/done-when <id> [--red]       # a task's done_when; --red: its named tests exist and fail
+scripts/done-when <id> [--red [--e2e]]  # a task's done_when (+ keeps_passing); --red: its named tests exist and fail
 cargo test -p <crate> <test path>    # one test, e.g. cargo test -p daemon join::tests
 just e2e [filter]                    # end-to-end tests on Docker
 just up [N] / just down              # local dev cluster

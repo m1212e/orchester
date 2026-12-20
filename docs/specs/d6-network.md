@@ -173,7 +173,7 @@ last fallback; D6.7's relay warning covers it too.
 Steps:
 
 1. Pure `net::forward::next_hop(dst_node, reachable: &BTreeMap<PublicKey, BTreeSet<PublicKey>>, own) -> Option<PublicKey>`: B itself if reachable, else the member with the highest rendezvous hash among those that report reaching B. Nodes gossip their reachable set on `Topic::Topology` as `TopologyMessage::Reachable { peers: Vec<[u8; 32]> }` (appended) every 10 s.
-2. A forwarding node accepts packets whose destination is another member's subnet and whose source is the sending peer's subnet, and sends them on; it never forwards a packet back to where it came from (no loops), and a packet is forwarded at most once (a 1-byte hop marker in front of the datagram payload).
+2. IPv6 packets (D6.9) are forwarded exactly like IPv4 ones, with the /64 counterparts of the subnets. A forwarding node accepts packets whose destination is another member's subnet and whose source is the sending peer's subnet, and sends them on; it never forwards a packet back to where it came from (no loops), and a packet is forwarded at most once (a 1-byte hop marker in front of the datagram payload).
 
 Tests (write first):
 
@@ -189,10 +189,10 @@ Tests (write first):
 Steps:
 
 1. Pure `net::v6::{cluster_prefix(cluster_id) -> Ipv6Addr, node_subnet(prefix, v4_subnet) -> Ipv6Net, mirror(prefix, v4_addr) -> Ipv6Addr}` in `crates/daemon/src/net/v6.rs`.
-2. Helper: `CreateTun`, `ContainerNetwork`, `ConfigureWireGuard` and `SetPeerRoute` take the IPv6 counterparts (append `…V6`-free: extend by appending new request variants `CreateTunDual`, `ContainerNetworkDual`, `ConfigureWireGuardDual`, `SetPeerRouteDual` only if D6.2/D6.6 already shipped without them; otherwise add the fields there before they ship — rule which). Containers get `eth0` with both addresses and both default routes; `net.ipv6.conf.all.forwarding = 1`.
+2. Helper: D6.2 and D6.6 ship first (`depends_on`), so their request variants stay as they are. Append, in this order, `HelperRequest::CreateTunDual`, `ContainerNetworkDual`, `ConfigureWireGuardDual` and `SetPeerRouteDual`: each carries the same fields as its IPv4 variant plus the IPv6 counterpart (`Ipv6Net` subnet or `Ipv6Addr` address, named `subnet_v6` / `address_v6`). The daemon sends only the `Dual` variants from now on; the helper keeps serving the old ones (a helper may be newer than its daemon during an upgrade). Containers get `eth0` with both addresses and both default routes; `net.ipv6.conf.all.forwarding = 1`.
 3. The iroh path forwards IPv6 packets the same way (source check against the peer's /64).
 4. `net::isolation` produces IPv6 sets too; the helper's nftables table is `inet`, so one ruleset covers both.
-5. `ContainerReport` already has `address: Option<Ipv4Addr>`; the IPv6 address is derived with `mirror`, so no report change. `ps` shows both in `ADDRESS` only with `--wide` (rule the flag name).
+5. `ContainerReport` already has `address: Option<Ipv4Addr>`; the IPv6 address is derived with `mirror`, so no report change. `ps` shows the IPv4 address in `ADDRESS`; with the new flag `--wide` it shows both, separated by a space.
 
 Tests (write first):
 

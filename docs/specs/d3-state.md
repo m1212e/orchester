@@ -82,21 +82,22 @@ Steps:
        pub deleted_deployments: BTreeMap<SpacePath, Tombstone>,
        pub outcomes: BTreeMap<OpHash, Outcome>,
    }
-   pub struct Deployment { pub version: OpHash, pub seq: u64, pub containers: Vec<types::Container>, pub restarts: u32 }
+   pub struct Deployment { pub version: OpHash, pub seq: u64, pub deploy_seq: u64, pub containers: Vec<types::Container>, pub restarts: u32 }
    pub struct Tombstone { pub seq: u64, pub version: OpHash }   // a deleted object
    pub enum Outcome { Applied, Conflict { current: Option<OpHash> }, Invalid { reason: String } }
    ```
    All derive `Debug, Clone, PartialEq, Default (Snapshot), Serialize, Deserialize`.
 2. `crates/state/src/auth.rs`: `pub struct Authority { pub root_key: ssh_key::PublicKey }` and `pub(crate) fn authorize(signer: &ssh_key::PublicKey, token: &[u8], operation: &Operation, authority: &Authority) -> Result<(), String>`. D3 rule: the signer's key data equals the root key's and `token` is empty; otherwise `Err("not signed by the root key")`. (D4 replaces the body.)
 3. `crates/state/src/fold.rs`: `pub fn fold(ops: &BTreeMap<OpHash, SignedOperation>, authority: &Authority) -> Snapshot`.
-   - Order the entries by `(clock, hash)`.
-   - For each: if the map key is not `op.hash()`, `Invalid("stored under another hash")`. Else `verify()`; on error `Invalid(<error>)`. Else `authorize`; on error `Invalid(<reason>)`. Else `validate` (below); else apply.
+   - First, for every entry: if the map key is not `op.hash()`, `Invalid("stored under another hash")`. Else `verify()`; on error `Invalid(<error>)`. Else `authorize`; on error `Invalid(<reason>)`. Else `validate` (below); on error `Invalid(<reason>)`. These checks look at one operation only, never at the state, so their result does not depend on order.
+   - Then group the remaining operations by object (`fn object_of(&Operation) -> ObjectId`, an exhaustive `match` with no `_` arm, so every variant a later phase appends must name its object or the crate does not compile). Objects are folded independently of each other. Within an object, take its operations in `(seq, clock, hash)` order.
    - `validate` for `Deploy`: `root` has exactly one segment; at least one container; every container's `space` is `root` or starts with `root/`; every name passes `types::is_valid_segment`; no two containers share `(space, name)`. Reason texts: "the root space must be one segment", "a deployment needs at least one container", "container {space}/{name} is outside {root}", "container name {name} is not valid", "container {space}/{name} is defined twice".
    - Apply: the object is the deployment `root` (Q5). Let `current = deployments.get(root).map(|d| d.version)`.
-     Objects are versioned by a per-object sequence number (`seq`, see "Retention" in `roadmap.md`): the first operation on an object has `seq` 1, each next one the current `seq` + 1. The fold keeps, per object, the current `seq` and the hash of the operation that set it; a deleted object keeps its `seq` (a tombstone), so a deploy after an undeploy continues the count.
-     - An operation with `seq` = current + 1 applies: `Deploy` sets `{ version: hash, seq, containers, restarts: previous restarts or 0 }` (allowed on a missing or deleted deployment, and on a live one); `Undeploy` and `Redeploy` need a live deployment (else `Invalid("no deployment named {root}")`); `Undeploy` deletes it, keeping the tombstone; `Redeploy` sets `version = hash`, `restarts += 1`.
-     - An operation with `seq` <= current is `Conflict { current }` (someone else changed it first, or an old operation was replayed); with `seq` > current + 1 it is `Invalid("sequence {seq} skips {current + 1}")`.
-     - Ties (two operations with the same next `seq`) go to the first in `(clock, hash)` order; the other is a `Conflict`.
+     Objects are versioned by a per-object sequence number (`seq`, see "Retention" in `roadmap.md`): the signer sets it to the current `seq` + 1 (the first operation on an object has `seq` 1). The fold keeps, per object, the current `seq` and the hash of the operation that set it; a deleted object keeps its `seq` (a tombstone), so a deploy after an undeploy continues the count.
+     - For each `seq` value, in ascending order, the first operation (in `(clock, hash)` order) is the candidate; every other operation with the same `seq` is `Conflict { current: Some(candidate hash) }` (someone else changed the object at the same time, or an old operation was re-signed).
+     - The candidate applies on top of the current state. Its `seq` may be more than current + 1: the operations in between were pruned by retention (D3.7) or have not synced yet, and the state an operation sets does not depend on them (below). So every node that holds the same retained set gets the same result, and a node that is missing an older operation converges once it arrives.
+     - `Deploy` sets `{ version: hash, seq, deploy_seq: seq, containers, restarts: 0 }` (allowed on a missing, deleted or live deployment). `Redeploy` needs a live deployment (else `Invalid("no deployment named {root}")`) and sets `version = hash`, `seq`, `restarts = seq - deploy_seq` (the number of operations since the deploy, which are all redeploys; so the count does not depend on pruning). `Undeploy` deletes the deployment, keeping the tombstone; when its `seq` is exactly current + 1 it needs a live deployment (else `Invalid("no deployment named {root}")`), after a gap it applies as a tombstone without that check (the deploy it removes may have been pruned).
+     - An authorized signer can set any `seq`, also a very high one; that is no new power, because the same signer may change the object anyway. `seq` 0 is `Invalid("sequence 0 is not allowed")`.
    - Record every outcome in `outcomes`. Log nothing (pure); callers log.
 4. Re-export `fold`, `Snapshot`, `Deployment`, `Outcome`, `Authority` from `lib.rs`.
 
@@ -106,7 +107,7 @@ Tests (write first, in `fold::tests`; sign with a test root key and `sign_with`)
 - `an_operation_not_signed_by_the_root_key_is_invalid` — signed by another key: `Invalid("not signed by the root key")`, no deployment.
 - `a_second_operation_with_the_same_seq_conflicts` — deploy A (`seq` 1), deploy B (`seq` 2), deploy C (`seq` 2, later clock): C is `Conflict`, the deployment is B's.
 - `an_old_operation_cannot_roll_back_a_deployment` — a first deploy (`seq` 1) re-signed with a later clock after `seq` 2 exists: `Conflict`.
-- `a_skipped_sequence_is_invalid`.
+- `a_gap_in_the_sequence_applies_on_top` — deploy (`seq` 1), then a deploy with `seq` 4 (2 and 3 never arrive): the deployment is the `seq` 4 one; a redeploy with `seq` 6 counts `restarts == 2`.
 - `a_deploy_after_an_undeploy_continues_the_sequence` — deploy (1), undeploy (2), deploy (3) applies; a replayed deploy with `seq` 1 conflicts.
 - `undeploy_removes_and_redeploy_counts_restarts` — deploy, redeploy twice: `restarts == 2`, `version` is the last redeploy's hash; undeploy: gone.
 - `a_deploy_with_a_container_outside_its_root_is_invalid` — container in `other/x` under root `my-app`: `Invalid("container other/x is outside my-app")`.
@@ -230,7 +231,11 @@ Tests (write first):
 
 Steps:
 
-1. `crates/state/src/retention.rs`: pure `pub fn retained(ops: &BTreeMap<OpHash, SignedOperation>, snapshot: &Snapshot) -> BTreeSet<OpHash>` implementing the rules in `roadmap.md`; `fold` ignores every operation not in `retained` (so every node folds the same set whether or not it already deleted the entries), and `Snapshot` reports `pruned: usize`.
+1. `crates/state/src/retention.rs`: pure `pub fn retained(ops: &BTreeMap<OpHash, SignedOperation>, authority: &Authority) -> BTreeSet<OpHash>` implementing the rules in `roadmap.md` "Retention". It looks only at the operation set and the authority, never at a snapshot, so there is no circle between fold and retention:
+   - An operation that passes the one-operation checks of D3.2 (hash, signature, authorization, `validate`) is a *candidate*. Per object (`object_of`), keep the candidates whose `seq` is among the 5 highest distinct `seq` values of that object, plus the object's *anchor* (`fn anchor_of`, an exhaustive `match` like `object_of`: for a deployment, its `Deploy` with the highest `seq` unless an `Undeploy` has a higher one; `None` for every other object until a phase says otherwise), plus the operations that later phases list as always kept (`RegisterKey`, `RevokeKey`, …). Of the kept candidates, the losers of a `seq` (same `seq`, not the first) are dropped once their clock is more than 30 days before the newest clock in the set.
+   - Every other operation (not a candidate, or below the window) is kept only while its clock is at most 30 days before the newest clock in the set, so its outcome can still be reported, and dropped after that.
+   - `retained(retained set)` equals the retained set (idempotent), so pruning never changes the result.
+   `fold` first computes `retained` and folds only that set (so every node folds the same set whether or not it already deleted the entries). An operation that is not retained gets no `Applied`: it is `Conflict { current }` if it is a candidate below its object's window (an old version, or a replayed one), otherwise its D3.2 outcome. `Snapshot` reports `pruned: usize`.
 2. `ClusterState`: after each fold, delete this node's own entries (`doc.del(author, key)`) for operations that are no longer retained. Entries other members wrote are deleted by those members running the same rule; entries of removed nodes stay on disk but never count.
 3. Log once per run how many operations were pruned.
 
@@ -240,5 +245,7 @@ Tests (write first):
 - `retention::tests::keeps_tombstones_and_root_statements`.
 - `retention::tests::drops_conflicts_and_invalid_operations_after_thirty_days_of_cluster_time`.
 - `fold::tests::pruning_does_not_change_the_snapshot` — fold of all operations and fold of only the retained ones give the same deployments.
-- `fold::tests::a_replayed_pruned_operation_cannot_roll_back` — after pruning `seq` 1–3 of an object at `seq` 8, re-adding the `seq` 2 operation is a `Conflict`.
+- `fold::tests::a_replayed_pruned_operation_cannot_roll_back` — after pruning `seq` 1–3 of an object at `seq` 8, re-adding the `seq` 2 operation is a `Conflict` and the deployment stays at `seq` 8.
+- `retention::tests::keeps_the_deploy_that_a_live_deployment_runs` — a deploy (`seq` 1) followed by seven redeploys: the deploy is retained with the last five redeploys, and the fold of the retained set has the deploy's containers and `restarts == 7`.
+- `retention::tests::retention_is_idempotent`.
 - `cluster_state::tests::a_node_deletes_its_own_pruned_entries`.

@@ -3,12 +3,25 @@
 
     scripts/done-when R2          # every command must pass: the task is done
     scripts/done-when R2 --red    # every named test must exist and fail: tests written first
+    scripts/done-when R2 --red --e2e   # also run each named e2e test (needs Docker); it must fail
     scripts/done-when R2 --skip-just   # leave out `just check` / `just e2e` (CI runs them itself)
 
 A plain `cargo test -p <crate> <path>` exits 0 when no test matches <path>,
 so a misspelt test name would count as passing. This script runs each named
-test with `--exact` and requires that exactly one test ran. Every other entry
-is run as a shell command from the repository root and must exit 0.
+test with `--exact` and requires that exactly one test ran.
+
+A named e2e test is written in tasks.toml as
+`grep -q 'fn <name>()' crates/e2e/tests/<file>.rs`. The script checks that
+the file defines it as a real e2e test: `#[test]`, then
+`#[ignore = "needs Docker…"]`, then `fn <name>()` with a body that does
+something. CI's `e2e` job runs it; with `--e2e`, so does this script.
+
+`keeps_passing` lists tests that guard behaviour which already works (a
+regression test). They run like `done_when` entries, but `--red` leaves
+them out, because they pass before the change too.
+
+Every other entry is run as a shell command from the repository root and
+must exit 0.
 """
 
 import re
@@ -19,6 +32,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CARGO_TEST = re.compile(r"^cargo test -p (?P<crate>\S+) (?P<path>[A-Za-z_][\w:]*)$")
+E2E_TEST = re.compile(r"^grep -q 'fn (?P<name>\w+)\(\)' (?P<file>crates/e2e/tests/[\w/]+\.rs)$")
 RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed;", re.M)
 
 
@@ -45,23 +59,75 @@ def run_named_test(crate, path):
     return proc.returncode, passed, failed, output
 
 
+def e2e_test_problem(file, name):
+    """None if `file` defines `name` as an ignored Docker test with a body."""
+    path = ROOT / file
+    if not path.exists():
+        return f"{file} does not exist"
+    source = path.read_text()
+    shape = re.compile(
+        r"#\[test\]\s*#\[ignore = \"needs Docker[^\"]*\"\]\s*fn "
+        + re.escape(name)
+        + r"\(\)\s*\{(?P<body>.*?)\n\}",
+        re.S,
+    )
+    found = shape.search(source)
+    if not found:
+        return f"{file} has no `#[test] #[ignore = \"needs Docker…\"] fn {name}()`"
+    body = [line for line in found["body"].splitlines() if line.strip() and not line.strip().startswith("//")]
+    if not body:
+        return f"{name} in {file} has an empty body"
+    return None
+
+
+def run_e2e_test(name):
+    """Exit code of one e2e test, run alone through `just e2e`."""
+    return subprocess.run(["just", "e2e", "--exact", name], cwd=ROOT).returncode
+
+
 def main():
     args = sys.argv[1:]
     if not args or args[0].startswith("-"):
         sys.exit(__doc__)
     task_id, flags = args[0], set(args[1:])
     red = "--red" in flags
+    run_e2e = "--e2e" in flags
     skip_just = "--skip-just" in flags
 
-    commands = task(task_id).get("done_when", [])
+    entry = task(task_id)
+    commands = entry.get("done_when", [])
     if not commands:
         sys.exit(f"{task_id} has no done_when commands, so it cannot be done")
+    if not red:
+        commands = commands + entry.get("keeps_passing", [])
+    else:
+        for command in entry.get("keeps_passing", []):
+            print(f"keep   {command} (a regression test; it may pass already)")
 
     problems = []
+    named_tests = 0
     for command in commands:
         named = CARGO_TEST.match(command)
+        e2e = E2E_TEST.match(command)
+        if e2e:
+            named_tests += 1
+            problem = e2e_test_problem(e2e["file"], e2e["name"])
+            if problem:
+                problems.append(problem)
+            elif red and run_e2e:
+                if run_e2e_test(e2e["name"]) == 0:
+                    problems.append(f"e2e {e2e['name']}: passes already; it must fail before the change")
+                else:
+                    print(f"red    e2e {e2e['name']}")
+            elif red:
+                print(f"written e2e {e2e['name']} (pass --e2e to see it fail; needs Docker)")
+            else:
+                print(f"ok     {command} (CI's e2e job runs it)")
+            continue
         if red and not named:
             continue
+        if named:
+            named_tests += 1
         if skip_just and command.startswith("just "):
             print(f"skip   {command}")
             continue
@@ -96,6 +162,9 @@ def main():
         for problem in problems:
             print(f"- {problem}", file=sys.stderr)
         sys.exit(1)
+    if red and named_tests == 0:
+        print(f"\n{task_id}: names no test (a spike or a pure build task); nothing to see fail")
+        return
     print(f"\n{task_id}: {'all named tests fail' if red else 'done_when holds'}")
 
 

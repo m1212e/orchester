@@ -228,11 +228,11 @@ The signer is the public key inside the `sshsig`. Nodes never refuse an operatio
 How operations are stored and applied, replacing the earlier "per-signer counter in `redb`" and "invalid operations are silently discarded" (review finding H3, which showed both break convergence: gossip delivers out of order, stateless CI runners and keys used on two machines cannot keep a counter, and a node that applied an operation before a revocation arrived would disagree forever with one that got the revocation first):
 
 1. Operations are stored content-addressed under `ops/<blake3 of the operation>` in a **state document**, an iroh-docs document separate from the node registry (its ticket is in a founder-written `state-doc` registry entry, so the join protocol is unchanged), written by whichever node received them. Replay of the same operation is a no-op by construction.
-2. Cluster state is a **deterministic fold** over the set of valid operations, ordered by `(clock, hash)`. Every node that has the same set computes the same state.
-3. Each object (a deployment, a pin, a secret, a node's scheduling state, and the singletons secrets key, cluster config and upgrade) carries a sequence number `seq`; an operation names the `seq` it writes. One whose `seq` is not the current one plus one is a **conflict**: kept out of the fold and reported, and the CLI says "changed by someone else, run again". An old, validly signed operation can therefore not roll an object back.
+2. Cluster state is a **deterministic fold** over the set of valid operations: each object's operations in `(seq, clock, hash)` order, objects independent of each other. Every node that has the same set computes the same state.
+3. Each object (a deployment, a pin, a secret, a node's scheduling state, and the singletons secrets key, cluster config and upgrade) carries a sequence number `seq`; an operation names the `seq` it writes (the current one plus one). The first operation of each `seq` applies; another one with the same `seq` is a **conflict**: kept out of the fold and reported, and the CLI says "changed by someone else, run again". A gap in `seq` (pruned or not yet synced operations) is allowed, because every operation sets its object's state on its own. An old, validly signed operation can therefore not roll an object back.
 4. Validity is a function of the whole set: a revocation or rotation names the operations of that key that stay valid (keep list), and every node re-evaluates the rest. Invalid operations are kept out of the fold but logged, not silently dropped.
 5. `redb` holds a materialised cache of the folded state for the hot path.
-6. **Retention — Decided (Felix, 2026-12-20).** The state document stays small: per object the last 5 versions and every tombstone are kept, conflicts and invalid operations are dropped after 30 days of cluster time. The fold ignores operations outside the retained set, and each node deletes only its own entries, so the result stays deterministic.
+6. **Retention — Decided (Felix, 2026-12-20).** The state document stays small: per object the operations with the 5 highest `seq` values (a deleted object's tombstone is always among them) and the deploy a live deployment runs are kept, conflicts and invalid operations are dropped after 30 days of cluster time. Which operations are retained is computed from the operation set alone, the fold ignores operations outside it, and each node deletes only its own entries, so the result stays deterministic.
 
 This is the same rule the node registry already follows: nothing counts for being in the document; everything counts for its signature.
 
@@ -748,7 +748,7 @@ Prometheus metrics and OpenTelemetry traces; multi-cluster federation; a Rhai la
 
 ### Hosting
 
-The repository lives on GitHub at `github.com/m1212e/orchester` since 2026-12-20. It moved from Codeberg so agents can work unsupervised: one pull request per task, auto-merged once the required checks `check` and `e2e` of `.github/workflows/ci.yml` pass (GitHub Actions has Docker for the e2e tests). Codeberg's commit history was not carried over, because this repository uses SHA-256 object ids; the import commit names the Codeberg commit it copies.
+The repository lives on GitHub at `github.com/m1212e/orchester` since 2026-12-20. It moved from Codeberg so agents can work unsupervised: one pull request per task, auto-merged once the required checks `check`, `e2e` and `guard` of `.github/workflows/ci.yml` pass (GitHub Actions has Docker for the e2e tests). Codeberg's commit history was not carried over, because this repository uses SHA-256 object ids; the import commit names the Codeberg commit it copies.
 
 ### Workspace
 
@@ -783,7 +783,7 @@ Dev node N uses `.dev/nodeN` and iroh port 11203 + N. `scripts/dev-ssh` stands i
 
 ### Tests
 
-- **Tests first:** for each feature, write the e2e tests from this document first, watch them fail, then implement until they pass. Check `just coverage` per feature and close gaps before moving on.
+- **Tests first:** for each feature, write the e2e tests from this document first, watch them fail, then implement until they pass. After a phase, a supervised session checks `just coverage` and closes gaps (agents do not run it).
 - **Unit tests** sit next to the code in `mod tests`, named as a sentence about the behaviour (`refuses_a_removal_not_signed_by_the_root_key`). `db` keeps its own `test_support` module for its unit tests.
 - **In-process tests** (`testkit`): `TestCluster::start(n)`, `add_node`, `TestNode::{socket, stop, stopped}`, `eventually`. Each node runs on its own thread with a current-thread runtime, because the daemon future is not `Send`. Use `testkit` only from integration tests (`crates/*/tests/`): a unit test inside `daemon` or `db` that pulls it in gets a second copy of its own crate.
 - **e2e tests** (`crates/e2e`) run the real binary on Docker: an `admin` machine with the root key in an SSH agent and `node1`–`node4` with sshd, a `systemctl` stand-in and an entrypoint playing the systemd user manager. Each test starts its own cluster: `#[test]` + `#[ignore = "needs Docker; run with `just e2e`"]`, `Cluster::start("<unique-name>", n)`, commands through `cluster.admin(..)` / `cluster.node(..)`, then `.expect_success()` or `.expect_failure()` and an assertion on the output. For a refusal, assert on the error text. Add an e2e test for every command that reaches a node. Not covered by e2e (the CLI cannot wipe cluster state and keep a node key): reusing a join token and rejoining a removed id; unit tests in `daemon` cover both.
@@ -796,6 +796,6 @@ Dev node N uses `.dev/nodeN` and iroh port 11203 + N. `scripts/dev-ssh` stands i
 - No `unwrap()` outside tests.
 - Wire enums (`ControlRequest`, `ControlResponse`, anything stored with postcard) only grow at the end. With postcard, never use `skip_serializing_if`.
 - Add crates with `cargo add` when a phase needs them, not ahead of time. Planned: `biscuit-auth` (D4), `containerd-client`, `tonic` (D7), `age` (D10), `hickory-server` (D11), `zbus` (D14).
-- One branch per feature, forked from the previous one when they build on each other, so each is reviewed as a small diff.
+- One branch per task (`task/<id>`), forked from the latest `main`, so each is reviewed as a small diff.
 - Agents work one task per session, one session at a time, from `tasks/tasks.toml`, following `docs/specs/README.md`: tests from `done_when` first (`scripts/done-when <id> --red`), `just check` before every commit, an entry in `PROGRESS.md`, rulings for what they decide themselves, and questions in `docs/questions.md` instead of edits to this file or a spec. CI's `guard` job (`scripts/guard-pr`) enforces the rules on agent PRs; `check`, `e2e` and `guard` are the required checks on `main`.
 - After a phase is done, a supervised session updates this file's status markers and §2.

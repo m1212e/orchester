@@ -84,9 +84,9 @@ Tests (write first, `scheduler::score::tests`):
 
 Steps:
 
-1. `crates/daemon/src/scheduler/owner.rs`: `pub(crate) fn plan(snapshot: &Snapshot, placements: &[Placement], liveness: &dyn Fn(PublicKey) -> Liveness, capacity: &BTreeMap<PublicKey, Capacity>, members: &[PublicKey], own_id: PublicKey, sees_majority: bool, node_states: &NodeStates) -> Vec<Placement>` — pure; returns the placements this node must write:
+1. `crates/daemon/src/scheduler/owner.rs`: `pub(crate) fn plan(snapshot: &Snapshot, placements: &[Placement], liveness: &dyn Fn(PublicKey) -> Liveness, capacity: &BTreeMap<PublicKey, Capacity>, members: &[PublicKey], own_id: PublicKey, sees_majority: bool) -> Vec<Placement>` — pure; returns the placements this node must write:
    - nothing if `!sees_majority`;
-   - for every container of every deployment that this node owns, for replica `0..replicas`: if the resolved placement is missing, unplaced, on a node that is not a member, draining, or not eligible for the pin, choose a node (D8.3) and write it with `fencing + 1` (`sticky` if the pin is `Pin::Auto`); if it is on a `Dead` node, leave it for D9.4 (until D9.4: treat `Dead` like "not a member");
+   - for every container of every deployment that this node owns, for replica `0..replicas`: if the resolved placement is missing, unplaced, on a node that is not a member, or not eligible for the pin (D8.7 adds pins, D8.8 adds draining), choose a node (D8.3) and write it with `fencing + 1` (`sticky` if the pin is `Pin::Auto`); if it is on a `Dead` node, leave it for D9.4 (until D9.4: treat `Dead` like "not a member");
    - replicas with an index `>= replicas`: write them unplaced (`node: None`, `fencing + 1`).
 2. A task in `run_until` runs `plan` when the snapshot, the placements, liveness or capacity change (debounced to once per second) and writes the result through `PlacementStore`.
 
@@ -163,7 +163,7 @@ Tests (write first):
 Steps:
 
 1. Append `Operation::SetNodeState { node: [u8; 32], state: NodeState, seq: u64 }` with `types::NodeState { Active, Cordoned, Draining }` (right `nodes`); `ObjectKey` appends `NodeState([u8; 32])`; `Snapshot` appends `node_states`.
-2. Owners never choose cordoned or draining nodes; they move replicas off draining nodes one per container per 10 s (so a container with several replicas keeps some running).
+2. `scheduler::owner::plan` (D8.4) gains a last parameter `node_states: &BTreeMap<PublicKey, NodeState>` (from `Snapshot::node_states`; a missing node is `Active`). Owners never choose cordoned or draining nodes; a placement on a draining node counts as one to replace, but owners move replicas off draining nodes one per container per 10 s (so a container with several replicas keeps some running). Update the D8.4 tests' calls with an empty map; their assertions do not change.
 3. `orchester node cordon <id>`, `node drain <id> [--cancel]` (cancel sets `Active`). `nodes` shows the state in `STATUS` (`alive, draining`).
 
 Tests (write first):
@@ -185,4 +185,4 @@ Steps:
 
 Tests (write first):
 
-- e2e `logs_show_the_output_of_a_container` (in `scheduler.rs`) — the test image prints a line at start (`busybox sh -c 'echo started; exec httpd -f -p 8080'` as its `CMD`); `logs my-app/web` contains `started`.
+- e2e `logs_show_the_output_of_a_container` (in `scheduler.rs`) — deploy the test image with `command: ["busybox", "sh", "-c", "echo started; exec busybox httpd -f -p 8080"]` (the image's own `CMD` from D7.2 stays as it is); `logs my-app/web` contains `started`.

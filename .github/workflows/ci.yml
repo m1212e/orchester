@@ -1,5 +1,6 @@
 # Runs on every pull request and on main. `check`, `e2e` and `guard` are the
-# required checks for auto-merge (see docs/specs/README.md).
+# required checks for auto-merge (see docs/specs/README.md). The Rust version
+# comes from rust-toolchain.toml; rustup installs it on the first cargo call.
 name: ci
 
 on:
@@ -34,7 +35,7 @@ jobs:
       - uses: taiki-e/install-action@just
       - run: just e2e
 
-  # Agent pull requests (title "R2: …" or "FIX: …") must keep the rules in
+  # Agent pull requests (title "R2: …" or "FIX: …", branch task/… or fix/…) must keep the rules in
   # docs/specs/README.md, and a task marked done must meet its done_when.
   guard:
     if: github.event_name == 'pull_request'
@@ -46,7 +47,8 @@ jobs:
       - id: rules
         env:
           TITLE: ${{ github.event.pull_request.title }}
-        run: scripts/guard-pr "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" "$TITLE"
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: scripts/guard-pr "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" "$TITLE" "$BRANCH"
       - if: steps.rules.outputs.done_task != ''
         uses: dtolnay/rust-toolchain@stable
       - if: steps.rules.outputs.done_task != ''

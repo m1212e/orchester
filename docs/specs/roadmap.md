@@ -65,10 +65,10 @@ Operations live in their own iroh-docs document, the state document. So it
 does not grow forever, every node applies the same deterministic rule and
 deletes its own copies of what the rule drops:
 
-- Every object (deployment, pin, secret, node state, key, secrets key, cluster config, upgrade) is versioned by a sequence number `seq` that the signer sets to the current `seq` + 1. The highest valid `seq` is the current version; an operation with a lower or equal `seq` is a conflict. Because the order comes from `seq`, not from a chain of hashes, old versions can be deleted without breaking anything, and a replayed old operation still loses.
-- Kept: the last **5** applied operations of each object; for a deleted object, the deleting operation (a tombstone, so a replayed old deploy cannot bring it back); every `RevokeKey`, `RegisterKey` and the newest `SetSecretsKey` of each generation still in use.
-- Dropped: older applied versions beyond the 5; `Conflict` and `Invalid` operations whose clock is more than **30 days** before the newest clock in the set ("cluster time", so the rule does not depend on a node's wall clock).
-- A tombstone whose object was deleted more than **1 year** of cluster time ago is kept anyway: it is about 300 bytes, and dropping it would let a replayed deploy resurrect the object.
+- Every object (deployment, pin, secret, node state, key, secrets key, cluster config, upgrade) is versioned by a sequence number `seq` that the signer sets to the current `seq` + 1. The fold takes each object's operations in `seq` order; the first operation of each `seq` applies, later ones with the same `seq` are conflicts. Because the order comes from `seq`, not from a chain of hashes, old versions can be deleted without breaking anything, and a replayed old operation still loses. A gap in the `seq` (pruned or not yet synced operations) is allowed: every operation sets its object's state without needing the ones before it, except where a spec names an *anchor* (below).
+- `retained(ops, authority)` is computed from the operation set alone (never from a snapshot), and the fold runs over the retained set only (D3.7). Per object it keeps the operations with the **5** highest `seq` values, plus the object's anchor: for a live deployment, the `Deploy` that set its containers, however old. The newest operation of a deleted object is its tombstone and is among those 5, so a replayed old deploy cannot bring the object back, however long ago it was deleted. Always kept, whatever their age: every `RevokeKey`, `RegisterKey`, and the newest `SetSecretsKey` of each generation still in use.
+- Dropped: older versions below the 5 (an old or replayed operation there reports `Conflict`); `Conflict` and `Invalid` operations whose clock is more than **30 days** before the newest clock in the set ("cluster time", so the rule does not depend on a node's wall clock).
+- Every task that appends an `Operation` variant adds it to `state::object_of` and `state::retention::anchor_of`. Both are exhaustive `match`es without a `_` arm, so a new variant does not compile until its object and anchor are decided in its spec.
 
 The fold ignores dropped operations, so nodes agree whether or not they
 already deleted them. A removed node's entries cannot be deleted by others
@@ -109,6 +109,32 @@ Later phases add fields to `Node` instead of new parameters.
 `cluster apply` and `cluster upgrade` all follow this, through one helper:
 `crate::ops::submit(target, config, operation) -> anyhow::Result<OpHash>` in
 `crates/orchester/src/ops.rs` (D3.5).
+
+### Control requests over iroh (D0)
+
+On the control socket the caller is the node's own user, who may do
+anything. Over iroh (D0.1) the caller is the holder of a session, signed by
+the root key or by a delegated key with its token. Each request needs this
+much; `crates/daemon/src/client.rs` holds it as `fn access(&ControlRequest) -> Access`
+with `enum Access { AnySession, Right { right: &'static str, space: Option<SpacePath> }, LocalOnly }`,
+an exhaustive `match` with no `_` arm, so every variant a later phase
+appends must be classified here (and in its spec) or the crate does not
+compile. A root-key session passes every check but `LocalOnly`. A
+`Right` check runs the D4 authorizer with the session's token, the
+session's signer and the node's current time (sessions are short-lived;
+operations still use their own clock); `space: None` means the token must
+grant all spaces.
+
+| Request | Over iroh needs | Why |
+|---|---|---|
+| `NodeInfo`, `Nodes`, `NodeStatus`, `NetPaths`, `OperationStatus`, `ObjectVersion`, `Deployments`, `Containers`, `Keys`, `KeptOperations`, `RootSignedOperations`, `RootSequence`, `SecretsKey`, `Secrets` (names only, never values), `Upgrade`, `UpgradeStatus`, `ClusterConfig` | any valid session | read-only cluster metadata that every member holds anyway |
+| `SubmitOperation`, `RemoveNode`, `RotateRoot`, `SleepNode` | any valid session | the payload carries its own signature and is authorized by the node exactly as when it arrives over SSH |
+| `Logs` | right `deploy` for the container's space | container output can hold secrets |
+| `WakeNode` | right `nodes`, all spaces | costs power on another machine |
+| `AddBlob` | `LocalOnly` (refused over iroh) | names a path on the node's disk |
+
+A refused request gets `ControlResponse::Error { message: "This request needs the right {right} for {space}" }`
+or `"This request is only served on the node's control socket"`.
 
 ### Wire enums
 

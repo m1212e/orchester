@@ -9,6 +9,10 @@
 # one test; the script runs it with --exact and fails if no test ran. A task
 # with an empty done_when is never ready.
 #
+# keeps_passing: regression tests that already pass before the task and must
+# still pass after it. `scripts/done-when <id>` runs them; `--red` leaves them
+# out, and scripts/guard-pr allows them to exist on the base.
+#
 # id:     R<n>, S<n> (spikes) or D<phase>.<n> (roadmap phases, see docs/specs/roadmap.md)
 # status: "todo" | "in_progress" | "done" | "blocked"
 # size:   "S" (up to ~2 h of focused work) | "M" (up to ~half a day)
@@ -22,8 +26,11 @@ size = "S"
 done_when = [
     "cargo test -p orchester init::tests::ensure_ed25519_accepts_an_sk_ed25519_key",
     "cargo test -p orchester init::tests::only_ed25519_keeps_sk_ed25519_keys",
-    "cargo test -p daemon signed::tests::verify_accepts_an_sk_ed25519_signature",
     "just check",
+]
+# Signed::verify already handles sk-ssh-ed25519; this test pins that down.
+keeps_passing = [
+    "cargo test -p daemon signed::tests::verify_accepts_an_sk_ed25519_signature",
 ]
 status = "todo"
 
@@ -35,8 +42,10 @@ depends_on = []
 size = "S"
 done_when = [
     "cargo test -p daemon join::tests::verify_join_rejects_a_token_valid_for_too_long",
-    "cargo test -p daemon join::tests::verify_member_ignores_the_validity",
     "just check",
+]
+keeps_passing = [
+    "cargo test -p daemon join::tests::verify_member_ignores_the_validity",
 ]
 status = "todo"
 
@@ -63,6 +72,7 @@ depends_on = []
 size = "S"
 done_when = [
     "test -s docs/specs/findings/S2.md",
+    "head -n 1 docs/specs/findings/S2.md | grep -Eq '^Verdict: (works as specified|works with changes|does not work)$'",
 ]
 status = "todo"
 
@@ -85,9 +95,11 @@ depends_on = []
 size = "S"
 done_when = [
     "cargo test -p config tests::cluster_file_in_the_working_dir_is_ignored_without_the_flag",
-    "cargo test -p config tests::configured_cluster_file_overrides_the_working_dir",
     "just check",
     "just e2e",
+]
+keeps_passing = [
+    "cargo test -p config tests::configured_cluster_file_overrides_the_working_dir",
 ]
 status = "todo"
 
@@ -126,11 +138,14 @@ depends_on = []
 size = "M"
 done_when = [
     "test -s docs/specs/findings/S1.md",
+    "head -n 1 docs/specs/findings/S1.md | grep -Eq '^Verdict: (works as specified|works with changes|does not work)$'",
 ]
 status = "todo"
 
-# Roadmap phases D0–D14, in build order (docs/specs/roadmap.md). All are
-# blocked until Felix answers the design questions they name.
+# Roadmap phases D0–D14, in build order (docs/specs/roadmap.md). Felix
+# answered the design questions Q1–Q20 on 2026-12-20. Tasks that build on a
+# spike (S1 → D4.1, S3 → D7.2, S4 → D2.5) stay blocked until Felix has checked
+# the spike's findings against the spec.
 
 [[task]]
 id = "D3.1"
@@ -160,7 +175,7 @@ done_when = [
     "cargo test -p state fold::tests::the_same_operations_fold_to_the_same_snapshot_in_any_order",
     "cargo test -p state fold::tests::an_operation_not_signed_by_the_root_key_is_invalid",
     "cargo test -p state fold::tests::a_second_operation_with_the_same_seq_conflicts",
-    "cargo test -p state fold::tests::a_skipped_sequence_is_invalid",
+    "cargo test -p state fold::tests::a_gap_in_the_sequence_applies_on_top",
     "cargo test -p state fold::tests::a_deploy_after_an_undeploy_continues_the_sequence",
     "cargo test -p state fold::tests::an_old_operation_cannot_roll_back_a_deployment",
     "cargo test -p state fold::tests::undeploy_removes_and_redeploy_counts_restarts",
@@ -243,6 +258,8 @@ done_when = [
     "cargo test -p state retention::tests::drops_conflicts_and_invalid_operations_after_thirty_days_of_cluster_time",
     "cargo test -p state fold::tests::pruning_does_not_change_the_snapshot",
     "cargo test -p state fold::tests::a_replayed_pruned_operation_cannot_roll_back",
+    "cargo test -p state retention::tests::keeps_the_deploy_that_a_live_deployment_runs",
+    "cargo test -p state retention::tests::retention_is_idempotent",
     "cargo test -p daemon cluster_state::tests::a_node_deletes_its_own_pruned_entries",
     "just check",
 ]
@@ -254,6 +271,8 @@ title = "Authorize operations of delegated keys with Biscuit"
 spec = "docs/specs/d4-delegation.md#d41"
 depends_on = ["D3.2", "S1"]
 size = "M"
+# The S1 findings decide how the root key signs Biscuit root blocks (or the
+# fallback of orchester.md §7). Felix checks D4 against them, then sets todo.
 done_when = [
     "cargo test -p state auth::tests::a_delegated_key_may_deploy_within_its_space",
     "cargo test -p state auth::tests::a_prefix_does_not_match_a_longer_segment",
@@ -265,7 +284,8 @@ done_when = [
     "cargo test -p state fold::tests::a_delegated_deploy_is_applied_and_a_foreign_one_is_invalid",
     "just check",
 ]
-status = "todo"
+status = "blocked"
+blocked_by = "Needs the S1 findings and a supervised check of the D4 spec"
 
 [[task]]
 id = "D4.2"
@@ -364,6 +384,7 @@ size = "M"
 done_when = [
     "cargo test -p daemon signed::tests::an_endorsed_statement_verifies_with_its_token",
     "cargo test -p daemon signed::tests::an_endorsed_statement_without_the_right_is_refused",
+    "cargo test -p daemon node_registry::tests::an_endorsed_value_under_the_plain_prefix_is_ignored",
     "cargo test -p daemon node_registry::tests::a_node_admitted_with_a_delegated_token_is_a_member",
     "grep -q 'fn a_delegated_key_joins_and_removes_a_node()' crates/e2e/tests/keys.rs",
     "just check",
@@ -382,6 +403,7 @@ done_when = [
     "cargo test -p daemon client::tests::a_session_of_a_delegated_key_verifies_with_its_token",
     "cargo test -p daemon client::tests::a_session_for_another_client_id_is_refused",
     "cargo test -p daemon client::tests::an_expired_or_too_long_session_is_refused",
+    "cargo test -p daemon client::tests::access_follows_the_table",
     "cargo test -p daemon client::tests::a_stranger_without_a_session_gets_nothing",
     "just check",
 ]
@@ -479,6 +501,7 @@ depends_on = ["D2.1"]
 size = "M"
 done_when = [
     "test -s docs/specs/findings/S4.md",
+    "head -n 1 docs/specs/findings/S4.md | grep -Eq '^Verdict: (works as specified|works with changes|does not work)$'",
 ]
 status = "todo"
 
@@ -547,6 +570,7 @@ depends_on = []
 size = "M"
 done_when = [
     "test -s docs/specs/findings/S3.md",
+    "head -n 1 docs/specs/findings/S3.md | grep -Eq '^Verdict: (works as specified|works with changes|does not work)$'",
 ]
 status = "todo"
 
@@ -570,12 +594,15 @@ title = "e2e machines with containerd and a local registry"
 spec = "docs/specs/d7-runtime.md#d72"
 depends_on = ["D7.1"]
 size = "M"
+# The S3 findings decide whether containerd runs in the e2e machines and which
+# containerd-client calls D7.3 uses. Felix checks D7 against them, then sets todo.
 done_when = [
     "grep -q 'fn helper_check_reaches_the_helper_on_a_joined_node()' crates/e2e/tests/runtime.rs",
     "just check",
     "just e2e",
 ]
-status = "todo"
+status = "blocked"
+blocked_by = "Needs the S3 findings and a supervised check of the D7 spec"
 
 [[task]]
 id = "D7.3"
@@ -585,6 +612,7 @@ depends_on = ["D7.2"]
 size = "M"
 done_when = [
     "cargo test -p helper oci::tests::the_spec_has_the_image_command_and_the_env",
+    "cargo test -p helper oci::tests::a_command_replaces_the_image_entrypoint_and_cmd",
     "cargo test -p helper oci::tests::limits_become_cgroup_values",
     "cargo test -p helper oci::tests::nothing_in_the_request_adds_a_mount_or_capability",
     "cargo test -p helper containerd::tests::refuses_an_invalid_image_or_env_key",
@@ -849,7 +877,7 @@ status = "todo"
 id = "D6.8"
 title = "Overlay packets through a member when two nodes have no path"
 spec = "docs/specs/d6-network.md#d68"
-depends_on = ["D6.7", "D2.5"]
+depends_on = ["D6.9", "D2.5"]
 size = "M"
 done_when = [
     "cargo test -p daemon net::forward::tests::next_hop_prefers_the_destination_then_a_shared_member",
@@ -862,7 +890,7 @@ status = "todo"
 id = "D6.9"
 title = "IPv6 alongside IPv4 in the overlay"
 spec = "docs/specs/d6-network.md#d69"
-depends_on = ["D6.8"]
+depends_on = ["D6.7"]
 size = "M"
 done_when = [
     "cargo test -p daemon net::v6::tests::the_prefix_is_a_ula_and_stable_per_cluster",
@@ -879,7 +907,7 @@ status = "todo"
 id = "D9.4"
 title = "Owners reschedule replicas of dead nodes"
 spec = "docs/specs/d9-health.md#d94"
-depends_on = ["D8.4"]
+depends_on = ["D8.4", "D8.6"]
 size = "S"
 done_when = [
     "cargo test -p daemon scheduler::owner::tests::a_replica_on_a_dead_node_moves",
@@ -1030,7 +1058,7 @@ status = "todo"
 id = "D12.1"
 title = "The upgrade operation"
 spec = "docs/specs/d12-upgrades.md#d121"
-depends_on = ["D3.2"]
+depends_on = ["D3.2", "D4.1"]
 size = "S"
 done_when = [
     "cargo test -p state fold::tests::an_upgrade_needs_the_upgrade_right",
@@ -1145,11 +1173,12 @@ status = "todo"
 id = "D14.5"
 title = "Waking nodes"
 spec = "docs/specs/d14-power.md#d145"
-depends_on = ["D14.4", "D11.2"]
+depends_on = ["D14.4", "D11.2", "D4.8"]
 size = "M"
 done_when = [
     "cargo test -p daemon power::tests::a_wake_request_is_sent_by_a_member_on_the_same_subnet",
     "cargo test -p daemon power::tests::a_node_asleep_for_a_day_gets_a_check_wake",
+    "cargo test -p daemon power::tests::a_sleep_request_without_a_valid_statement_is_ignored",
     "grep -q 'fn node_sleep_then_wake_with_the_fake()' crates/e2e/tests/power.rs",
     "grep -q 'fn an_idle_node_suspends_and_the_keeper_stays_awake()' crates/e2e/tests/power.rs",
     "just check",

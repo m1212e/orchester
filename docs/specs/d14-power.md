@@ -72,7 +72,7 @@ Steps:
 Tests (write first):
 
 - `compose` `tests/cluster.rs` `a_cluster_file_defines_power_per_node`, `wake_hook_is_refused_in_the_cluster_file`, `defaults_are_disabled_thirty_minutes_suspend`.
-- e2e `crates/e2e/tests/power.rs` `cluster_apply_records_the_config` (the config shows in a new `cluster show` output, or in `nodes`' `POWER` column `enabled`; choose `nodes` and rule).
+- e2e `crates/e2e/tests/power.rs` `cluster_apply_records_the_config` — after `cluster apply`, a new `orchester cluster show [--via|--local|--iroh]` prints the applied config, one line per node section: `{selector}  power {on|off}  idle {humantime}  {suspend|hibernate}` (append `ControlRequest::ClusterConfig` → `ControlResponse::ClusterConfig { config: Option<types::ClusterConfig> }`). The `POWER` column of `nodes` belongs to D14.5 and shows the power state, not the policy.
 
 ---
 
@@ -104,12 +104,13 @@ Steps:
 
 1. Append `ControlRequest::WakeNode { node: [u8; 32] }` / `ControlResponse::WakeSent`; members on the target's subnet send the magic packet (or run `wake_hook` with the target's id and MAC in env vars `ORCHESTER_WAKE_NODE`, `ORCHESTER_WAKE_MAC`); the request is relayed on `Topic::Health` as `HealthMessage::Wake { node }` (appended) so a member on the right subnet acts.
 2. Triggers: `orchester node wake <id>`; an owner (D8.4) whose replica can only go to an asleep node (pin, or not enough awake capacity) wakes it and waits; a DNS lookup (D11) of a name whose replicas all sit on asleep nodes wakes one; members send a check wake to a node asleep longer than 24 h, and mark it suspect if it does not report back.
-3. `orchester node sleep <id> [--force]` (right `nodes`; `HealthMessage::Sleep { node, force }` appended): the node suspends if `decide` allows it, ignoring containers with `--force` but never its own work.
+3. `orchester node sleep <id> [--force]`: the admin signs a `SleepClaims { cluster_id, node: [u8; 32], force: bool, expires_at: u64 /* now + 60 s */ }` statement (namespace `orchester-sleep`) as a `Statement<SleepClaims>` (D4.8: root-signed, or endorsed by a delegated key whose token grants `nodes` for all spaces), sends it to one node (`ControlRequest::SleepNode { statement: Vec<u8> }` → `ControlResponse::SleepSent`, appended), which relays it on `Topic::Health` as `HealthMessage::Sleep { statement: Vec<u8> }` (appended). The target verifies the statement (signature, right, cluster id, itself as `node`, `expires_at` not passed by its own clock and at most 5 min ahead) and drops it otherwise, so a member node cannot put another node to sleep on its own. A valid request suspends if `decide` allows it, ignoring containers with `force` but never its own work. Waking needs no statement: an unauthenticated wake costs only power.
 4. `orchester nodes` gets the `POWER` column (`awake`, `asleep 2h`, `-`).
 
 Tests (write first):
 
 - `power::tests::a_wake_request_is_sent_by_a_member_on_the_same_subnet`.
 - `power::tests::a_node_asleep_for_a_day_gets_a_check_wake`.
+- `power::tests::a_sleep_request_without_a_valid_statement_is_ignored` — unsigned, signed by a key without `nodes`, for another node, or expired: the fake records no suspend.
 - e2e `crates/e2e/tests/power.rs` `node_sleep_then_wake_with_the_fake` — `ORCHESTER_FAKE_POWER` set in the e2e compose environment; `node sleep node2` → node2's fake writes `suspended` and `nodes` shows `asleep`; `node wake node2` → `woken`, `awake`.
 - e2e `an_idle_node_suspends_and_the_keeper_stays_awake` — cluster config with `idle_timeout: "10s"` for all; the island keeper stays awake, the others suspend (fake), and deploying a container pinned to a sleeping node wakes it.

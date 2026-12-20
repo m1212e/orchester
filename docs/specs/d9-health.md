@@ -105,7 +105,10 @@ Tests (write first, e2e `crates/e2e/tests/healing.rs`; uses the real runtime fro
 - `a_container_moves_when_its_node_stops` — 3 nodes, deploy one container, find its node with `ps`, stop that machine; within 60 s `ps` shows it running on another node.
 - `a_returning_node_stops_its_moved_container` — continue: start the machine again; its daemon stops the old replica (`ps` shows exactly one running replica; the returning node's runtime lists it stopped).
 
-Steps: whatever the tests need beyond D9.4 (expected: nothing but `Cluster::start_machine(n)` in `crates/e2e/src/lib.rs`).
+Steps:
+
+1. `crates/e2e/src/lib.rs`: `pub fn start_machine(&self, n: usize)` — `docker compose -p <project> start node<n>`, then wait (up to 60 s) until the machine's healthcheck passes and its daemon answers `orchester nodes --local` (the node entrypoint restarts the user service on boot, so no extra start command is needed). Pair it with `Cluster::stop(n)` from D9.3.
+2. No daemon change is expected: D8.5 (reconciler), D9.2 (majority) and D9.4 (moving dead replicas, fencing) should make both tests pass. If a test fails because of daemon behaviour, the bug is in the module that owns it: first add a unit test there that fails for the same reason (named in the PR, not in `done_when`), then fix it. A fix that needs a wire or `redb` change is a question (README).
 
 ---
 
@@ -115,4 +118,9 @@ Steps: whatever the tests need beyond D9.4 (expected: nothing but `Cluster::star
 
 Tests (write first, e2e `healing.rs`):
 
-- `the_minority_side_of_a_partition_starts_nothing` — 3 nodes, a container on node1; disconnect node1 from the others (`docker network disconnect`, helper `Cluster::partition(&[1], &[2, 3])` in `crates/e2e/src/lib.rs`); the majority side moves the container to node2 or node3; node1, alone, keeps running its replica but places nothing new (`ps --local` on node1 shows no new placement). After healing the partition, exactly one replica runs.
+- `the_minority_side_of_a_partition_starts_nothing` — 3 nodes, deploy one container with one replica (no pin) and find its node A with `ps`; cut A off from the other two; the majority side moves the container to one of them within 60 s; A, alone, keeps running its replica but writes no placement (`ps --local` on A shows the same placements as before the cut). After healing the partition, within 60 s exactly one replica runs (`ps` from a majority node) and A's runtime lists its old replica stopped (`orchester helper check --list` on A).
+
+Steps:
+
+1. `crates/e2e/src/lib.rs`: `pub fn partition(&self, alone: &[usize])` — for each machine `n` in `alone`, `docker network disconnect <project>_default <project>-node<n>-1` (the compose project's default network and container name; `<project>` is `Cluster::project`). The admin machine stays on the network, so it reaches the other side; commands for a cut-off node run through `cluster.node(n, …)` (`docker compose exec`, which does not use the network). `pub fn heal(&self)` reconnects every machine it disconnected (remember them in a `RefCell<Vec<usize>>`); `Drop` heals before `down`.
+2. No daemon change is expected (D9.2 majority, D9.4, D8.4 fencing). If the test fails because of daemon behaviour, proceed as in D9.5 step 2.

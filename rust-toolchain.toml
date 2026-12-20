@@ -1,0 +1,5 @@
+# One Rust version for agents, CI and local builds, so a new stable release
+# cannot turn main red through new clippy lints. Bump it in its own PR.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

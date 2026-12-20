@@ -22,7 +22,7 @@ Steps:
    ```
    `Session::verify(&self, chain: &RootChain, cluster_id, remote: iroh::PublicKey, now: u64) -> anyhow::Result<ssh_key::PublicKey>`: the `sshsig` verifies with the key inside it; that key is the current root key, or the token (Biscuit, rooted in the current root key) names it as `holder` and is not revoked; `cluster_id` matches; `client_id == remote`; `now <= expires_at <= now + MAX_SESSION + 5 min skew`. Errors: "The session is not signed by the root key or a delegated key", "The session is for another cluster", "The session is for another client", "The session has expired", "The session is valid for longer than an hour".
 2. Refactor `control.rs`: extract `pub(crate) async fn respond(request: ControlRequest, info: &NodeInfo, cluster: &impl Cluster) -> ControlResponse` from `serve`; `serve` reads, calls `respond`, writes.
-3. `ClientProtocol` (`ProtocolHandler`): accept the connection, read the first bi stream (max 64 KiB, 10 s timeout) as a postcard `Session`, verify it (on failure write `ControlResponse::Error { message }` and close with code 3 `b"bad session"`). Then serve each further bi stream as one `ControlRequest` (max 1 MiB) and one `ControlResponse` via `respond`, until the session expires or the client closes. `RemoveNode` is served too (it carries its own root signature). Guard with a `ConnectionLimit` of 32 (from R6; if R6 is not done, this task depends on it).
+3. `ClientProtocol` (`ProtocolHandler`): accept the connection, read the first bi stream (max 64 KiB, 10 s timeout) as a postcard `Session`, verify it (on failure write `ControlResponse::Error { message }` and close with code 3 `b"bad session"`). Then serve each further bi stream as one `ControlRequest` (max 1 MiB) and one `ControlResponse` via `respond`, until the session expires or the client closes. Before `respond`, check the request against `access` (table "Control requests over iroh" in `roadmap.md`; add `fn access` with an arm for every variant that exists when this task runs) and answer the table's `Error` instead when the session does not allow it. For `Right` checks, factor the D4.1 authorizer into `state::auth::token_allows(token: &[u8], root: &PublicKey, signer: &PublicKey, right: &str, space: Option<&SpacePath>, time: Hlc) -> Result<(), String>` and call it from both places. Guard with a `ConnectionLimit` of 32 (from R6; if R6 is not done, this task depends on it).
 4. `lib.rs`: add `client::ALPN` to the gate's open ALPNs and to the router.
 
 Tests (write first):
@@ -31,6 +31,7 @@ Tests (write first):
 - `client::tests::a_session_of_a_delegated_key_verifies_with_its_token`.
 - `client::tests::a_session_for_another_client_id_is_refused`.
 - `client::tests::an_expired_or_too_long_session_is_refused`.
+- `client::tests::access_follows_the_table` — `access` of `Deployments` and of `SubmitOperation` is `AnySession`; a delegated session whose token lacks a right is refused with the "needs the right" error by a `Right` check (test the check function directly with a made-up `Access::Right { right: "deploy", space: Some(my-app) }`, because no request needs a right yet when D0.1 runs).
 - `client::tests::a_stranger_without_a_session_gets_nothing` — in-process node; a client connects on the ALPN and sends a garbage first stream; the connection closes and no request is answered.
 
 ---
