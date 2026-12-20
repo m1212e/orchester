@@ -5,10 +5,7 @@ what they share: the order, the types and modules several phases build on,
 and conventions. Read it before any D task.
 
 Felix answered every design question in `docs/questions.md` (Q1–Q20) on
-2026-12-20, and the specs follow those answers. Some answers change decisions
-in `orchester.md` (§6/§7 keep lists, §13, §17 WireGuard, §20 upgrade rights,
-§23 order and phases D15–D18). Until a supervised session updates
-`orchester.md`, the answers and these specs win where the two disagree.
+2026-12-20; the specs and `orchester.md` follow those answers.
 
 ## Order (Q1)
 
