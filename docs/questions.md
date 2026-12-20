@@ -144,7 +144,7 @@ recommendation).
 
 - Context: §20 says one content hash; nodes may run x86_64 and aarch64. The binary (~30 MB) must get into iroh-blobs from the admin's machine.
 - Recommendation: the upgrade operation lists one `(target triple, blake3 hash, size)` per architecture. `orchester cluster upgrade --version 1.2.0 --binary x86_64-unknown-linux-gnu=<path> [--binary …]` streams each binary over SSH (or `--iroh`) into one node's blob store, then signs the operation; nodes fetch the blob for their own target. The running version is `CARGO_PKG_VERSION`, overridable at build time with `ORCHESTER_VERSION` (the e2e builder uses this for a second binary).
-- Answer:
+- Answer: Recommendation accepted (Felix, 2026-12-20): one (target, hash, size) per architecture, uploaded over SSH or iroh.
 
 ## Q19 — all — New CLI surface
 
