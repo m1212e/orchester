@@ -73,7 +73,7 @@ recommendation).
 
 - Context: §7 names `Deploy` and `HostAccess`, §12 `ReadSecrets`; nothing lists the full set or the CLI flags.
 - Recommendation: rights `deploy` (deploy, undeploy, redeploy), `host-access` (host ports, proxy backends, later host paths; only the root key can grant it, Biscuit attenuation cannot add rights), `secrets` (set and delete), `pin`, `nodes` (drain, cordon, wake, sleep). Not delegable: node removal, key management, root rotation, cluster config, upgrades. A token is scoped by space prefixes (a prefix `p` matches `p` and `p/…`) and expiry; expiry is judged against the operation's clock. A deploy replaces a whole root space, so deploying needs a scope that covers the root; keys scoped to a subspace are for secrets and pins. `orchester keys add <name> --pubkey <file> --allow deploy,pin --space my-app [--space …] [--expires 90d] [--out <file>]` signs the token with the root key and records a root-signed `RegisterKey` operation so `keys list` works; `keys revoke <name>` signs a revocation with a keep list (Q6). `keys add` without `--pubkey` takes the key from the agent (fixes the stub's help text).
-- Answer:
+- Answer: (Felix, 2026-12-20) Everything is delegable except root key rotation; with Biscuit kept, minting tokens (keys add/revoke) also stays with the root key, since a Biscuit cannot be handed to a new holder. Delegable rights: deploy, host-access, secrets, pin, nodes, join, remove-node, cluster-config, upgrade (overrides §20's root-only upgrades). Space-less operations need cluster-wide scope (--space '*'). New task D4.8 for delegated join tokens and removals.
 
 ## Q8 — D0 — Client protocol and flags, built after D4
 

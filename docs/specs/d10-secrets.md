@@ -21,14 +21,14 @@ containers.
 Steps:
 
 1. `cargo add -p state age` (feature `ssh`). Add `SecretPath` to `types`.
-2. Append to `Operation`: `SetSecretsKey { generation: u32, recipient: String /* age1… */, wrapped: Vec<([u8; 32], Vec<u8>)>, seq: u64 }` (root only), `SetSecret { path: SecretPath, generation: u32, ciphertext: Vec<u8>, seq: u64 }` (right `secrets`, touched space = the scope, or root-only for cluster-wide secrets), `DeleteSecret { path, seq: u64 }` (same rights). `ObjectKey` appends `SecretsKey` and `Secret(SecretPath)`.
+2. Append to `Operation`: `SetSecretsKey { generation: u32, recipient: String /* age1… */, wrapped: Vec<([u8; 32], Vec<u8>)>, seq: u64 }` (right `secrets` with cluster-wide scope), `SetSecret { path: SecretPath, generation: u32, ciphertext: Vec<u8>, seq: u64 }` (right `secrets`, touched space = the scope; cluster-wide secrets need cluster-wide scope), `DeleteSecret { path, seq: u64 }` (same rights). `ObjectKey` appends `SecretsKey` and `Secret(SecretPath)`.
 3. `Snapshot` appends `secrets_keys: BTreeMap<u32, SecretsKeyInfo>` (every generation stays, `SecretsKeyInfo { version, recipient, wrapped }`) and `secrets: BTreeMap<SecretPath, SecretInfo { version, generation, ciphertext }>`. A `SetSecretsKey` must have `generation` = last + 1 (or 1). A `SetSecret` naming an unknown generation is `Invalid("unknown secrets key generation {n}")`. Values are at most 64 KiB.
 
 Tests (write first, `fold::tests`):
 
 - `secrets_key_generations_must_count_up`.
 - `a_secret_of_an_unknown_generation_is_invalid`.
-- `a_cluster_wide_secret_needs_the_root_key` — a delegated key with `secrets` on `my-app` may set `my-app/x`, not `x`.
+- `a_cluster_wide_secret_needs_cluster_wide_scope` — a delegated key with `secrets` on `my-app` may set `my-app/x`, not `x`.
 - `types` `secret_path::tests::parses_scope_and_name` and `secret_path::tests::rejects_invalid_names`.
 
 ---

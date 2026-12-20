@@ -31,7 +31,8 @@ anyone rejoining.
   allow if true;
   ```
   Attenuation blocks added offline by the holder (`check if space($s), $s.starts_with("my-app/api")`) work unchanged, because each run sees one space.
-- **Rights by operation** (Q7): `Deploy`/`Undeploy`/`Redeploy` → `deploy`; `SetPin`/`ClearPin` → `pin`; `SetSecret`/`DeleteSecret` → `secrets`; `SetNodeState` and wake/sleep → `nodes`. `RegisterKey`, `RevokeKey`, `SetSecretsKey`, `ApplyClusterConfig`, `Upgrade` and node removal: root key only.
+- **Rights by operation** (Q7, answered: everything is delegable except root rotation and key management): `Deploy`/`Undeploy`/`Redeploy` → `deploy`; `SetPin`/`ClearPin` → `pin`; `SetSecret`/`DeleteSecret`/`SetSecretsKey` → `secrets`; `SetNodeState` and wake/sleep → `nodes`; join tokens → `join`; node removals → `remove-node`; `ApplyClusterConfig` → `cluster-config`; `Upgrade` → `upgrade`; host ports and proxy backends → `host-access` (in addition). Root key only: `RegisterKey`, `RevokeKey`, root rotation (Biscuit cannot hand a token to a new holder, so only the root key mints tokens).
+- **Cluster-wide scope.** Operations that touch no space (node state, join, removal, cluster config, upgrade, the secrets key, cluster-wide secrets) need a token granted for the whole cluster: `keys add --space '*'` writes the fact `all_spaces(true)` instead of `space_prefix` facts, and the authorizer adds `check if all_spaces(true)` when the operation touches no space. A `space_prefix` check passes for such a token too (`check if space($s), space_prefix($p), … or all_spaces(true)`).
 - **Host access** (§7): a `Deploy` needs `host-access` if any container has a port with `host: Some(_)` or `expose: true`, or a `backend`. Put this in `state::auth::needs_host_access(&Operation) -> bool`; later phases extend it (host paths in D16).
 
 ---
@@ -172,3 +173,26 @@ Steps:
 Tests (write first):
 
 - e2e `crates/e2e/tests/rotation.rs`: `after_root_rotation_only_the_new_key_signs` — 2 nodes; rotate to a second key; `node remove` signed by the old key fails with "not signed by the cluster's root key", a deploy with the new key (`--pubkey new.pub`) succeeds, and `nodes` still lists both nodes.
+
+---
+
+## D4.8
+
+**Delegated join tokens and node removals.** (Q7)
+
+Join tokens and removals are root-signed `Signed<C>` statements in the
+registry. With the `join` and `remove-node` rights a delegated key signs
+them too.
+
+Steps:
+
+1. `crates/daemon/src/signed.rs`: `pub struct Endorsed<C> { pub statement: Signed<C> /* sshsig by the delegated key, same namespace */, pub token: Vec<u8> }` and `pub enum Statement<C> { Root(Signed<C>), Endorsed(Endorsed<C>) }` with `verify(&self, chain: &RootChain, right: &str, now_clock: Option<Hlc>) -> anyhow::Result<C>`: a `Root` statement as today; an `Endorsed` one checks the `sshsig` with the key inside it, then the Biscuit token (rooted in the current root key, not revoked, holder = signer, `right(<right>)`, `all_spaces(true)`; expiry against the claims' own time field: `expires_at` for join tokens, the removal's new `signed_at` field — add `RemovalClaimsV2 { cluster_id, node_id, signed_at }` for endorsed removals only, so stored root removals keep their layout).
+2. Registry values under `members/` and `removed-nodes/` may now hold either form: decode as `Signed<C>` first, then as `Endorsed<C>` (postcard formats differ; a test proves an endorsed value never decodes as a plain one). `find_valid` accepts both. `JoinProtocol` accepts an endorsed token.
+3. CLI: `token generate`, `join` and `node remove` take `--pubkey`/`--token` (D4.2) to sign as a delegated key.
+
+Tests (write first):
+
+- `signed::tests::an_endorsed_statement_verifies_with_its_token`.
+- `signed::tests::an_endorsed_statement_without_the_right_is_refused`.
+- `node_registry::tests::a_node_admitted_with_a_delegated_token_is_a_member`.
+- e2e `crates/e2e/tests/keys.rs` `a_delegated_key_joins_and_removes_a_node` — `keys add ops --allow join,remove-node --space '*'`; `join node2 --pubkey ops.pub --token ops.biscuit` and later `node remove <node2> --pubkey … --token …` both work.

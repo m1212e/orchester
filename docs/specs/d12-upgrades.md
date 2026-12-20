@@ -20,12 +20,12 @@ failed self-check. The helper is not upgraded automatically (Q14).
 
 Steps:
 
-1. Append `Operation::Upgrade { version: String, binaries: Vec<UpgradeBinary { target: String, hash: [u8; 32] /* blake3, iroh-blobs */, size: u64 }>, rollback: bool, seq: u64 }`. Root key only (§20: never delegated). `ObjectKey` appends `Upgrade`; `Snapshot` appends `upgrade: Option<UpgradeInfo>`.
+1. Append `Operation::Upgrade { version: String, binaries: Vec<UpgradeBinary { target: String, hash: [u8; 32] /* blake3, iroh-blobs */, size: u64 }>, rollback: bool, seq: u64 }`. Root key or a delegated key with the `upgrade` right and cluster-wide scope (Q7 overrides §20's "root key only"; `orchester.md` §20 gets updated). `ObjectKey` appends `Upgrade`; `Snapshot` appends `upgrade: Option<UpgradeInfo>`.
 2. Fold rule (monotonic versions): an `Upgrade` whose version is lower than or equal to the current upgrade's version is `Invalid("version {v} is not newer than {current}")` unless `rollback` is true. A rollback may only name a version that an earlier valid `Upgrade` in the fold named.
 
 Tests (write first, `fold::tests`):
 
-- `an_upgrade_needs_the_root_key`.
+- `an_upgrade_needs_the_upgrade_right`.
 - `an_older_version_is_refused_unless_it_is_a_rollback`.
 - `a_rollback_must_name_an_earlier_upgrade`.
 

@@ -370,6 +370,23 @@ status = "blocked"
 blocked_by = "docs/questions.md Q6, Q19"
 
 [[task]]
+id = "D4.8"
+title = "Delegated join tokens and node removals"
+spec = "docs/specs/d4-delegation.md#d48"
+depends_on = ["D4.7"]
+size = "M"
+done_when = [
+    "cargo test -p daemon signed::tests::an_endorsed_statement_verifies_with_its_token",
+    "cargo test -p daemon signed::tests::an_endorsed_statement_without_the_right_is_refused",
+    "cargo test -p daemon node_registry::tests::a_node_admitted_with_a_delegated_token_is_a_member",
+    "grep -q 'fn a_delegated_key_joins_and_removes_a_node()' crates/e2e/tests/keys.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q19"
+
+[[task]]
 id = "D0.1"
 title = "Sessions and the orchester/client/0 protocol"
 spec = "docs/specs/d0-client.md#d01"
@@ -867,7 +884,7 @@ size = "M"
 done_when = [
     "cargo test -p state fold::tests::secrets_key_generations_must_count_up",
     "cargo test -p state fold::tests::a_secret_of_an_unknown_generation_is_invalid",
-    "cargo test -p state fold::tests::a_cluster_wide_secret_needs_the_root_key",
+    "cargo test -p state fold::tests::a_cluster_wide_secret_needs_cluster_wide_scope",
     "cargo test -p types secret_path::tests::parses_scope_and_name",
     "cargo test -p types secret_path::tests::rejects_invalid_names",
     "just check",
@@ -981,7 +998,7 @@ spec = "docs/specs/d12-upgrades.md#d121"
 depends_on = ["D3.2"]
 size = "S"
 done_when = [
-    "cargo test -p state fold::tests::an_upgrade_needs_the_root_key",
+    "cargo test -p state fold::tests::an_upgrade_needs_the_upgrade_right",
     "cargo test -p state fold::tests::an_older_version_is_refused_unless_it_is_a_rollback",
     "cargo test -p state fold::tests::a_rollback_must_name_an_earlier_upgrade",
     "just check",
