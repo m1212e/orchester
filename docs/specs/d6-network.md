@@ -147,11 +147,13 @@ Steps:
 
 1. Pure `crates/daemon/src/net/path.rs`: `pub(crate) fn choose(previous: PeerPath, last_handshake: Option<u64>, configured_at: u64, now: u64) -> PeerPath`. Switch to `WireGuard` when a handshake is younger than 30 s; back to `Iroh` when the last handshake is older than 180 s (WireGuard renews every 120 s while traffic flows; keepalive keeps it fresh); a peer configured less than 10 s ago stays where it is.
 2. Every 5 s the daemon asks `WireGuardStatus`, runs `choose` per peer and sends `SetPeerRoute` for each change. Both paths stay up, so switching loses at most the packets in flight. Log every switch with the peer and the reason.
-3. `orchester nodes` shows the path in a `NET` column (`wireguard`, `iroh`, `-`), via the node status (D9.3's `NodeStatusEntry` gains nothing; add `ControlRequest::NetPaths` → `ControlResponse::NetPaths { paths: Vec<([u8; 32], PeerPath)> }`, appended).
+3. **Relay warning.** For each peer on the iroh path, the forwarder counts bytes sent and received and asks iroh whether the connection currently goes through a relay (the connection's selected path / remote info). Pure `pub(crate) fn relay_warning(samples: &[(u64 /* s */, u64 /* bytes */, bool /* relayed */)], now: u64) -> Option<String>`: warn when relayed traffic to one peer averages more than 1 MB/s over the last 60 s, or exceeds 1 GB within 24 h. The daemon logs the warning at `warn` (at most once per peer per 10 min) with the peer and a hint ("open UDP 51820 between these nodes, or run your own relay"), and `nodes` marks the pair `iroh (relay)` with a trailing `!` while the warning holds.
+4. `orchester nodes` shows the path in a `NET` column (`wireguard`, `iroh`, `iroh (relay)`, `-`), via the node status (D9.3's `NodeStatusEntry` gains nothing; add `ControlRequest::NetPaths` → `ControlResponse::NetPaths { paths: Vec<([u8; 32], PeerPath)> }`, appended).
 
 Tests (write first):
 
 - `net::path::tests::a_fresh_handshake_switches_to_wireguard`.
 - `net::path::tests::a_stale_handshake_falls_back_to_iroh`.
 - `net::path::tests::a_new_peer_waits_before_switching`.
+- `net::path::tests::heavy_relayed_traffic_warns_and_direct_traffic_does_not`.
 - e2e `crates/e2e/tests/network.rs` `blocked_udp_falls_back_to_iroh` — 2 nodes; drop UDP port 51820 between them (`iptables -A INPUT -p udp --dport 51820 -j DROP` on node2, helper `Cluster::exec`); containers on both still reach each other, and `nodes` shows `iroh` for the pair; after removing the rule, the pair moves to `wireguard`.

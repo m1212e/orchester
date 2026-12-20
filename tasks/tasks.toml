@@ -856,6 +856,7 @@ done_when = [
     "cargo test -p daemon net::path::tests::a_fresh_handshake_switches_to_wireguard",
     "cargo test -p daemon net::path::tests::a_stale_handshake_falls_back_to_iroh",
     "cargo test -p daemon net::path::tests::a_new_peer_waits_before_switching",
+    "cargo test -p daemon net::path::tests::heavy_relayed_traffic_warns_and_direct_traffic_does_not",
     "grep -q 'fn blocked_udp_falls_back_to_iroh()' crates/e2e/tests/network.rs",
     "just check",
     "just e2e",
