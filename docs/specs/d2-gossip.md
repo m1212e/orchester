@@ -109,7 +109,8 @@ Questions to answer in `docs/specs/findings/S4.md`:
 1. Can a node run `iroh-relay`'s server (feature `server`) inside the daemon process next to its endpoint, on the same or a second port? Which version matches `iroh` 1.0.3?
 2. How does an iroh client verify a relay's TLS certificate when the relay has no domain? Options to test: a self-signed certificate whose fingerprint the relay node publishes in its registry report and clients pin (custom `rustls` verifier through the endpoint builder's relay/TLS settings); the relay's iroh node key; plain HTTP plus iroh's own end-to-end encryption (relayed traffic is encrypted end to end anyway, but the relay connection itself must not be hijackable). Say which works with the public API.
 3. With a `RelayMap` made only of member relays and `--n0-services false`: do two nodes behind different NATs (Docker networks with masquerading) establish a connection, hole-punch to a direct path when possible, and fall back to relayed traffic when not?
-4. What does a relay cost on the gateway (CPU, memory) for 10 MB/s relayed?
+4. What does a relay cost on the gateway (CPU, memory) idle and for 10 MB/s relayed?
+5. Can the relay refuse clients that are not cluster members (an access hook on the client's node id)?
 
 Proof: scratch crate `spikes/s4/` and a Docker compose setup with two NATed networks and one public one; paste commands and output.
 
@@ -121,7 +122,7 @@ Proof: scratch crate `spikes/s4/` and a Docker compose setup with two NATed netw
 
 Steps:
 
-1. A member whose reported addresses include a public one (or `relay = true` in its `config.toml`, for setups where that is not visible) runs the embedded relay and reports it in a new node report `relay/<id>` (`RelayReport { node_id, url, cert_fingerprint /* per S4 */ }`, author-checked).
+1. Every node has the relay built in; it switches it on only when it is reachable from outside: its reported addresses include a public one and another member confirmed it can connect to the relay port (or `relay = true` in its `config.toml` forces it). The relay serves cluster members only (access check per S4: the client's node id must be a member). Such a node runs the embedded relay and reports it in a new node report `relay/<id>` (`RelayReport { node_id, url, cert_fingerprint /* per S4 */ }`, author-checked).
 2. Every node builds its `RelayMap` from the members' relay reports (all of them; iroh picks the closest) and updates it when they change; the certificate check follows S4.
 3. With at least one member relay, `--n0-services` defaults to false; without any, the daemon logs once "No member can relay; nodes behind NAT can only reach members they have a direct path to. Set relay = true on a reachable node or pass --n0-services true." (The flag stays and wins when given.)
 
