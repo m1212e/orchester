@@ -1,0 +1,123 @@
+# The task list for agents. Format and rules: docs/specs/README.md.
+#
+# Agents may change only the `status` of a task (and add `blocked_by` when
+# they set it to "blocked"). Everything else here is written by Felix or in a
+# supervised design pass.
+#
+# status: "todo" | "in_progress" | "done" | "blocked"
+# size:   "S" (up to ~2 h of focused work) | "M" (up to ~half a day)
+
+[[task]]
+id = "R1"
+title = "Accept FIDO (sk-ssh-ed25519) root keys"
+spec = "docs/specs/review-fixes.md#r1"
+depends_on = []
+size = "S"
+done_when = [
+    "cargo test -p orchester init::tests::ensure_ed25519_accepts_an_sk_ed25519_key",
+    "cargo test -p orchester init::tests::only_ed25519_keeps_sk_ed25519_keys",
+    "cargo test -p daemon signed::tests::verify_accepts_an_sk_ed25519_signature",
+    "just check",
+]
+status = "todo"
+
+[[task]]
+id = "R2"
+title = "Nodes refuse join tokens valid for more than 7 days"
+spec = "docs/specs/review-fixes.md#r2"
+depends_on = []
+size = "S"
+done_when = [
+    "cargo test -p daemon join::tests::verify_join_rejects_a_token_valid_for_too_long",
+    "cargo test -p daemon join::tests::verify_member_ignores_the_validity",
+    "just check",
+]
+status = "todo"
+
+[[task]]
+id = "R3"
+title = "A joining node trusts only the peer it joined through"
+spec = "docs/specs/review-fixes.md#r3"
+depends_on = []
+size = "M"
+done_when = [
+    "cargo test -p daemon join::tests::the_stored_ticket_names_only_the_answering_peer",
+    "cargo test -p daemon node_registry::tests::first_sync_fails_if_the_peer_is_no_member",
+    "cargo test -p daemon node_registry::tests::first_sync_succeeds_through_a_joined_member",
+    "just check",
+    "just e2e",
+]
+status = "todo"
+
+[[task]]
+id = "S2"
+title = "Spike: can iroh-docs refuse remote entries during sync?"
+spec = "docs/specs/review-fixes.md#s2"
+depends_on = []
+size = "S"
+done_when = [
+    "docs/specs/findings/S2.md exists and answers the questions in the spec",
+]
+status = "todo"
+
+[[task]]
+id = "R4"
+title = "Registry limits against a member filling disks"
+spec = "docs/specs/review-fixes.md#r4"
+depends_on = ["S2"]
+size = "M"
+done_when = [
+    "a design pass has turned the S2 findings into concrete steps in the R4 section of the spec",
+]
+status = "blocked"
+blocked_by = "Needs the S2 findings and a supervised design pass"
+
+[[task]]
+id = "R5"
+title = "Use ./cluster.toml only when passed with --cluster-file"
+spec = "docs/specs/review-fixes.md#r5"
+depends_on = []
+size = "S"
+done_when = [
+    "cargo test -p config tests::cluster_file_in_the_working_dir_is_ignored_without_the_flag",
+    "cargo test -p config tests::configured_cluster_file_overrides_the_working_dir",
+    "just check",
+    "just e2e",
+]
+status = "todo"
+
+[[task]]
+id = "R6"
+title = "Limit open protocols and time out the control socket"
+spec = "docs/specs/review-fixes.md#r6"
+depends_on = []
+size = "S"
+done_when = [
+    "cargo test -p daemon control::tests::a_silent_client_is_dropped",
+    "cargo test -p daemon limit::tests::refuses_beyond_the_limit_and_frees_on_drop",
+    "just check",
+]
+status = "todo"
+
+[[task]]
+id = "R7"
+title = "Rename the config crate to orchester-config"
+spec = "docs/specs/review-fixes.md#r7"
+depends_on = ["R5"]
+size = "S"
+done_when = [
+    "cargo test --workspace --doc",
+    "just check",
+]
+status = "todo"
+
+[[task]]
+id = "S1"
+title = "Spike: ssh-agent signs a Biscuit root block"
+spec = "docs/specs/review-fixes.md#s1"
+depends_on = []
+size = "M"
+done_when = [
+    "docs/specs/findings/S1.md exists and answers the questions in the spec",
+]
+status = "todo"
