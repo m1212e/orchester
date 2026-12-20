@@ -1,0 +1,20 @@
+[workspace]
+members = [
+    "crates/orchester",
+    "crates/db",
+    "crates/config",
+]
+resolver = "2"
+
+[workspace.dependencies]
+tokio               = { version = "1", features = ["full"] }
+serde               = { version = "1", features = ["derive"] }
+postcard            = { version = "1", features = ["alloc"] }
+tracing             = "0.1"
+tracing-subscriber  = { version = "0.3", features = ["env-filter"] }
+thiserror           = "2"
+anyhow              = "1"
+clap                = { version = "4", features = ["derive"] }
+url                 = "2"
+ssh-key             = "0"
+redb                = "4"
