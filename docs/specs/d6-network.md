@@ -19,6 +19,7 @@ own space, its ancestors and descendants on any node, and nothing else.
 
 - **Overlay prefix**: `10.213.0.0/16` (constant `OVERLAY_PREFIX` in `crates/daemon/src/net/mod.rs`; configurable in a later phase).
 - **Node subnet**: a /24 inside the prefix, claimed by the node (D6.1). The node's address is `.1`; containers get `.2`–`.254`.
+- **IPv6, dual stack** (Felix, 2026-12-20: "mach ipv6 trotzdem jetzt"): the cluster's ULA /48 is `fd` followed by the first 40 bits of `blake3::derive_key("orchester overlay v6", cluster_id)`. A node's /64 uses its IPv4 claim as subnet id (`<ula48>:00<third octet as hex>::/64`), and every address mirrors its IPv4 one (`…::<last octet>`), so IPv6 needs no allocation of its own and both stacks always agree. Every route, WireGuard `allowed-ips` entry, firewall rule and DNS answer exists for both families (D6.9).
 - **Devices** on each node: one WireGuard interface `orchwg0` (kernel, created and configured by the helper, UDP port 51820, configurable later); one TUN device `orch0` (owned by the daemon user, created by the helper) carrying the node address; one veth pair per container (`oc<hash>` on the host, `eth0` inside), routed, no bridge. The host side gets a /32 route to the container.
 - **Routes**: per peer subnet, `10.213.x.0/24` goes either `dev orchwg0` (direct path) or `dev orch0` (iroh path). The helper sets them on the daemon's request; the default for a new peer is the iroh path until WireGuard has proven itself (no packet loss while switching on).
 - **WireGuard keys**: each node generates an X25519 key pair on first start, kept in `redb` (new `StoredValue` `wg_key` in `crates/db`), and publishes the public key and port in its `net/<id>` report. The private key goes to the helper only in `ConfigureWireGuard`; the helper keeps no copy on disk.
@@ -178,3 +179,25 @@ Tests (write first):
 
 - `net::forward::tests::next_hop_prefers_the_destination_then_a_shared_member`.
 - `net::forward::tests::a_forwarded_packet_is_not_forwarded_again`.
+
+---
+
+## D6.9
+
+**IPv6 alongside IPv4.**
+
+Steps:
+
+1. Pure `net::v6::{cluster_prefix(cluster_id) -> Ipv6Addr, node_subnet(prefix, v4_subnet) -> Ipv6Net, mirror(prefix, v4_addr) -> Ipv6Addr}` in `crates/daemon/src/net/v6.rs`.
+2. Helper: `CreateTun`, `ContainerNetwork`, `ConfigureWireGuard` and `SetPeerRoute` take the IPv6 counterparts (append `…V6`-free: extend by appending new request variants `CreateTunDual`, `ContainerNetworkDual`, `ConfigureWireGuardDual`, `SetPeerRouteDual` only if D6.2/D6.6 already shipped without them; otherwise add the fields there before they ship — rule which). Containers get `eth0` with both addresses and both default routes; `net.ipv6.conf.all.forwarding = 1`.
+3. The iroh path forwards IPv6 packets the same way (source check against the peer's /64).
+4. `net::isolation` produces IPv6 sets too; the helper's nftables table is `inet`, so one ruleset covers both.
+5. `ContainerReport` already has `address: Option<Ipv4Addr>`; the IPv6 address is derived with `mirror`, so no report change. `ps` shows both in `ADDRESS` only with `--wide` (rule the flag name).
+
+Tests (write first):
+
+- `net::v6::tests::the_prefix_is_a_ula_and_stable_per_cluster`.
+- `net::v6::tests::addresses_mirror_their_ipv4_counterpart`.
+- `net::forward::tests::an_ipv6_packet_crosses_two_nodes`.
+- `net::isolation::tests::ipv6_rules_match_the_ipv4_ones`.
+- e2e `crates/e2e/tests/network.rs` `containers_reach_each_other_over_ipv6` — like `containers_on_two_nodes_reach_each_other`, with the IPv6 address.

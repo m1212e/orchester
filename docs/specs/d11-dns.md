@@ -8,7 +8,7 @@ names in spaces it may not reach.
 
 ## Shared definitions
 
-- Zone `internal.`. The fully qualified name of replica set `name` in space `a/b` is `name.b.a.internal.` (segments reversed). One A record per running replica with an address.
+- Zone `internal.`. The fully qualified name of replica set `name` in space `a/b` is `name.b.a.internal.` (segments reversed). One A and one AAAA record per running replica with an address (the AAAA address mirrors the A one, D6).
 - A container's search list: its space and every ancestor, then `internal` (`api.my-app.internal my-app.internal internal`).
 
 ---

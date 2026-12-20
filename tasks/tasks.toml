@@ -907,6 +907,24 @@ status = "blocked"
 blocked_by = "docs/questions.md Q13"
 
 [[task]]
+id = "D6.9"
+title = "IPv6 alongside IPv4 in the overlay"
+spec = "docs/specs/d6-network.md#d69"
+depends_on = ["D6.8"]
+size = "M"
+done_when = [
+    "cargo test -p daemon net::v6::tests::the_prefix_is_a_ula_and_stable_per_cluster",
+    "cargo test -p daemon net::v6::tests::addresses_mirror_their_ipv4_counterpart",
+    "cargo test -p daemon net::forward::tests::an_ipv6_packet_crosses_two_nodes",
+    "cargo test -p daemon net::isolation::tests::ipv6_rules_match_the_ipv4_ones",
+    "grep -q 'fn containers_reach_each_other_over_ipv6()' crates/e2e/tests/network.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q14"
+
+[[task]]
 id = "D9.4"
 title = "Owners reschedule replicas of dead nodes"
 spec = "docs/specs/d9-health.md#d94"

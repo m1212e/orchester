@@ -110,7 +110,7 @@ recommendation).
 
 - Context: §17 does not say how containers get addresses. No consensus is allowed for allocation.
 - Recommendation: one IPv4 overlay prefix per cluster, default `10.213.0.0/16`, set by `cluster.rhai` later. Each node claims a /24 in its `net/<id>` report; on a collision the earlier claim wins (ties: lower node id) and the loser takes the next free /24 in a probe order derived from its node id. Containers get addresses from their node's /24, chosen by the node. The node's own overlay address is `.1` of its /24 and serves DNS (D11). IPv6 later.
-- Answer: Recommendation accepted (Felix, 2026-12-20).
+- Answer: Recommendation accepted (Felix, 2026-12-20), and IPv6 now, not later: dual stack with a ULA /48 derived from the cluster id, node /64s and addresses mirroring the IPv4 ones (D6.9).
 
 ## Q14 — D6, D7 — The privileged helper
 
