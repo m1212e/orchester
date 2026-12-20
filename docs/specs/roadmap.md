@@ -137,6 +137,6 @@ any of them.
 - Limits: an operation is at most 1 MiB; control requests grow to 1 MiB; a session lives at most 1 h (the CLI asks for 10 min); a secret value is at most 64 KiB; gossip messages at most 64 KiB.
 - Liveness: heartbeat every 2 s, suspect after 3 missed, dead after 8 more, alive again after 2 heartbeats. Owners re-plan at most once per second.
 - Scoring uses fixed weights (free CPU, free memory, number of containers); hard rules are anti-affinity, memory, pins, cordon/drain.
-- Placement keys are `placements/<space>/<name>/<replica>`; the TUN MTU is 1280.
+- Placement keys are `placements/<space>/<name>/<replica>`; the TUN MTU is 1280; WireGuard listens on UDP 51820; a peer switches to WireGuard after a handshake younger than 30 s and back to iroh after 180 s without one.
 - In-process tests (`testkit`) run daemons with `MockContainerRuntime`; e2e runs the real helper and containerd; e2e power tests use `ORCHESTER_FAKE_POWER=<dir>`.
 - `orchester helper check [--image <ref>] [--list]` doubles as the admin's smoke test and the e2e probe of the runtime.

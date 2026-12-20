@@ -3,8 +3,14 @@
 `orchester.md` §10 (isolation), §16 (helper), §17 (overlay). Depends on D8,
 D7, Q12, Q13, Q14.
 
-**Written for the recommendation in Q12 (b): IP packets over iroh datagrams,
-no WireGuard.** If Felix keeps WireGuard, D6.3 is rewritten; the rest stays.
+**Two paths between nodes (Q12, answered: maximum throughput by default,
+maximum compatibility as fallback).** Between two nodes that reach each
+other directly over UDP, packets go through **kernel WireGuard** (`orchwg0`,
+managed by the helper). For every pair where the WireGuard handshake does
+not complete (NAT, firewall), packets go as **QUIC datagrams over iroh**
+through the TUN device `orch0`. The choice is per peer and is re-checked
+continuously. The kernel module is a node prerequisite (§4: Linux ≥ 5.6),
+so `boringtun` is not used and the `--wg-backend` flag goes away.
 
 After D6 every container has an overlay address, reaches containers in its
 own space, its ancestors and descendants on any node, and nothing else.
@@ -13,7 +19,9 @@ own space, its ancestors and descendants on any node, and nothing else.
 
 - **Overlay prefix**: `10.213.0.0/16` (constant `OVERLAY_PREFIX` in `crates/daemon/src/net/mod.rs`; configurable in a later phase).
 - **Node subnet**: a /24 inside the prefix, claimed by the node (D6.1). The node's address is `.1`; containers get `.2`–`.254`.
-- **Devices** on each node: one TUN device `orch0` (owned by the daemon user, created by the helper) carrying the node address and a route for the overlay prefix; one veth pair per container (`oc<hash>` on the host, `eth0` inside), routed, no bridge. The host side gets a /32 route to the container.
+- **Devices** on each node: one WireGuard interface `orchwg0` (kernel, created and configured by the helper, UDP port 51820, configurable later); one TUN device `orch0` (owned by the daemon user, created by the helper) carrying the node address; one veth pair per container (`oc<hash>` on the host, `eth0` inside), routed, no bridge. The host side gets a /32 route to the container.
+- **Routes**: per peer subnet, `10.213.x.0/24` goes either `dev orchwg0` (direct path) or `dev orch0` (iroh path). The helper sets them on the daemon's request; the default for a new peer is the iroh path until WireGuard has proven itself (no packet loss while switching on).
+- **WireGuard keys**: each node generates an X25519 key pair on first start, kept in `redb` (new `StoredValue` `wg_key` in `crates/db`), and publishes the public key and port in its `net/<id>` report. The private key goes to the helper only in `ConfigureWireGuard`; the helper keeps no copy on disk.
 
 ---
 
@@ -23,7 +31,7 @@ own space, its ancestors and descendants on any node, and nothing else.
 
 Steps:
 
-1. Node report `net/<id>` (Q10): `NetReport { node_id: [u8; 32], subnet: [u8; 3] /* first three octets */, claimed_at_ms: u64 }`, author-checked.
+1. Node report `net/<id>` (Q10): `NetReport { node_id: [u8; 32], subnet: [u8; 3] /* first three octets */, claimed_at_ms: u64, wg_public: [u8; 32], wg_port: u16 }`, author-checked.
 2. Pure `crates/daemon/src/net/subnets.rs`: `pub(crate) fn assign(claims: &[NetReport], members: &[PublicKey]) -> BTreeMap<PublicKey, [u8; 3]>` — members only; on a collision the earlier `claimed_at_ms` wins, ties the lower node id; a loser gets nothing (it must reclaim). `pub(crate) fn next_claim(own: PublicKey, taken: &BTreeSet<[u8; 3]>) -> Option<[u8; 3]>` — probe `10.213.(blake3(node id ‖ i)[0])` for `i = 0..`, skipping `.0` and taken ones; `None` when all 255 are taken.
 3. At start, the daemon keeps its last claim if it still wins, else claims `next_claim` and writes `net/<id>`; it re-checks when `net/` entries change and reclaims if it lost (its containers are restarted with new addresses by D6.4).
 
@@ -57,7 +65,7 @@ Tests (write first, `helper` crate):
 
 ## D6.3
 
-**Packets travel between nodes over iroh.** (Q12 b)
+**The iroh path: packets as QUIC datagrams.** (Q12, the fallback path)
 
 Steps:
 
@@ -65,7 +73,7 @@ Steps:
    - `pub(crate) const ALPN: &[u8] = b"orchester/net/0";` (behind the membership gate).
    - A `PacketDevice` trait (`read`/`write` of whole IPv4 packets); `TunDevice` opens `/dev/net/tun` attaching to `orch0` (crate `tun-rs`), a channel-backed fake for tests.
    - Pure `pub(crate) fn route(dst: Ipv4Addr, subnets: &BTreeMap<PublicKey, [u8; 3]>, own: PublicKey) -> Route` (`Local`, `Node(PublicKey)`, `Drop`).
-   - Sending: packets from the device are routed; for `Node(peer)` they go as one QUIC datagram on a cached connection to `peer` on `ALPN` (`Connection::send_datagram`; packets larger than `max_datagram_size()` are dropped and counted — the TUN MTU of 1280 keeps that rare).
+   - Sending: packets arriving on `orch0` (the kernel only routes a peer's subnet there while it uses the iroh path) are routed; for `Node(peer)` they go as one QUIC datagram on a cached connection to `peer` on `ALPN` (`Connection::send_datagram`; packets larger than `max_datagram_size()` are dropped and counted — the TUN MTU of 1280 keeps that rare).
    - Receiving: datagrams from a peer are written to the device only if the packet's source address is inside that peer's subnet (no spoofing) and its destination inside ours.
 2. Started in `run_until` after the helper created `orch0` (`HelperRequest::CreateTun`); without a reachable helper the node logs one warning and runs without a network.
 
@@ -109,3 +117,41 @@ Tests (write first):
 - `net::isolation::tests::parents_children_and_the_same_space_are_related_siblings_are_not` — `my-app` ↔ `my-app/api` yes; `my-app/api` ↔ `my-app/workers` no; `my-app/workers` ↔ `my-app/workers/heavy` yes; `my-app/api` ↔ `my-app/workers/heavy` no.
 - `net::isolation::tests::allowed_sources_cover_other_nodes`.
 - e2e `crates/e2e/tests/network.rs` `a_container_reaches_its_parent_space_but_not_its_sibling` — deploy `my-app` with `web` in `my-app`, `api` in `my-app/api`, `worker` in `my-app/workers`; `api` reaches `web`, `web` reaches `api`, `api` cannot reach `worker` (wget times out).
+
+---
+
+## D6.6
+
+**The direct path: kernel WireGuard.** (Q12, the default path)
+
+Steps:
+
+1. Append to `HelperRequest`: `ConfigureWireGuard { private_key: [u8; 32], port: u16, address: Ipv4Addr, peers: Vec<WgPeer> }` with `WgPeer { public_key: [u8; 32], endpoints: Vec<SocketAddr>, subnet: [u8; 3] }`, `WireGuardStatus` → `HelperResponse::WireGuardStatus { peers: Vec<(/* public key */ [u8; 32], /* last handshake, s since epoch */ Option<u64>, /* rx, tx bytes */ u64, u64)> }`, and `SetPeerRoute { subnet: [u8; 3], path: PeerPath { WireGuard, Iroh } }`.
+2. `crates/helper/src/wireguard.rs`: create or reuse `orchwg0` over netlink (crate `wireguard-control` or `defguard_wireguard_rs` with the kernel backend only; rule which), set key, port, address, `allowed-ips` = the peer's /24 and `persistent-keepalive` 25 s, up. Endpoints: the peer's first reported address with `port`; the daemon rotates through its other addresses on failure. Idempotent; peers not in the list are removed (a removed node loses its tunnel at the next configuration).
+3. `SetPeerRoute` replaces the route of that /24 to `orchwg0` or `orch0`.
+4. The daemon (`crates/daemon/src/net/wireguard.rs`) sends `ConfigureWireGuard` at start and when `net/` or `nodes/` reports of members change.
+
+Tests (write first, `helper` crate):
+
+- `wireguard::tests::peers_get_their_subnet_as_allowed_ips_and_keepalive` (the pure function that builds the device configuration).
+- `wireguard::tests::refuses_a_subnet_outside_the_overlay`.
+- e2e `crates/e2e/tests/network.rs` `two_nodes_on_one_network_use_wireguard` — 2 nodes, a container on each; traffic between them works and `wg show orchwg0 latest-handshakes` on node1 shows a recent handshake with node2, and the route to node2's /24 is `dev orchwg0`.
+
+---
+
+## D6.7
+
+**Choosing the path per peer.**
+
+Steps:
+
+1. Pure `crates/daemon/src/net/path.rs`: `pub(crate) fn choose(previous: PeerPath, last_handshake: Option<u64>, configured_at: u64, now: u64) -> PeerPath`. Switch to `WireGuard` when a handshake is younger than 30 s; back to `Iroh` when the last handshake is older than 180 s (WireGuard renews every 120 s while traffic flows; keepalive keeps it fresh); a peer configured less than 10 s ago stays where it is.
+2. Every 5 s the daemon asks `WireGuardStatus`, runs `choose` per peer and sends `SetPeerRoute` for each change. Both paths stay up, so switching loses at most the packets in flight. Log every switch with the peer and the reason.
+3. `orchester nodes` shows the path in a `NET` column (`wireguard`, `iroh`, `-`), via the node status (D9.3's `NodeStatusEntry` gains nothing; add `ControlRequest::NetPaths` → `ControlResponse::NetPaths { paths: Vec<([u8; 32], PeerPath)> }`, appended).
+
+Tests (write first):
+
+- `net::path::tests::a_fresh_handshake_switches_to_wireguard`.
+- `net::path::tests::a_stale_handshake_falls_back_to_iroh`.
+- `net::path::tests::a_new_peer_waits_before_switching`.
+- e2e `crates/e2e/tests/network.rs` `blocked_udp_falls_back_to_iroh` — 2 nodes; drop UDP port 51820 between them (`iptables -A INPUT -p udp --dport 51820 -j DROP` on node2, helper `Cluster::exec`); containers on both still reach each other, and `nodes` shows `iroh` for the pair; after removing the rule, the pair moves to `wireguard`.

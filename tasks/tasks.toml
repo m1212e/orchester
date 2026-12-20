@@ -782,11 +782,11 @@ done_when = [
     "just e2e",
 ]
 status = "blocked"
-blocked_by = "docs/questions.md Q12, Q14"
+blocked_by = "docs/questions.md Q14"
 
 [[task]]
 id = "D6.3"
-title = "Packets travel between nodes over iroh"
+title = "The iroh path: packets as QUIC datagrams"
 spec = "docs/specs/d6-network.md#d63"
 depends_on = ["D6.2"]
 size = "M"
@@ -797,7 +797,7 @@ done_when = [
     "just check",
 ]
 status = "blocked"
-blocked_by = "docs/questions.md Q12"
+blocked_by = "docs/questions.md Q13"
 
 [[task]]
 id = "D6.4"
@@ -812,7 +812,7 @@ done_when = [
     "just e2e",
 ]
 status = "blocked"
-blocked_by = "docs/questions.md Q12, Q13"
+blocked_by = "docs/questions.md Q13"
 
 [[task]]
 id = "D6.5"
@@ -829,6 +829,39 @@ done_when = [
 ]
 status = "blocked"
 blocked_by = "docs/questions.md Q14"
+
+[[task]]
+id = "D6.6"
+title = "The direct path: kernel WireGuard"
+spec = "docs/specs/d6-network.md#d66"
+depends_on = ["D6.5"]
+size = "M"
+done_when = [
+    "cargo test -p helper wireguard::tests::peers_get_their_subnet_as_allowed_ips_and_keepalive",
+    "cargo test -p helper wireguard::tests::refuses_a_subnet_outside_the_overlay",
+    "grep -q 'fn two_nodes_on_one_network_use_wireguard()' crates/e2e/tests/network.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q13, Q14"
+
+[[task]]
+id = "D6.7"
+title = "Choose the network path per peer"
+spec = "docs/specs/d6-network.md#d67"
+depends_on = ["D6.6"]
+size = "M"
+done_when = [
+    "cargo test -p daemon net::path::tests::a_fresh_handshake_switches_to_wireguard",
+    "cargo test -p daemon net::path::tests::a_stale_handshake_falls_back_to_iroh",
+    "cargo test -p daemon net::path::tests::a_new_peer_waits_before_switching",
+    "grep -q 'fn blocked_udp_falls_back_to_iroh()' crates/e2e/tests/network.rs",
+    "just check",
+    "just e2e",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q19"
 
 [[task]]
 id = "D9.4"
