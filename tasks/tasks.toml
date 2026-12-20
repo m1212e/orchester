@@ -160,7 +160,9 @@ size = "M"
 done_when = [
     "cargo test -p state fold::tests::the_same_operations_fold_to_the_same_snapshot_in_any_order",
     "cargo test -p state fold::tests::an_operation_not_signed_by_the_root_key_is_invalid",
-    "cargo test -p state fold::tests::a_deploy_that_supersedes_an_old_version_conflicts",
+    "cargo test -p state fold::tests::a_second_operation_with_the_same_seq_conflicts",
+    "cargo test -p state fold::tests::a_skipped_sequence_is_invalid",
+    "cargo test -p state fold::tests::a_deploy_after_an_undeploy_continues_the_sequence",
     "cargo test -p state fold::tests::an_old_operation_cannot_roll_back_a_deployment",
     "cargo test -p state fold::tests::undeploy_removes_and_redeploy_counts_restarts",
     "cargo test -p state fold::tests::a_deploy_with_a_container_outside_its_root_is_invalid",
@@ -172,7 +174,7 @@ blocked_by = "docs/questions.md Q5"
 
 [[task]]
 id = "D3.3"
-title = "The daemon folds the operations in the registry document"
+title = "The daemon folds the operations in the state document"
 spec = "docs/specs/d3-state.md#d33"
 depends_on = ["D3.2", "R3"]
 size = "M"
@@ -181,6 +183,7 @@ done_when = [
     "cargo test -p daemon cluster_state::tests::an_operation_synced_from_another_node_is_folded",
     "cargo test -p daemon cluster_state::tests::an_entry_stored_under_the_wrong_hash_is_ignored",
     "cargo test -p daemon cluster_state::tests::submit_refuses_a_bad_signature",
+    "cargo test -p daemon cluster_state::tests::the_state_document_is_the_one_the_founder_named",
     "just check",
 ]
 status = "blocked"
@@ -233,6 +236,24 @@ done_when = [
 ]
 status = "blocked"
 blocked_by = "docs/questions.md Q19"
+
+[[task]]
+id = "D3.7"
+title = "Retention: the state document stays small"
+spec = "docs/specs/d3-state.md#d37"
+depends_on = ["D3.6"]
+size = "M"
+done_when = [
+    "cargo test -p state retention::tests::keeps_the_last_five_versions_of_an_object",
+    "cargo test -p state retention::tests::keeps_tombstones_and_root_statements",
+    "cargo test -p state retention::tests::drops_conflicts_and_invalid_operations_after_thirty_days_of_cluster_time",
+    "cargo test -p state fold::tests::pruning_does_not_change_the_snapshot",
+    "cargo test -p state fold::tests::a_replayed_pruned_operation_cannot_roll_back",
+    "cargo test -p daemon cluster_state::tests::a_node_deletes_its_own_pruned_entries",
+    "just check",
+]
+status = "blocked"
+blocked_by = "docs/questions.md Q5"
 
 [[task]]
 id = "D4.1"

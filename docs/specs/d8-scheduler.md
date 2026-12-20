@@ -143,7 +143,7 @@ Tests (write first):
 
 Steps:
 
-1. Append `Operation::SetPin { container: ContainerPath, pin: types::Pin, supersedes: Option<OpHash> }` and `Operation::ClearPin { container, supersedes: OpHash }` (right `pin`); `types::ObjectKey` appends `Pin(ContainerPath)`; `Snapshot` appends `pins: BTreeMap<ContainerPath, PinInfo>`. An operator pin wins over the `pin` field in `compose.rhai`.
+1. Append `Operation::SetPin { container: ContainerPath, pin: types::Pin, seq: u64 }` and `Operation::ClearPin { container, seq: u64 }` (right `pin`); `types::ObjectKey` appends `Pin(ContainerPath)`; `Snapshot` appends `pins: BTreeMap<ContainerPath, PinInfo>`. An operator pin wins over the `pin` field in `compose.rhai`.
 2. Resolution: `Pin::NodeId(prefix)` matches the one member whose id starts with the prefix (at least 8 hex characters); `Pin::Node(name)` the one member with that name (D9.3). No match or several: the replica stays unplaced with "pin {pin} matches no node" / "matches several nodes".
 3. `orchester pin set <container> <node>` (by name or id prefix), `pin set <container> --auto`, `pin clear <container>`, `pin show <container>`, with `TargetArgs` and signing args.
 
@@ -162,7 +162,7 @@ Tests (write first):
 
 Steps:
 
-1. Append `Operation::SetNodeState { node: [u8; 32], state: NodeState, supersedes: Option<OpHash> }` with `types::NodeState { Active, Cordoned, Draining }` (right `nodes`); `ObjectKey` appends `NodeState([u8; 32])`; `Snapshot` appends `node_states`.
+1. Append `Operation::SetNodeState { node: [u8; 32], state: NodeState, seq: u64 }` with `types::NodeState { Active, Cordoned, Draining }` (right `nodes`); `ObjectKey` appends `NodeState([u8; 32])`; `Snapshot` appends `node_states`.
 2. Owners never choose cordoned or draining nodes; they move replicas off draining nodes one per container per 10 s (so a container with several replicas keeps some running).
 3. `orchester node cordon <id>`, `node drain <id> [--cancel]` (cancel sets `Active`). `nodes` shows the state in `STATUS` (`alive, draining`).
 

@@ -66,7 +66,7 @@ Tests (write first, `auth::tests`; mint tokens in the test with a `biscuit_auth:
 
 Steps:
 
-1. `state::Operation` appends `RegisterKey { name: String, key: String /* OpenSSH public key */, rights: Vec<String>, spaces: Vec<SpacePath>, expires_at: Option<u64>, revocation_id: Vec<u8> /* root block */, supersedes: Option<OpHash> }`. Root key only. `types::ObjectKey` appends `Key(String)`. The fold keeps `Snapshot::keys: BTreeMap<String, KeyInfo>` (append the field; `KeyInfo { version, key, rights, spaces, expires_at, revocation_id, revoked: bool }`). Key names are 1–63 characters `a-z0-9-` (reuse `is_valid_segment`); a name already registered conflicts unless superseded.
+1. `state::Operation` appends `RegisterKey { name: String, key: String /* OpenSSH public key */, rights: Vec<String>, spaces: Vec<SpacePath>, expires_at: Option<u64>, revocation_id: Vec<u8> /* root block */, seq: u64 }`. Root key only. `types::ObjectKey` appends `Key(String)`. The fold keeps `Snapshot::keys: BTreeMap<String, KeyInfo>` (append the field; `KeyInfo { version, key, rights, spaces, expires_at, revocation_id, revoked: bool }`). Key names are 1–63 characters `a-z0-9-` (reuse `is_valid_segment`); a name already registered conflicts unless superseded.
 2. `crates/orchester/src/keys.rs` `Add`: `name`, `--pubkey <file>` (default: the agent's single key that is not the root key; refuse ambiguity with "Pass --pubkey: the agent holds several keys"), `--allow <right,…>` (required; values from Q7, `host-access` allowed), `--space <prefix>` (repeatable, required), `--expires <humantime>` (optional), `--out <file>` (default `./<name>.biscuit`, mode 0600), plus `TargetArgs` and `RootKeyArgs`. Build the root block, sign it through the SSH agent exactly as `docs/specs/findings/S1.md` shows, write the token (base64url) to `--out`, then submit `RegisterKey` with `ops::submit`. Output: `Added key {name}; its token is in {path}`.
 3. Fix the help text of `--pubkey` ("[default: the key in the SSH agent that is not the root key]").
 4. `orchester deploy` and friends take `--token <file>` (in `RootKeyArgs`, renamed in help to "Signing key") — when given, they sign with the delegated key (`--pubkey` picks it from the agent) and attach the token. Put this in `root_key::sign_operation`.
@@ -101,7 +101,7 @@ Tests (write first):
 
 Steps:
 
-1. Append `Operation::RevokeKey { name: String, revocation_ids: Vec<Vec<u8>>, keep: BTreeSet<OpHash>, supersedes: OpHash }` (root key only; `supersedes` is the key's current version).
+1. Append `Operation::RevokeKey { name: String, revocation_ids: Vec<Vec<u8>>, keep: BTreeSet<OpHash>, seq: u64 }` (root key only; `seq` is the key's current sequence + 1).
 2. `state::fold`: before the main pass, collect the revocation ids of every validly signed, root-key `RevokeKey` (a pre-pass that only checks signature and signer, so the order of operations does not matter). In the main pass, an operation whose token contains a revoked revocation id is `Invalid("signed with a revoked key")` unless its hash is in the `keep` of the revocation that revoked it. `KeyInfo::revoked` becomes true.
 3. `keys revoke <name>`: read the snapshot's operations signed with that key's token that are currently `Applied` (new `ControlRequest::KeptOperations { name }` → `ControlResponse::KeptOperations { hashes: Vec<[u8; 32]> }`, appended), sign `RevokeKey` with them as `keep`, submit. Output `Revoked key {name}; {n} operation(s) it signed stay valid`.
 

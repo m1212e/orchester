@@ -21,7 +21,7 @@ containers.
 Steps:
 
 1. `cargo add -p state age` (feature `ssh`). Add `SecretPath` to `types`.
-2. Append to `Operation`: `SetSecretsKey { generation: u32, recipient: String /* age1… */, wrapped: Vec<([u8; 32], Vec<u8>)>, supersedes: Option<OpHash> }` (root only), `SetSecret { path: SecretPath, generation: u32, ciphertext: Vec<u8>, supersedes: Option<OpHash> }` (right `secrets`, touched space = the scope, or root-only for cluster-wide secrets), `DeleteSecret { path, supersedes: OpHash }` (same rights). `ObjectKey` appends `SecretsKey` and `Secret(SecretPath)`.
+2. Append to `Operation`: `SetSecretsKey { generation: u32, recipient: String /* age1… */, wrapped: Vec<([u8; 32], Vec<u8>)>, seq: u64 }` (root only), `SetSecret { path: SecretPath, generation: u32, ciphertext: Vec<u8>, seq: u64 }` (right `secrets`, touched space = the scope, or root-only for cluster-wide secrets), `DeleteSecret { path, seq: u64 }` (same rights). `ObjectKey` appends `SecretsKey` and `Secret(SecretPath)`.
 3. `Snapshot` appends `secrets_keys: BTreeMap<u32, SecretsKeyInfo>` (every generation stays, `SecretsKeyInfo { version, recipient, wrapped }`) and `secrets: BTreeMap<SecretPath, SecretInfo { version, generation, ciphertext }>`. A `SetSecretsKey` must have `generation` = last + 1 (or 1). A `SetSecret` naming an unknown generation is `Invalid("unknown secrets key generation {n}")`. Values are at most 64 KiB.
 
 Tests (write first, `fold::tests`):

@@ -1,7 +1,8 @@
 # D3 — Cluster state: signed operations, the fold, deploy
 
 `orchester.md` §7 (signed operations), §8 (state model). Shared design and
-the `state` crate layout are in `roadmap.md`. Depends on Q3, Q4, Q5, Q19.
+the `state` crate layout are in `roadmap.md`. Depends on Q3 (answered: a
+separate state document with a retention policy), Q4, Q5, Q19.
 
 After D3, `orchester deploy <dir>` signs the desired state with the root key,
 every node folds the same set of operations into the same snapshot, and
@@ -49,9 +50,9 @@ Steps:
    - The payload enum (only grows at the end; later phases append):
      ```rust
      pub enum Operation {
-         Deploy { root: SpacePath, containers: Vec<types::Container>, supersedes: Option<OpHash> },
-         Undeploy { root: SpacePath, supersedes: OpHash },
-         Redeploy { root: SpacePath, supersedes: OpHash },
+         Deploy { root: SpacePath, containers: Vec<types::Container>, seq: u64 },
+         Undeploy { root: SpacePath, seq: u64 },
+         Redeploy { root: SpacePath, seq: u64 },
      }
      ```
 4. Freeze the spec layout before the first operation stores it (Q20). In `crates/types/src/spec.rs` append, each `#[serde(default)]`: `ContainerSpec::command: Option<Vec<String>>` (overrides the image's command), `ContainerSpec::power: Option<AwakeWhen>` with `pub enum AwakeWhen { Running, Busy { busy_check: Option<Vec<String>> } }` (§19), and `VolumeSpec::host_path: Option<String>` (static volumes, D16). Register `AwakeWhen` as a static module in `crates/compose/src/engine.rs` like `Pin` (`AwakeWhen::Running`, `AwakeWhen::Busy(#{ busy_check: [...] })`), and extend `a_full_spec_survives_a_postcard_round_trip` to set the new fields.
@@ -78,9 +79,11 @@ Steps:
    ```rust
    pub struct Snapshot {
        pub deployments: BTreeMap<SpacePath, Deployment>,
+       pub deleted_deployments: BTreeMap<SpacePath, Tombstone>,
        pub outcomes: BTreeMap<OpHash, Outcome>,
    }
-   pub struct Deployment { pub version: OpHash, pub containers: Vec<types::Container>, pub restarts: u32 }
+   pub struct Deployment { pub version: OpHash, pub seq: u64, pub containers: Vec<types::Container>, pub restarts: u32 }
+   pub struct Tombstone { pub seq: u64, pub version: OpHash }   // a deleted object
    pub enum Outcome { Applied, Conflict { current: Option<OpHash> }, Invalid { reason: String } }
    ```
    All derive `Debug, Clone, PartialEq, Default (Snapshot), Serialize, Deserialize`.
@@ -90,10 +93,10 @@ Steps:
    - For each: if the map key is not `op.hash()`, `Invalid("stored under another hash")`. Else `verify()`; on error `Invalid(<error>)`. Else `authorize`; on error `Invalid(<reason>)`. Else `validate` (below); else apply.
    - `validate` for `Deploy`: `root` has exactly one segment; at least one container; every container's `space` is `root` or starts with `root/`; every name passes `types::is_valid_segment`; no two containers share `(space, name)`. Reason texts: "the root space must be one segment", "a deployment needs at least one container", "container {space}/{name} is outside {root}", "container name {name} is not valid", "container {space}/{name} is defined twice".
    - Apply: the object is the deployment `root` (Q5). Let `current = deployments.get(root).map(|d| d.version)`.
-     - `Deploy`: requires `supersedes == current`; sets `{ version: hash, containers, restarts: previous restarts or 0 }`.
-     - `Undeploy`: requires `Some(supersedes) == current`; removes it.
-     - `Redeploy`: requires `Some(supersedes) == current`; sets `version = hash`, `restarts += 1`, containers unchanged.
-     - Mismatch: `Conflict { current }`, nothing changes.
+     Objects are versioned by a per-object sequence number (`seq`, see "Retention" in `roadmap.md`): the first operation on an object has `seq` 1, each next one the current `seq` + 1. The fold keeps, per object, the current `seq` and the hash of the operation that set it; a deleted object keeps its `seq` (a tombstone), so a deploy after an undeploy continues the count.
+     - An operation with `seq` = current + 1 applies: `Deploy` sets `{ version: hash, seq, containers, restarts: previous restarts or 0 }` (allowed on a missing or deleted deployment, and on a live one); `Undeploy` and `Redeploy` need a live deployment (else `Invalid("no deployment named {root}")`); `Undeploy` deletes it, keeping the tombstone; `Redeploy` sets `version = hash`, `restarts += 1`.
+     - An operation with `seq` <= current is `Conflict { current }` (someone else changed it first, or an old operation was replayed); with `seq` > current + 1 it is `Invalid("sequence {seq} skips {current + 1}")`.
+     - Ties (two operations with the same next `seq`) go to the first in `(clock, hash)` order; the other is a `Conflict`.
    - Record every outcome in `outcomes`. Log nothing (pure); callers log.
 4. Re-export `fold`, `Snapshot`, `Deployment`, `Outcome`, `Authority` from `lib.rs`.
 
@@ -101,8 +104,10 @@ Tests (write first, in `fold::tests`; sign with a test root key and `sign_with`)
 
 - `the_same_operations_fold_to_the_same_snapshot_in_any_order` — five operations (two deploys of different roots, a redeploy, an undeploy, one conflicting deploy); build the `BTreeMap` from every permutation of insertion (or from a reversed and a shuffled list) and assert equal snapshots.
 - `an_operation_not_signed_by_the_root_key_is_invalid` — signed by another key: `Invalid("not signed by the root key")`, no deployment.
-- `a_deploy_that_supersedes_an_old_version_conflicts` — deploy A (v1), deploy B superseding v1 (v2), deploy C superseding v1 with a later clock: C is `Conflict { current: Some(v2) }`, the deployment is B's.
-- `an_old_operation_cannot_roll_back_a_deployment` — the first deploy (supersedes `None`) re-signed with a later clock after a second deploy exists: `Conflict`.
+- `a_second_operation_with_the_same_seq_conflicts` — deploy A (`seq` 1), deploy B (`seq` 2), deploy C (`seq` 2, later clock): C is `Conflict`, the deployment is B's.
+- `an_old_operation_cannot_roll_back_a_deployment` — a first deploy (`seq` 1) re-signed with a later clock after `seq` 2 exists: `Conflict`.
+- `a_skipped_sequence_is_invalid`.
+- `a_deploy_after_an_undeploy_continues_the_sequence` — deploy (1), undeploy (2), deploy (3) applies; a replayed deploy with `seq` 1 conflicts.
 - `undeploy_removes_and_redeploy_counts_restarts` — deploy, redeploy twice: `restarts == 2`, `version` is the last redeploy's hash; undeploy: gone.
 - `a_deploy_with_a_container_outside_its_root_is_invalid` — container in `other/x` under root `my-app`: `Invalid("container other/x is outside my-app")`.
 - `an_entry_under_the_wrong_hash_is_invalid`.
@@ -111,13 +116,13 @@ Tests (write first, in `fold::tests`; sign with a test root key and `sign_with`)
 
 ## D3.3
 
-**The daemon folds the operations in the registry document.**
+**The daemon folds the operations in the state document.**
 
 Steps:
 
 1. `crates/daemon/Cargo.toml`: depend on `state = { path = "../state" }`; dev-dependency `state` with feature `test-util`.
 2. Move the private `TestNode`/`test_node` helpers from `node_registry::tests` into a new `#[cfg(test)] pub(crate) mod test_support;` (`crates/daemon/src/test_support.rs`) so other modules' tests can build in-process nodes. `node_registry` tests use it from there; no test changes otherwise.
-3. `NodeRegistry` gets `pub(crate)` accessors `doc()`, `blobs()`, `author()`, `root_key()`.
+3. **The state document** (Q3): a second iroh-docs document holding only `ops/` entries. The founder creates it on its first daemon start (when the registry has no valid `state-doc` entry yet) and writes its write ticket into the registry under the key `state-doc`, as its own author. That entry counts only if its author is the founder (`ClusterId::is_founder`), so no other member can point the cluster at another document; every member already holds the registry's write capability, so sharing the state ticket there grants nothing new. Every node opens the document from that entry (import the namespace once, then remember its id in `redb` as `state_id`, a new `StoredValue` in `crates/db/src/registry.rs` beside `registry_id`) and syncs it with the same peers as the registry. The join protocol does not change. `NodeRegistry` gets `pub(crate)` accessors `blobs()`, `root_key()` and `fn state_ticket(&self) -> Option<DocTicket>`.
 4. New `crates/daemon/src/cluster_state.rs`:
    ```rust
    const OPS_PREFIX: &[u8] = b"ops/";
@@ -128,13 +133,14 @@ Steps:
 
    impl ClusterState {
        /// Reads every `ops/` entry, folds, publishes, and keeps folding as entries arrive.
-       pub(crate) async fn start(registry: &NodeRegistry) -> anyhow::Result<Self>;
+       pub(crate) async fn start(registry: &NodeRegistry, docs: &DocsApi) -> anyhow::Result<Self>;
        /// Verifies the signature (not the authorization), writes `ops/<hex hash>` as this node's author, returns the hash.
        pub(crate) async fn submit(&self, operation: &SignedOperation) -> anyhow::Result<OpHash>;
        pub(crate) fn snapshot(&self) -> Arc<Snapshot>;
        pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<Arc<Snapshot>>;
    }
    ```
+   - All of this runs on the state document, not the registry.
    - Reading: subscribe to the document's live events first, then query `Query::key_prefix(OPS_PREFIX)` over all authors (any member may have written an operation). For each entry: skip it if its content size exceeds `MAX_OPERATION_BYTES`; get the content (content still downloading counts at `ContentReady`, the pattern of `NodeRegistry::removal_candidates`); decode `SignedOperation`; keep it under the hash parsed from the key. Two entries under the same key from different authors are the same bytes or one is wrong: keep the one whose bytes hash to the key.
    - After each change, `state::fold` with `Authority { root_key }` and `send_replace` the new snapshot. Log each new `Invalid` and `Conflict` outcome once at `warn`/`info` with its hash.
    - `submit` refuses an operation whose `verify()` fails ("The operation is not validly signed: …"), and is idempotent (same hash written twice is fine).
@@ -146,6 +152,7 @@ Tests (write first, `cluster_state::tests`, using `test_support`):
 - `an_operation_synced_from_another_node_is_folded` — founder and a joined member syncing; an operation submitted on the founder appears in the member's snapshot (poll up to 10 s).
 - `an_entry_stored_under_the_wrong_hash_is_ignored` — write a valid operation under `ops/<other hash>` directly with `doc.set_bytes`; the deployment does not appear and the outcome under that key is `Invalid`.
 - `submit_refuses_a_bad_signature` — tampered payload: error contains "not validly signed", nothing written.
+- `the_state_document_is_the_one_the_founder_named` — a member writes its own `state-doc` entry pointing at another document; nodes keep using the founder's.
 
 ---
 
@@ -161,8 +168,8 @@ Steps:
    pub enum OperationStatus { Unknown, Applied, Conflict { current: Option<[u8; 32]> }, Invalid { reason: String } }
    pub struct DeploymentInfo { pub root: SpacePath, pub version: [u8; 32], pub containers: Vec<Container>, pub restarts: u32 }
    ```
-2. `crates/types/src/control.rs`, append in this order — `ControlRequest`: `SubmitOperation { operation: Vec<u8> }`, `OperationStatus { hash: [u8; 32] }`, `ObjectVersion { object: ObjectKey }`, `Deployments`. `ControlResponse`: `OperationSubmitted { hash: [u8; 32] }`, `OperationStatus { status: OperationStatus }`, `ObjectVersion { version: Option<[u8; 32]> }`, `Deployments { deployments: Vec<DeploymentInfo> }`.
-3. `crates/daemon/src/control.rs`: raise `MAX_REQUEST_BYTES` to 1 MiB (a deploy carries every container spec). Extend the `Cluster` trait with `submit_operation`, `operation_status`, `object_version`, `deployments`; implement `Cluster` for `Node` (D3.3) instead of `NodeRegistry`, and pass the `Node` to `ControlServer::start` in `run_until`. A hash not in `snapshot.outcomes` is `Unknown`. Add client functions `submit_operation(path, &SignedOperation) -> OpHash`, `operation_status(path, OpHash) -> OperationStatus`, `object_version(path, ObjectKey) -> Option<OpHash>`, `deployments(path) -> Vec<DeploymentInfo>` (sorted by root).
+2. `crates/types/src/control.rs`, append in this order — `ControlRequest`: `SubmitOperation { operation: Vec<u8> }`, `OperationStatus { hash: [u8; 32] }`, `ObjectVersion { object: ObjectKey }`, `Deployments`. `ControlResponse`: `OperationSubmitted { hash: [u8; 32] }`, `OperationStatus { status: OperationStatus }`, `ObjectVersion { seq: u64, live: bool }` (`seq` 0 for an object that never existed; `live` false for a missing or deleted one), `Deployments { deployments: Vec<DeploymentInfo> }`.
+3. `crates/daemon/src/control.rs`: raise `MAX_REQUEST_BYTES` to 1 MiB (a deploy carries every container spec). Extend the `Cluster` trait with `submit_operation`, `operation_status`, `object_version`, `deployments`; implement `Cluster` for `Node` (D3.3) instead of `NodeRegistry`, and pass the `Node` to `ControlServer::start` in `run_until`. A hash not in `snapshot.outcomes` is `Unknown`. Add client functions `submit_operation(path, &SignedOperation) -> OpHash`, `operation_status(path, OpHash) -> OperationStatus`, `object_version(path, ObjectKey) -> (u64, bool)`, `deployments(path) -> Vec<DeploymentInfo>` (sorted by root).
 4. Extend the tests' `FakeCluster` with the new methods.
 
 Tests (write first):
@@ -183,11 +190,11 @@ Steps:
 2. New hidden plumbing command `crates/orchester/src/op.rs` (`#[command(hide = true)] Op { command: OpCommand }` in `main.rs`), all `--local` only, talking to the control socket:
    - `op submit --local --op-file <file|->` — reads an encoded `SignedOperation`, prints the hex hash.
    - `op status --local <hash>` — prints one line: `applied`, `unknown`, `conflict <hex|none>` or `invalid <reason>`.
-   - `op version --local <object>` — object as `deployment:<root>`; prints the hex version or `none`.
+   - `op version --local <object>` — object as `deployment:<root>`; prints `<seq> live` or `<seq> gone`.
    Put the line format in `fn format_status(&OperationStatus) -> String` / `fn parse_status(&str) -> anyhow::Result<OperationStatus>` and `ObjectKey` parsing/printing in `op.rs`.
-3. `crates/orchester/src/remote.rs`: `Remote::submit_operation(&self, encoded: &str) -> anyhow::Result<OpHash>`, `operation_status(&self, OpHash) -> anyhow::Result<OperationStatus>`, `object_version(&self, &ObjectKey) -> anyhow::Result<Option<OpHash>>`, `deployments(&self) -> anyhow::Result<String>` (runs `deployments --local`).
-4. New `crates/orchester/src/ops.rs`: `pub fn submit(target: &TargetArgs, config: &AppConfig, root_key: &RootKeyArgs, object: ObjectKey, build: impl Fn(Option<OpHash>) -> anyhow::Result<state::Operation>) -> anyhow::Result<(OpHash, OperationStatus)>` — on one node (`on_any_node`; `--local` uses the control socket directly): read the object version, build and sign the operation, submit it, poll its status every 500 ms until it is not `Unknown` (30 s timeout: "The node did not apply the operation within 30 s"), return it. All later CLI commands that change the cluster use this.
-5. `crates/orchester/src/deploy.rs`: `DeployArgs` gains `#[command(flatten)] target: TargetArgs` and `#[command(flatten)] root_key: RootKeyArgs`; `handle` becomes async and takes the config. Evaluate with `compose::evaluate` (on errors print each like `validate` does and fail with "Not deployed: {n} error(s) in the compose files"); the root is the directory's name as a `SpacePath`; build `Deploy { root, containers, supersedes: version }`. Output: `Deployed my-app (version 1a2b3c4d)`; on `Conflict`: fail with "my-app was changed by someone else at the same time. Run the command again."; on `Invalid`: fail with "The cluster refused the deployment: {reason}".
+3. `crates/orchester/src/remote.rs`: `Remote::submit_operation(&self, encoded: &str) -> anyhow::Result<OpHash>`, `operation_status(&self, OpHash) -> anyhow::Result<OperationStatus>`, `object_version(&self, &ObjectKey) -> anyhow::Result<(u64, bool)>`, `deployments(&self) -> anyhow::Result<String>` (runs `deployments --local`).
+4. New `crates/orchester/src/ops.rs`: `pub fn submit(target: &TargetArgs, config: &AppConfig, root_key: &RootKeyArgs, object: ObjectKey, build: impl Fn(u64 /* next seq */, bool /* live */) -> anyhow::Result<state::Operation>) -> anyhow::Result<(OpHash, OperationStatus)>` — on one node (`on_any_node`; `--local` uses the control socket directly): read the object version, build and sign the operation, submit it, poll its status every 500 ms until it is not `Unknown` (30 s timeout: "The node did not apply the operation within 30 s"), return it. All later CLI commands that change the cluster use this.
+5. `crates/orchester/src/deploy.rs`: `DeployArgs` gains `#[command(flatten)] target: TargetArgs` and `#[command(flatten)] root_key: RootKeyArgs`; `handle` becomes async and takes the config. Evaluate with `compose::evaluate` (on errors print each like `validate` does and fail with "Not deployed: {n} error(s) in the compose files"); the root is the directory's name as a `SpacePath`; build `Deploy { root, containers, seq: current + 1 }`. Output: `Deployed my-app (version 1a2b3c4d)`; on `Conflict`: fail with "my-app was changed by someone else at the same time. Run the command again."; on `Invalid`: fail with "The cluster refused the deployment: {reason}".
 6. New command `crates/orchester/src/deployments.rs` (`orchester deployments [--via|--local]`), like `nodes.rs`: `--local` asks the control socket and prints `render(&[DeploymentInfo])`; otherwise prints a node's table. Columns `ROOT`, `VERSION` (first 8 hex), `CONTAINERS` (count), `RESTARTS`, sorted by root.
 7. `orchester` depends on `state` and `compose` (already) and `types`.
 
@@ -206,7 +213,7 @@ Tests (write first):
 
 Steps:
 
-1. `crates/orchester/src/undeploy.rs` and `redeploy.rs`: like `deploy`, with `TargetArgs` and `RootKeyArgs`; the argument is the root space name. Build `Undeploy`/`Redeploy { root, supersedes }` through `ops::submit`; if the current version is `None`, fail with "No deployment named {name}" without signing.
+1. `crates/orchester/src/undeploy.rs` and `redeploy.rs`: like `deploy`, with `TargetArgs` and `RootKeyArgs`; the argument is the root space name. Build `Undeploy`/`Redeploy { root, seq }` through `ops::submit`; if the deployment is not live, fail with "No deployment named {name}" without signing.
 2. Output: `Undeployed my-app`, `Redeployed my-app (restart 1)` (restart count from `deployments` after it applied, or from the status — choose and rule).
 
 Tests (write first):
@@ -214,3 +221,24 @@ Tests (write first):
 - e2e (`crates/e2e/tests/deploy.rs`): `undeploy_removes_the_deployment_everywhere` — deploy, undeploy, both nodes list nothing.
 - e2e `redeploy_counts_a_restart` — deploy, redeploy: `deployments` shows `RESTARTS` 1.
 - e2e `undeploy_of_an_unknown_name_fails` — error contains "No deployment named".
+
+---
+
+## D3.7
+
+**Retention: the state document stays small.** (Q3, rules in `roadmap.md` "Retention")
+
+Steps:
+
+1. `crates/state/src/retention.rs`: pure `pub fn retained(ops: &BTreeMap<OpHash, SignedOperation>, snapshot: &Snapshot) -> BTreeSet<OpHash>` implementing the rules in `roadmap.md`; `fold` ignores every operation not in `retained` (so every node folds the same set whether or not it already deleted the entries), and `Snapshot` reports `pruned: usize`.
+2. `ClusterState`: after each fold, delete this node's own entries (`doc.del(author, key)`) for operations that are no longer retained. Entries other members wrote are deleted by those members running the same rule; entries of removed nodes stay on disk but never count.
+3. Log once per run how many operations were pruned.
+
+Tests (write first):
+
+- `retention::tests::keeps_the_last_five_versions_of_an_object`.
+- `retention::tests::keeps_tombstones_and_root_statements`.
+- `retention::tests::drops_conflicts_and_invalid_operations_after_thirty_days_of_cluster_time`.
+- `fold::tests::pruning_does_not_change_the_snapshot` — fold of all operations and fold of only the retained ones give the same deployments.
+- `fold::tests::a_replayed_pruned_operation_cannot_roll_back` — after pruning `seq` 1–3 of an object at `seq` 8, re-adding the `seq` 2 operation is a `Conflict`.
+- `cluster_state::tests::a_node_deletes_its_own_pruned_entries`.

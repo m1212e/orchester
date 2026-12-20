@@ -50,7 +50,8 @@ start with the id: `D3.2: fold operations deterministically`.
 | Key prefix in the registry document | Written by | Counts if | Phase |
 |---|---|---|---|
 | `members/`, `removed-nodes/`, `nodes/` | as today | as today | built |
-| `ops/<hex blake3>` | any member (whoever received it) | the operation's signature and authorization check out, and the key is its hash | D3 |
+| `state-doc` (registry) | the founder | author is the founder | D3 |
+| `ops/<hex blake3>` (**state document**, not the registry) | any member (whoever received it) | the operation's signature and authorization check out, the key is its hash, and it is retained (below) | D3 |
 | `root-rotations/<sequence>` | any member | signed by the current and the new root key | D4 |
 | `names/<id>`, `net/<id>`, `status/<id>`, `power/<id>`, `version/<id>` | the node itself | author is the node id, and the value names the same node | D8, D6, D14, D12 |
 | `placements/<container path>/<replica>` | the placement owner | author is a member; highest fencing token wins | D8 |
@@ -59,6 +60,21 @@ start with the id: `D3.2: fold operations deterministically`.
 All node-written values are postcard structs whose first field is the node
 id they describe; readers drop a value whose author or id does not match,
 exactly like `NodeRegistry::list_nodes` does for `nodes/`.
+
+### Retention of operations (Q3, D3.7)
+
+Operations live in their own iroh-docs document, the state document. So it
+does not grow forever, every node applies the same deterministic rule and
+deletes its own copies of what the rule drops:
+
+- Every object (deployment, pin, secret, node state, key, secrets key, cluster config, upgrade) is versioned by a sequence number `seq` that the signer sets to the current `seq` + 1. The highest valid `seq` is the current version; an operation with a lower or equal `seq` is a conflict. Because the order comes from `seq`, not from a chain of hashes, old versions can be deleted without breaking anything, and a replayed old operation still loses.
+- Kept: the last **5** applied operations of each object; for a deleted object, the deleting operation (a tombstone, so a replayed old deploy cannot bring it back); every `RevokeKey`, `RegisterKey` and the newest `SetSecretsKey` of each generation still in use.
+- Dropped: older applied versions beyond the 5; `Conflict` and `Invalid` operations whose clock is more than **30 days** before the newest clock in the set ("cluster time", so the rule does not depend on a node's wall clock).
+- A tombstone whose object was deleted more than **1 year** of cluster time ago is kept anyway: it is about 300 bytes, and dropping it would let a replayed deploy resurrect the object.
+
+The fold ignores dropped operations, so nodes agree whether or not they
+already deleted them. A removed node's entries cannot be deleted by others
+and stay on disk; they never count.
 
 ### The `state` crate (D3)
 
@@ -117,7 +133,7 @@ order. If two tasks would append to the same enum, `depends_on` orders them.
 These are not questions; they are written into the specs. Felix can veto
 any of them.
 
-- The fold runs over the whole operation set on every change, and the snapshot lives in memory. A `redb` copy of it (§7 point 5) is left out until a measurement shows startup needs it. The operation log is never compacted in v1.
+- The fold runs over the whole retained operation set on every change, and the snapshot lives in memory. A `redb` copy of it (§7 point 5) is left out until a measurement shows startup needs it.
 - Limits: an operation is at most 1 MiB; control requests grow to 1 MiB; a session lives at most 1 h (the CLI asks for 10 min); a secret value is at most 64 KiB; gossip messages at most 64 KiB.
 - Liveness: heartbeat every 2 s, suspect after 3 missed, dead after 8 more, alive again after 2 heartbeats. Owners re-plan at most once per second.
 - Scoring uses fixed weights (free CPU, free memory, number of containers); hard rules are anti-affinity, memory, pins, cordon/drain.

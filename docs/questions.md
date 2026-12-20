@@ -44,7 +44,7 @@ recommendation).
 - Context: §7 says operations live in iroh-docs under `ops/<blake3>`; it does not say which document. A second document needs a second ticket in the join protocol (`JoinResponse::Accepted` is a postcard struct variant; adding a field breaks old nodes) and a second first-sync.
 - Options: (a) the registry document, under the prefix `ops/`; (b) a new state document, its ticket sent in a new appended `JoinResponse` variant.
 - Recommendation: (a). One document, one sync, the R4 limits cover it, and the registry's rule "an entry counts only for its signature" already holds. The registry will grow with the operation log; compaction is deferred past v1.
-- Answer:
+- Answer: (Felix, 2026-12-20) (b): a separate state document, kept small by a retention policy ("e.g. the last 5 updates per entity or 1 year"). Worked out in `roadmap.md` "Retention" and task D3.7: per-object sequence numbers instead of `supersedes` hashes, keep the last 5 versions and tombstones, drop conflicts/invalid after 30 days of cluster time. The ticket travels in a founder-written `state-doc` registry entry, so the join protocol stays unchanged.
 
 ## Q4 — D3 — The signed operation envelope
 
@@ -60,6 +60,7 @@ recommendation).
 
 - Context: §7 says every object carries a version and an operation names the version it replaces (`supersedes`), but not what an object is or what happens on a mismatch.
 - Recommendation: objects are a deployment (keyed by its root space, the deployed directory's name), a pin (container path), a secret (secret path), a node's scheduling state (node id), the secrets key, the cluster config and the upgrade (singletons). An object's version is the hash of the operation that last changed it; `supersedes` is `None` to create. In `(clock, hash)` order, an operation whose `supersedes` is not the current version is a **conflict**: kept out of the fold and reported. The CLI reads the current version from a node before it signs, waits for the outcome and reports "changed by someone else, run again" on a conflict.
+- Update after Q3: versions are now per-object sequence numbers (`seq`), not `supersedes` hashes, so old versions can be pruned (see `roadmap.md` "Retention"). The question is whether that model and the conflict behaviour are right.
 - Answer:
 
 ## Q6 — D4 — Revocation and root key rotation: what stays valid?

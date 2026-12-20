@@ -65,7 +65,7 @@ Tests (write first):
 Steps:
 
 1. `crates/compose`: `pub fn evaluate_cluster(file: &Path) -> Result<ClusterConfig, Vec<ComposeError>>` — the same sandboxed engine with constructors `node(#{ name | id, power })` and `power(#{ enabled, idle_timeout, mode })` and the static module `PowerMode::{Suspend, Hibernate}`; every top-level `node(..)` value is a section. `types::ClusterConfig { nodes: Vec<NodeSection> }`, `NodeSection { selector: NodeSelector { Name(String), Id(String) }, power: PowerPolicy { enabled: bool /* false */, idle_timeout_secs: u64 /* 1800, from humantime */, mode: PowerMode /* Suspend */ } }`. `wake_hook` is not a field (unknown field error).
-2. Append `Operation::ApplyClusterConfig { config: ClusterConfig, supersedes: Option<OpHash> }` (root only); `ObjectKey` appends `ClusterConfig`; `Snapshot` appends `cluster_config`.
+2. Append `Operation::ApplyClusterConfig { config: ClusterConfig, seq: u64 }` (root only); `ObjectKey` appends `ClusterConfig`; `Snapshot` appends `cluster_config`.
 3. `orchester cluster apply <file>` (signing + `TargetArgs`).
 4. `config.toml` gains `[power] wake_hook = "<command>"` (`crates/config`), never read from the cluster file.
 
