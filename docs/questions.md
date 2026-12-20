@@ -97,7 +97,7 @@ recommendation).
 
 - Context: §13 says the owner writes the placement and "`Pin::Auto` picks once, then the pin is recorded as an operation". Nodes cannot sign operations (only the root key and delegated keys can).
 - Recommendation: placements are node-written entries `placements/<container path>/<replica>` (author = the owner that wrote it) holding `{ node, fencing, deployment version, restarts, sticky }`. A reader takes, per replica, the entry with the highest fencing token whose author is a member; ties go to the higher rendezvous hash of the author. `Pin::Auto` sets `sticky = true`, and owners keep a sticky placement on its node while that node is a member and not drained (it waits through a node failure instead of moving). `orchester pin set <container> --auto` records it as a signed pin operation; the lock itself lives in the placement.
-- Answer:
+- Answer: Recommendation accepted (Felix, 2026-12-20).
 
 ## Q12 — D6 — WireGuard, or IP packets over iroh?
 
