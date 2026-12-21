@@ -3,6 +3,7 @@
 mod control;
 mod error;
 mod runtime;
+mod secret_path;
 mod space_path;
 mod spec;
 mod state;
@@ -10,6 +11,7 @@ mod state;
 pub use control::*;
 pub use error::*;
 pub use runtime::*;
+pub use secret_path::*;
 pub use space_path::*;
 pub use spec::*;
 pub use state::*;

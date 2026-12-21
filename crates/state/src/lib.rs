@@ -10,7 +10,7 @@ pub mod retention;
 mod snapshot;
 
 pub use auth::Authority;
-pub use fold::{MIN_ID_PREFIX, fold, is_id_prefix};
+pub use fold::{MAX_SECRET_CIPHERTEXT, MAX_SECRET_VALUE, MIN_ID_PREFIX, fold, is_id_prefix};
 pub use hlc::*;
 pub use operation::*;
 pub use retention::retained;

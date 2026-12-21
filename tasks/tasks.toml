@@ -970,7 +970,7 @@ done_when = [
     "cargo test -p types secret_path::tests::rejects_invalid_names",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D10.2"

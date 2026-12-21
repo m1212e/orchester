@@ -2,13 +2,13 @@
 //! the same operations computes the same snapshot.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use types::{ContainerPath, Pin, SpacePath, is_valid_segment};
+use types::{ContainerPath, Pin, SecretPath, SpacePath, is_valid_segment};
 
 use crate::auth::{authorize, retired_refusal};
 use crate::retention::classify;
 use crate::{
-    Authority, Deployment, KeyInfo, NodeStateInfo, OpHash, Operation, Outcome, PinInfo,
-    SignedOperation, Snapshot, Tombstone,
+    Authority, Deployment, KeyInfo, NodeStateInfo, OpHash, Operation, Outcome, PinInfo, SecretInfo,
+    SecretsKeyInfo, SignedOperation, Snapshot, Tombstone,
 };
 
 /// What an operation changes. Objects are folded independently of each
@@ -19,6 +19,10 @@ pub(crate) enum ObjectId {
     Key(String),
     Pin(ContainerPath),
     NodeState([u8; 32]),
+    /// Ordered before every secret, so the fold knows the generations
+    /// before it applies the secrets that name them (D10.1).
+    SecretsKey,
+    Secret(SecretPath),
 }
 
 /// The object an operation changes. No `_` arm: a new variant must name its
@@ -35,6 +39,10 @@ pub(crate) fn object_of(operation: &Operation) -> ObjectId {
             ObjectId::Pin(container.clone())
         }
         Operation::SetNodeState { node, .. } => ObjectId::NodeState(*node),
+        Operation::SetSecretsKey { .. } => ObjectId::SecretsKey,
+        Operation::SetSecret { path, .. } | Operation::DeleteSecret { path, .. } => {
+            ObjectId::Secret(path.clone())
+        }
     }
 }
 
@@ -48,7 +56,10 @@ pub(crate) fn seq_of(operation: &Operation) -> u64 {
         | Operation::RevokeKey { seq, .. }
         | Operation::SetPin { seq, .. }
         | Operation::ClearPin { seq, .. }
-        | Operation::SetNodeState { seq, .. } => *seq,
+        | Operation::SetNodeState { seq, .. }
+        | Operation::SetSecretsKey { seq, .. }
+        | Operation::SetSecret { seq, .. }
+        | Operation::DeleteSecret { seq, .. } => *seq,
     }
 }
 
@@ -188,8 +199,46 @@ fn validate(operation: &Operation) -> Result<(), String> {
         }
         Operation::ClearPin { container, .. } => validate_container(container),
         Operation::SetNodeState { .. } => Ok(()),
+        Operation::SetSecretsKey {
+            generation,
+            recipient,
+            ..
+        } => {
+            if *generation == 0 {
+                return Err("secrets key generation 0 is not allowed".to_owned());
+            }
+            // X25519 as §12 and Q17 decided; age 0.13 marks it deprecated in
+            // favour of its post-quantum recipients.
+            #[allow(deprecated)]
+            let parsed = recipient.parse::<age::x25519::Recipient>();
+            if parsed.is_err() {
+                return Err(format!("{recipient} is not an age recipient"));
+            }
+            Ok(())
+        }
+        Operation::SetSecret {
+            path, ciphertext, ..
+        } => {
+            if ciphertext.is_empty() {
+                return Err(format!("secret {path} has no value"));
+            }
+            if ciphertext.len() > MAX_SECRET_CIPHERTEXT {
+                return Err(format!(
+                    "the value of secret {path} is larger than {} KiB",
+                    MAX_SECRET_VALUE / 1024
+                ));
+            }
+            Ok(())
+        }
+        Operation::DeleteSecret { .. } => Ok(()),
     }
 }
+
+/// The largest value of a secret (D10.1).
+pub const MAX_SECRET_VALUE: usize = 64 * 1024;
+/// The largest ciphertext of a secret: its value plus room for age's header
+/// and tags.
+pub const MAX_SECRET_CIPHERTEXT: usize = MAX_SECRET_VALUE + 1024;
 
 /// How many hex characters of a node id a `Pin::NodeId` names at least
 /// (D8.7).
@@ -370,6 +419,16 @@ fn current_version(snapshot: &Snapshot, object: &ObjectId) -> Option<OpHash> {
         ObjectId::Key(name) => snapshot.keys.get(name).map(|key| key.version),
         ObjectId::Pin(container) => snapshot.pins.get(container).map(|pin| pin.version),
         ObjectId::NodeState(node) => snapshot.node_states.get(node).map(|info| info.version),
+        ObjectId::SecretsKey => snapshot
+            .secrets_keys
+            .values()
+            .max_by_key(|info| info.seq)
+            .map(|info| info.version),
+        ObjectId::Secret(path) => snapshot
+            .secrets
+            .get(path)
+            .map(|secret| secret.version)
+            .or_else(|| snapshot.deleted_secrets.get(path).map(|t| t.version)),
     }
 }
 
@@ -483,6 +542,77 @@ fn apply(snapshot: &mut Snapshot, candidate: &Candidate) -> Outcome {
                     state: *state,
                 },
             );
+            Outcome::Applied
+        }
+        Operation::SetSecretsKey {
+            generation,
+            recipient,
+            wrapped,
+            ..
+        } => {
+            let last = snapshot
+                .secrets_keys
+                .keys()
+                .next_back()
+                .copied()
+                .unwrap_or(0);
+            if *generation != last + 1 {
+                return Outcome::Invalid {
+                    reason: format!(
+                        "secrets key generation {generation} does not follow generation {last}"
+                    ),
+                };
+            }
+            snapshot.secrets_keys.insert(
+                *generation,
+                SecretsKeyInfo {
+                    version: hash,
+                    seq,
+                    recipient: recipient.clone(),
+                    wrapped: wrapped.clone(),
+                },
+            );
+            Outcome::Applied
+        }
+        Operation::SetSecret {
+            path,
+            generation,
+            ciphertext,
+            ..
+        } => {
+            if !snapshot.secrets_keys.contains_key(generation) {
+                return Outcome::Invalid {
+                    reason: format!("unknown secrets key generation {generation}"),
+                };
+            }
+            snapshot.deleted_secrets.remove(path);
+            snapshot.secrets.insert(
+                path.clone(),
+                SecretInfo {
+                    version: hash,
+                    seq,
+                    generation: *generation,
+                    ciphertext: ciphertext.clone(),
+                },
+            );
+            Outcome::Applied
+        }
+        Operation::DeleteSecret { path, .. } => {
+            let current = snapshot
+                .secrets
+                .get(path)
+                .map(|secret| secret.seq)
+                .or_else(|| snapshot.deleted_secrets.get(path).map(|t| t.seq))
+                .unwrap_or(0);
+            if seq == current + 1 && !snapshot.secrets.contains_key(path) {
+                return Outcome::Invalid {
+                    reason: format!("no secret named {path}"),
+                };
+            }
+            snapshot.secrets.remove(path);
+            snapshot
+                .deleted_secrets
+                .insert(path.clone(), Tombstone { seq, version: hash });
             Outcome::Applied
         }
     }
@@ -1222,5 +1352,180 @@ pub(crate) mod tests {
         let deployment = &snapshot.deployments[&root("app")];
         assert_eq!(deployment.seq, 8);
         assert_eq!(image(&snapshot, "app").as_deref(), Some("v8"));
+    }
+
+    #[allow(deprecated)]
+    pub(crate) fn recipient() -> String {
+        age::x25519::Identity::generate().to_public().to_string()
+    }
+
+    pub(crate) fn set_secrets_key(generation: u32, seq: u64) -> Operation {
+        Operation::SetSecretsKey {
+            generation,
+            recipient: recipient(),
+            wrapped: vec![([7; 32], vec![1, 2, 3])],
+            seq,
+        }
+    }
+
+    pub(crate) fn set_secret(path: &str, generation: u32, seq: u64) -> Operation {
+        Operation::SetSecret {
+            path: path.parse().unwrap(),
+            generation,
+            ciphertext: vec![4, 5, 6],
+            seq,
+        }
+    }
+
+    #[test]
+    fn secrets_key_generations_must_count_up() {
+        let signer = Signer::new();
+        let skipped_first = signer.sign(set_secrets_key(2, 1), 1);
+        let alone = fold(&set(&[&skipped_first]), &signer.authority());
+        assert!(
+            matches!(
+                &alone.outcomes[&skipped_first.hash()],
+                Outcome::Invalid { .. }
+            ),
+            "{:?}",
+            alone.outcomes
+        );
+        assert!(alone.secrets_keys.is_empty());
+
+        let first = signer.sign(set_secrets_key(1, 1), 1);
+        let skipped = signer.sign(set_secrets_key(3, 2), 2);
+        let second = signer.sign(set_secrets_key(2, 3), 3);
+        let again = signer.sign(set_secrets_key(2, 4), 4);
+
+        let snapshot = fold(
+            &set(&[&first, &skipped, &second, &again]),
+            &signer.authority(),
+        );
+
+        assert_eq!(snapshot.outcomes[&first.hash()], Outcome::Applied);
+        assert_eq!(snapshot.outcomes[&second.hash()], Outcome::Applied);
+        for refused in [&skipped, &again] {
+            assert!(
+                matches!(&snapshot.outcomes[&refused.hash()], Outcome::Invalid { .. }),
+                "{:?}",
+                snapshot.outcomes[&refused.hash()]
+            );
+        }
+        assert_eq!(
+            snapshot.secrets_keys.keys().copied().collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(snapshot.secrets_keys[&2].version, second.hash());
+        let Operation::SetSecretsKey { recipient, .. } = second.verify().unwrap().1 else {
+            unreachable!()
+        };
+        assert_eq!(snapshot.secrets_keys[&2].recipient, recipient);
+        assert_eq!(
+            snapshot.secrets_keys[&1].wrapped,
+            vec![([7; 32], vec![1, 2, 3])]
+        );
+
+        // A recipient that is not an age recipient is refused outright.
+        let bad = signer.sign(
+            Operation::SetSecretsKey {
+                generation: 3,
+                recipient: "not a recipient".to_owned(),
+                wrapped: Vec::new(),
+                seq: 5,
+            },
+            5,
+        );
+        let snapshot = fold(&set(&[&first, &second, &bad]), &signer.authority());
+        assert!(matches!(
+            &snapshot.outcomes[&bad.hash()],
+            Outcome::Invalid { .. }
+        ));
+    }
+
+    #[test]
+    fn a_secret_of_an_unknown_generation_is_invalid() {
+        let signer = Signer::new();
+        let key = signer.sign(set_secrets_key(1, 1), 1);
+        let unknown = signer.sign(set_secret("my-app/db_password", 2, 1), 2);
+        let known = signer.sign(set_secret("my-app/db_password", 1, 2), 3);
+
+        let snapshot = fold(&set(&[&key, &unknown, &known]), &signer.authority());
+
+        assert_eq!(
+            snapshot.outcomes[&unknown.hash()],
+            Outcome::Invalid {
+                reason: "unknown secrets key generation 2".to_owned()
+            }
+        );
+        assert_eq!(snapshot.outcomes[&known.hash()], Outcome::Applied);
+        let path: SecretPath = "my-app/db_password".parse().unwrap();
+        assert_eq!(snapshot.secrets[&path].generation, 1);
+        assert_eq!(snapshot.secrets[&path].ciphertext, vec![4, 5, 6]);
+        assert_eq!(snapshot.secrets[&path].seq, 2);
+
+        // Without any secrets key, every secret is of an unknown generation.
+        let alone = fold(&set(&[&known]), &signer.authority());
+        assert!(alone.secrets.is_empty());
+
+        // Deleting keeps the sequence going.
+        let deleted = signer.sign(
+            Operation::DeleteSecret {
+                path: path.clone(),
+                seq: 3,
+            },
+            4,
+        );
+        let snapshot = fold(&set(&[&key, &known, &deleted]), &signer.authority());
+        assert_eq!(snapshot.outcomes[&deleted.hash()], Outcome::Applied);
+        assert!(snapshot.secrets.is_empty());
+        assert_eq!(snapshot.deleted_secrets[&path].seq, 3);
+        // A value over 64 KiB is refused.
+        let huge = signer.sign(
+            Operation::SetSecret {
+                path,
+                generation: 1,
+                ciphertext: vec![0; 128 * 1024],
+                seq: 4,
+            },
+            5,
+        );
+        let snapshot = fold(&set(&[&key, &known, &huge]), &signer.authority());
+        assert!(matches!(
+            &snapshot.outcomes[&huge.hash()],
+            Outcome::Invalid { .. }
+        ));
+    }
+
+    #[test]
+    fn a_cluster_wide_secret_needs_cluster_wide_scope() {
+        use crate::auth::tests::{clock, mint};
+        let root_signer = Signer::new();
+        let k = Signer::new().key;
+        let token = mint(
+            &root_signer.key,
+            &k,
+            "right(\"secrets\");\nspace_prefix(\"my-app\");",
+        );
+        let key = root_signer.sign(set_secrets_key(1, 1), 1);
+        let scoped = sign_with(&k, &set_secret("my-app/x", 1, 1), token.clone(), clock(2));
+        let cluster_wide = sign_with(&k, &set_secret("x", 1, 1), token.clone(), clock(3));
+        let new_key = sign_with(&k, &set_secrets_key(2, 2), token, clock(4));
+
+        let snapshot = fold(
+            &set(&[&key, &scoped, &cluster_wide, &new_key]),
+            &root_signer.authority(),
+        );
+
+        assert_eq!(snapshot.outcomes[&scoped.hash()], Outcome::Applied);
+        for refused in [&cluster_wide, &new_key] {
+            assert!(
+                matches!(&snapshot.outcomes[&refused.hash()], Outcome::Invalid { .. }),
+                "{:?}",
+                snapshot.outcomes[&refused.hash()]
+            );
+        }
+        assert!(snapshot.secrets.contains_key(&"my-app/x".parse().unwrap()));
+        assert!(!snapshot.secrets.contains_key(&"x".parse().unwrap()));
+        assert_eq!(snapshot.secrets_keys.len(), 1);
     }
 }

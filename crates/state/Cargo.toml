@@ -13,6 +13,7 @@ ssh-key       = { workspace = true, features = ["crypto", "serde"] }
 types         = { path = "../types" }
 data-encoding = "2"
 biscuit-auth = "=7.0.0"
+age = { version = "0.13.0", features = ["ssh"] }
 
 [features]
 # Signing with a private key at hand, for the tests of other crates.

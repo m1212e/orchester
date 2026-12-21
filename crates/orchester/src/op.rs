@@ -236,6 +236,8 @@ pub(crate) fn format_object(object: &ObjectKey) -> String {
             Ok(node) => format!("node-state:{node}"),
             Err(_) => "node-state:invalid".to_owned(),
         },
+        ObjectKey::SecretsKey => "secrets-key:".to_owned(),
+        ObjectKey::Secret(path) => format!("secret:{path}"),
     }
 }
 
@@ -250,8 +252,10 @@ pub(crate) fn parse_object(text: &str) -> anyhow::Result<ObjectKey> {
             let node: iroh::PublicKey = node.parse()?;
             Ok(ObjectKey::NodeState(*node.as_bytes()))
         }
+        Some(("secrets-key", "")) => Ok(ObjectKey::SecretsKey),
+        Some(("secret", path)) => Ok(ObjectKey::Secret(path.parse()?)),
         _ => anyhow::bail!(
-            "Not an object: `{text}`. Expected deployment:<root>, key:<name>, pin:<space>/<name> or node-state:<node id>."
+            "Not an object: `{text}`. Expected deployment:<root>, key:<name>, pin:<space>/<name>, node-state:<node id>, secrets-key: or secret:[<space>/]<name>."
         ),
     }
 }

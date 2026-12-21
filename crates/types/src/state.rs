@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Container, ContainerPath, SpacePath};
+use crate::{Container, ContainerPath, SecretPath, SpacePath};
 
 /// An object of cluster state, versioned by its own sequence number. Grows
 /// at the end (D8, D10, D12, D14).
@@ -15,6 +15,10 @@ pub enum ObjectKey {
     Pin(ContainerPath),
     /// Whether a node takes containers (D8.8), by node id.
     NodeState([u8; 32]),
+    /// The cluster secrets key, all generations together (D10.1).
+    SecretsKey,
+    /// A secret (D10.1).
+    Secret(SecretPath),
 }
 
 /// Whether a node takes containers (D8.8). A node no operation names is

@@ -115,6 +115,10 @@ fn anchor_of(winners: &[&Candidate]) -> Option<OpHash> {
             Operation::SetPin { .. }
             | Operation::ClearPin { .. }
             | Operation::SetNodeState { .. } => return None,
+            // Each sets the whole secret; generations are always kept.
+            Operation::SetSecretsKey { .. }
+            | Operation::SetSecret { .. }
+            | Operation::DeleteSecret { .. } => return None,
         }
     }
     None
@@ -128,8 +132,13 @@ fn always_kept(operation: &Operation) -> bool {
         | Operation::Redeploy { .. }
         | Operation::SetPin { .. }
         | Operation::ClearPin { .. }
-        | Operation::SetNodeState { .. } => false,
+        | Operation::SetNodeState { .. }
+        | Operation::SetSecret { .. }
+        | Operation::DeleteSecret { .. } => false,
         Operation::RegisterKey { .. } | Operation::RevokeKey { .. } => true,
+        // Every generation stays readable (D10.1): secrets set long ago
+        // are still encrypted to it.
+        Operation::SetSecretsKey { .. } => true,
     }
 }
 

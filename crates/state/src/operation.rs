@@ -7,7 +7,7 @@ use ssh_key::{HashAlg, PublicKey, SshSig};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
-use types::{Container, ContainerPath, NodeState, Pin, SpacePath};
+use types::{Container, ContainerPath, NodeState, Pin, SecretPath, SpacePath};
 
 use crate::Hlc;
 
@@ -197,6 +197,28 @@ pub enum Operation {
         state: NodeState,
         seq: u64,
     },
+    /// Starts a generation of the cluster secrets key (D10.1): its age
+    /// recipient, and its identity wrapped to node ids (`age::ssh`
+    /// recipients of the node keys). `generation` is the last one + 1, or 1.
+    SetSecretsKey {
+        generation: u32,
+        /// `age1…`
+        recipient: String,
+        /// `(node id, age ciphertext of the identity)`.
+        wrapped: Vec<([u8; 32], Vec<u8>)>,
+        seq: u64,
+    },
+    /// Sets a secret's value, encrypted to the recipient of `generation`
+    /// (D10.1).
+    SetSecret {
+        path: SecretPath,
+        generation: u32,
+        /// The age ciphertext of the value.
+        ciphertext: Vec<u8>,
+        seq: u64,
+    },
+    /// Deletes a secret (D10.1).
+    DeleteSecret { path: SecretPath, seq: u64 },
 }
 
 #[cfg(test)]

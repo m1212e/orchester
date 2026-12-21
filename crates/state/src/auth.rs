@@ -91,6 +91,9 @@ pub fn right_of(operation: &Operation) -> Option<&'static str> {
         }
         Operation::SetPin { .. } | Operation::ClearPin { .. } => Some("pin"),
         Operation::SetNodeState { .. } => Some("nodes"),
+        Operation::SetSecretsKey { .. }
+        | Operation::SetSecret { .. }
+        | Operation::DeleteSecret { .. } => Some("secrets"),
         Operation::RegisterKey { .. } | Operation::RevokeKey { .. } => None,
     }
 }
@@ -114,10 +117,15 @@ pub fn touched_spaces(operation: &Operation) -> Vec<SpacePath> {
         Operation::SetPin { container, .. } | Operation::ClearPin { container, .. } => {
             vec![container.space.clone()]
         }
-        // A node serves every space.
+        Operation::SetSecret { path, .. } | Operation::DeleteSecret { path, .. } => {
+            path.scope.iter().cloned().collect()
+        }
+        // A node serves every space; the secrets key and cluster-wide
+        // secrets belong to all of them.
         Operation::RegisterKey { .. }
         | Operation::RevokeKey { .. }
-        | Operation::SetNodeState { .. } => vec![],
+        | Operation::SetNodeState { .. }
+        | Operation::SetSecretsKey { .. } => vec![],
     }
 }
 
@@ -139,7 +147,10 @@ pub fn needs_host_access(operation: &Operation) -> bool {
         | Operation::RevokeKey { .. }
         | Operation::SetPin { .. }
         | Operation::ClearPin { .. }
-        | Operation::SetNodeState { .. } => false,
+        | Operation::SetNodeState { .. }
+        | Operation::SetSecretsKey { .. }
+        | Operation::SetSecret { .. }
+        | Operation::DeleteSecret { .. } => false,
     }
 }
 

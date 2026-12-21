@@ -195,6 +195,20 @@ impl Cluster for Node {
                 Some(info) => (info.seq, info.state != types::NodeState::Active),
                 None => (0, false),
             },
+            // Live once a generation exists.
+            ObjectKey::SecretsKey => match snapshot.secrets_keys.values().map(|k| k.seq).max() {
+                Some(seq) => (seq, true),
+                None => (0, false),
+            },
+            ObjectKey::Secret(path) => {
+                if let Some(secret) = snapshot.secrets.get(path) {
+                    (secret.seq, true)
+                } else if let Some(tombstone) = snapshot.deleted_secrets.get(path) {
+                    (tombstone.seq, false)
+                } else {
+                    (0, false)
+                }
+            }
         }
     }
 
@@ -880,7 +894,9 @@ pub(crate) mod tests {
                 ObjectKey::Deployment(_)
                 | ObjectKey::Key(_)
                 | ObjectKey::Pin(_)
-                | ObjectKey::NodeState(_) => (0, false),
+                | ObjectKey::NodeState(_)
+                | ObjectKey::SecretsKey
+                | ObjectKey::Secret(_) => (0, false),
             }
         }
 

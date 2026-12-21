@@ -266,3 +266,9 @@ Format:
 - Options: (a) assert that the runtime lists no running replica (absent or stopped), and make `/var/lib/containerd` an anonymous volume on the e2e nodes so the old container survives the stop; (b) keep the tmpfs and the literal check, which can never pass. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q62 — D10.1 — Retaining secrets keys, tombstones, the size limit, and age 0.13's deprecation of X25519
+- Context: Part III keeps "the newest `SetSecretsKey` of each generation still in use", but retention works per object and cannot see which generations secrets use. The spec's `SecretInfo` has no `seq`, and nothing records a deleted secret's `seq`. "Values are at most 64 KiB" cannot be checked on a ciphertext exactly. age 0.13 (the current release) deprecates `age::x25519` in favour of `age::pq` (hybrid ML-KEM, `age1pq1…`).
+- Options: (a) always keep every `SetSecretsKey`; add `seq` to both infos and a `deleted_secrets` tombstone map; refuse ciphertexts over 64 KiB + 1 KiB in the fold and values over 64 KiB in the CLI; keep X25519 with `#[allow(deprecated)]`; (b) compute "in use" across objects in retention, and switch to `age::pq` now. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

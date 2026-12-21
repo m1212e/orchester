@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use types::{Container, ContainerPath, NodeState, Pin, SpacePath};
+use types::{Container, ContainerPath, NodeState, Pin, SecretPath, SpacePath};
 
 use crate::OpHash;
 
@@ -26,6 +26,38 @@ pub struct Snapshot {
     /// The nodes an operator cordoned, drained or set active again, by
     /// node id (D8.8); a node not in it is `Active`.
     pub node_states: BTreeMap<[u8; 32], NodeStateInfo>,
+    /// Every generation of the cluster secrets key (D10.1); none is ever
+    /// dropped.
+    pub secrets_keys: BTreeMap<u32, SecretsKeyInfo>,
+    /// The secrets, encrypted (D10.1).
+    pub secrets: BTreeMap<SecretPath, SecretInfo>,
+    /// Deleted secrets keep their `seq`, so the next `SetSecret` continues
+    /// the count.
+    pub deleted_secrets: BTreeMap<SecretPath, Tombstone>,
+}
+
+/// A generation of the cluster secrets key, as its `SetSecretsKey` set it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SecretsKeyInfo {
+    /// The operation that set it.
+    pub version: OpHash,
+    pub seq: u64,
+    /// `age1…`
+    pub recipient: String,
+    /// `(node id, age ciphertext of the identity)`.
+    pub wrapped: Vec<([u8; 32], Vec<u8>)>,
+}
+
+/// A secret as its newest `SetSecret` left it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SecretInfo {
+    /// The operation that last changed it.
+    pub version: OpHash,
+    pub seq: u64,
+    /// The generation of the secrets key it is encrypted to.
+    pub generation: u32,
+    /// The age ciphertext of the value.
+    pub ciphertext: Vec<u8>,
 }
 
 /// A node's state as its newest `SetNodeState` left it.
