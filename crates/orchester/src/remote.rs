@@ -159,6 +159,11 @@ impl Remote {
         op::parse_version(&self.run(&command, None)?)
     }
 
+    /// Asks the remote node for the delegated keys, as text.
+    pub fn keys(&self) -> anyhow::Result<String> {
+        self.run(&format!("{} keys list --local", self.bin), None)
+    }
+
     /// Asks the remote node for the deployments, as text.
     pub fn deployments(&self) -> anyhow::Result<String> {
         self.run(&format!("{} deployments --local", self.bin), None)

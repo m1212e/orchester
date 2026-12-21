@@ -28,6 +28,20 @@ pub enum OperationStatus {
     },
 }
 
+/// A delegated key, as `keys list` shows it (D4.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyEntry {
+    pub name: String,
+    /// OpenSSH public key.
+    pub key: String,
+    pub rights: Vec<String>,
+    /// Empty means all spaces.
+    pub spaces: Vec<SpacePath>,
+    /// Unix milliseconds.
+    pub expires_at: Option<u64>,
+    pub revoked: bool,
+}
+
 /// A live deployment.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeploymentInfo {

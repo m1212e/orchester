@@ -68,3 +68,26 @@ fn a_delegated_key_deploys_within_its_space_only() {
         .expect_failure();
     assert!(refused.contains("does not allow"), "{refused}");
 }
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn keys_list_shows_an_added_key() {
+    let cluster = Cluster::start("keys-list", 2);
+    cluster.init();
+    cluster.join(2);
+    let other = add_other_key(&cluster);
+    add_ci_key(&cluster, other, "deploy,pin", "my-app");
+
+    for node in ["node1", "node2"] {
+        e2e::eventually(&format!("{node} lists the key ci"), || {
+            let listed = cluster.admin(&["keys", "list", "--via", node]);
+            listed.success
+                && listed.stdout.lines().any(|line| {
+                    line.split_whitespace().collect::<Vec<_>>()
+                        == ["ci", "deploy,pin", "my-app", "never", "no"]
+                })
+        });
+    }
+    let listed = cluster.admin(&["keys", "list"]).expect_success();
+    assert!(listed.starts_with("NAME"), "{listed}");
+}

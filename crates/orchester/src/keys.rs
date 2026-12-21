@@ -9,11 +9,12 @@ use state::auth::{RIGHTS, datalog_date, key_text};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use types::{ObjectKey, SpacePath, is_valid_segment};
+use types::{KeyEntry, ObjectKey, SpacePath, is_valid_segment};
 
 use crate::init;
+use crate::known_nodes;
 use crate::ops;
-use crate::remote::TargetArgs;
+use crate::remote::{TargetArgs, on_any_node};
 use crate::root_key::{AgentSigner, SigningKey};
 
 #[derive(Subcommand, Debug)]
@@ -24,7 +25,10 @@ pub enum KeysCommand {
         add_args: Box<AddArgs>,
     },
     /// list the keys that can manage the cluster.
-    List,
+    List {
+        #[command(flatten)]
+        target: TargetArgs,
+    },
     /// stop a key from managing the cluster.
     Revoke {
         #[arg(help = "The name of the key")]
@@ -82,7 +86,7 @@ fn parse_right(text: &str) -> Result<String, String> {
 pub async fn handle(command: &KeysCommand, config: &AppConfig) -> anyhow::Result<()> {
     match command {
         KeysCommand::Add { add_args } => add(add_args, config).await,
-        KeysCommand::List => crate::not_implemented("keys list"),
+        KeysCommand::List { target } => list(target, config).await,
         KeysCommand::Revoke { .. } => crate::not_implemented("keys revoke"),
     }
 }
@@ -248,6 +252,54 @@ fn pick_keys(args: &AddArgs) -> anyhow::Result<(PublicKey, PublicKey)> {
     Ok((root, key))
 }
 
+async fn list(target: &TargetArgs, config: &AppConfig) -> anyhow::Result<()> {
+    if target.local {
+        let keys = daemon::control::keys(&config.control_socket_path()).await?;
+        print!("{}", render(&keys));
+        return Ok(());
+    }
+    let (_, known) = known_nodes::load_in_use(config)?;
+    let table = on_any_node(target, &known, None, |remote| remote.keys())?;
+    print!("{table}");
+    Ok(())
+}
+
+/// The keys as a table, sorted by name.
+fn render(keys: &[KeyEntry]) -> String {
+    let mut rows: Vec<&KeyEntry> = keys.iter().collect();
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut table = format!(
+        "{:<24}  {:<24}  {:<24}  {:<20}  REVOKED\n",
+        "NAME", "RIGHTS", "SPACES", "EXPIRES"
+    );
+    for key in rows {
+        let spaces = if key.spaces.is_empty() {
+            "*".to_owned()
+        } else {
+            key.spaces
+                .iter()
+                .map(SpacePath::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let expires = match key.expires_at {
+            Some(ms) => humantime::format_rfc3339_seconds(UNIX_EPOCH + Duration::from_millis(ms))
+                .to_string(),
+            None => "never".to_owned(),
+        };
+        table.push_str(&format!(
+            "{:<24}  {:<24}  {:<24}  {:<20}  {}\n",
+            key.name,
+            key.rights.join(","),
+            spaces,
+            expires,
+            if key.revoked { "yes" } else { "no" }
+        ));
+    }
+    table
+}
+
 /// Writes a file only its owner can read.
 fn write_private(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     let mut options = std::fs::OpenOptions::new();
@@ -304,6 +356,45 @@ mod tests {
         );
         // The source parses as a Biscuit block.
         biscuit_auth::Biscuit::builder().code(&block).unwrap();
+    }
+
+    fn entry(name: &str, spaces: &[&str], expires_at: Option<u64>, revoked: bool) -> KeyEntry {
+        KeyEntry {
+            name: name.to_owned(),
+            key: key_text(&key()),
+            rights: vec!["deploy".to_owned(), "pin".to_owned()],
+            spaces: spaces.iter().map(|s| s.parse().unwrap()).collect(),
+            expires_at,
+            revoked,
+        }
+    }
+
+    #[test]
+    fn render_lists_keys_sorted_by_name() {
+        let table = render(&[
+            entry("zeta", &[], None, true),
+            entry("ci", &["my-app", "web"], Some(1_798_761_600_000), false),
+        ]);
+        let lines: Vec<Vec<&str>> = table
+            .lines()
+            .map(|line| line.split_whitespace().collect())
+            .collect();
+
+        assert_eq!(
+            lines,
+            [
+                vec!["NAME", "RIGHTS", "SPACES", "EXPIRES", "REVOKED"],
+                vec![
+                    "ci",
+                    "deploy,pin",
+                    "my-app,web",
+                    "2027-01-01T00:00:00Z",
+                    "no"
+                ],
+                vec!["zeta", "deploy,pin", "*", "never", "yes"],
+            ]
+        );
+        assert_eq!(render(&[]).lines().count(), 1);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 
-use crate::{DeploymentInfo, ObjectKey, OperationStatus};
+use crate::{DeploymentInfo, KeyEntry, ObjectKey, OperationStatus};
 
 /// A single node's record in the node registry document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -33,6 +33,8 @@ pub enum ControlRequest {
     ObjectVersion { object: ObjectKey },
     /// Asks for the live deployments.
     Deployments,
+    /// Asks for the delegated keys (D4.3).
+    Keys,
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -66,5 +68,8 @@ pub enum ControlResponse {
     },
     Deployments {
         deployments: Vec<DeploymentInfo>,
+    },
+    Keys {
+        keys: Vec<KeyEntry>,
     },
 }

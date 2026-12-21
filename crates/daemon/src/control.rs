@@ -11,7 +11,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 use types::{
-    ControlRequest, ControlResponse, DeploymentInfo, NodeRegistryEntry, ObjectKey, OperationStatus,
+    ControlRequest, ControlResponse, DeploymentInfo, KeyEntry, NodeRegistryEntry, ObjectKey,
+    OperationStatus,
 };
 
 use crate::cluster_id::ClusterId;
@@ -49,6 +50,8 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     fn object_version(&self, object: &ObjectKey) -> (u64, bool);
     /// The live deployments, sorted by root.
     fn deployments(&self) -> Vec<DeploymentInfo>;
+    /// The delegated keys, sorted by name.
+    fn keys(&self) -> Vec<KeyEntry>;
 }
 
 impl Cluster for Node {
@@ -110,6 +113,22 @@ impl Cluster for Node {
                 version: deployment.version.0,
                 containers: deployment.containers.clone(),
                 restarts: deployment.restarts,
+            })
+            .collect()
+    }
+
+    fn keys(&self) -> Vec<KeyEntry> {
+        self.state
+            .snapshot()
+            .keys
+            .iter()
+            .map(|(name, key)| KeyEntry {
+                name: name.clone(),
+                key: key.key.clone(),
+                rights: key.rights.clone(),
+                spaces: key.spaces.clone(),
+                expires_at: key.expires_at,
+                revoked: key.revoked,
             })
             .collect()
     }
@@ -237,6 +256,9 @@ async fn serve(
         ControlRequest::Deployments => ControlResponse::Deployments {
             deployments: cluster.deployments(),
         },
+        ControlRequest::Keys => ControlResponse::Keys {
+            keys: cluster.keys(),
+        },
     };
 
     stream.write_all(&postcard::to_stdvec(&response)?).await?;
@@ -338,6 +360,18 @@ pub async fn deployments(path: &Path) -> anyhow::Result<Vec<DeploymentInfo>> {
     }
 }
 
+/// Asks the daemon listening on `path` for the delegated keys, sorted by
+/// name.
+pub async fn keys(path: &Path) -> anyhow::Result<Vec<KeyEntry>> {
+    match request(path, &ControlRequest::Keys).await? {
+        ControlResponse::Keys { mut keys } => {
+            keys.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(keys)
+        }
+        response => unexpected(response),
+    }
+}
+
 fn unexpected<T>(response: ControlResponse) -> anyhow::Result<T> {
     match response {
         ControlResponse::Error { message } => Err(anyhow::anyhow!(message)),
@@ -378,7 +412,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::{Arc, LazyLock, Mutex};
     use types::{
-        ControlRequest, ControlResponse, DeploymentInfo, NodeRegistryEntry, ObjectKey,
+        ControlRequest, ControlResponse, DeploymentInfo, KeyEntry, NodeRegistryEntry, ObjectKey,
         OperationStatus,
     };
 
@@ -448,6 +482,10 @@ mod tests {
                     restarts: 0,
                 })
                 .collect()
+        }
+
+        fn keys(&self) -> Vec<KeyEntry> {
+            Vec::new()
         }
     }
 

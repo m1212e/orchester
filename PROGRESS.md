@@ -182,7 +182,7 @@ delete earlier entries. Format:
 - Ruling: `token_expired_at` counts a failed check whose rule mentions `time(` as expiry, and is false for tokens that do not verify (the fold refuses those anyway) — "reports only whether an expiry check fails" — an attenuation check on `time` that is not an expiry also counts.
 
 ## 2026-12-21 13:10 UTC — D4.2 — done
-- `Operation::RegisterKey` (root key only: `auth::right_of` returns `None`), `ObjectId::Key`, `types::ObjectKey::Key` (`key:<name>` in `op`), `Snapshot::keys` / `KeyInfo`; `RegisterKey` is always kept by retention and never an anchor. `keys_tombstones_and_root_statements` now also checks that seven versions of a key, a year old, are all kept.
+- `Operation::RegisterKey` (root key only: `auth::right_of` returns `None`), `ObjectId::Key`, `types::ObjectKey::Key` (`key:<name>` in `op`), `Snapshot::keys` / `KeyInfo`; `RegisterKey` is always kept by retention and never an anchor. `keeps_tombstones_and_root_statements` now also checks that seven versions of a key, a year old, are all kept.
 - CLI: `orchester keys add <name> --pubkey --allow --space --expires --out --root-pubkey` builds the root block (`keys::root_block`), signs it through the agent (`root_key::AgentSigner`, `biscuit_auth::Sign` as in S1; a FIDO root key fails with "A FIDO root key cannot sign delegation tokens"), writes the token (base64, mode 0600) and submits `RegisterKey` with `ops::submit_as`. `RootKeyArgs` (heading "Signing key") gets `--token <file>`; `root_key::sign_operation` takes the resolved `SigningKey` and attaches the token. `orchester` depends on `biscuit-auth = "=7.0.0"`.
 - Tests: `keys::tests::the_root_block_grants_what_the_flags_say`, `fold::tests::register_key_needs_the_root_key`, e2e `a_delegated_key_deploys_within_its_space_only` (new `crates/e2e/tests/keys.rs`), red first with `--red --e2e` (keys add stubbed, `RegisterKey` delegable), plus `keys::tests::spaces_are_prefixes_or_everything`.
 - Verified: `scripts/done-when D4.2` passes, including `just check` and the full `just e2e`.
@@ -190,3 +190,9 @@ delete earlier entries. Format:
 - Ruling: `RegisterKey::spaces` empty means `--space '*'`, `expires_at` is Unix milliseconds (the Datalog check uses its seconds), `KeyInfo` also holds `seq` — `SpacePath` cannot hold `*`, and the object version needs `seq` — none.
 - Ruling: `validate` refuses a `RegisterKey` with an invalid name, a key that is not OpenSSH, no or unknown rights, or an empty revocation id — the fold should not record what `keys list` cannot show — none.
 - Ruling: a token file holds biscuit's base64 (`to_base64`) and is read back with `UnverifiedBiscuit::from_base64` — the spec says base64url; biscuit's encoding is URL-safe — none.
+
+## 2026-12-21 13:25 UTC — D4.3 — done
+- `types::KeyEntry`; `ControlRequest::Keys` / `ControlResponse::Keys` appended; `Cluster::keys` for `Node` and `control::keys` (sorted by name). `orchester keys list [--via|--local]` (`Remote::keys` runs `keys list --local` over SSH): table `NAME  RIGHTS  SPACES  EXPIRES  REVOKED`, rights and spaces comma separated, `*` for all spaces, expiry in RFC 3339 or `never`, `yes`/`no`.
+- Tests: `keys::tests::render_lists_keys_sorted_by_name`, e2e `keys_list_shows_an_added_key`, red first with `--red --e2e` (keys list stubbed).
+- Verified: the named tests and `just check` pass; the e2e test passes (`just e2e keys`); the full `just e2e` runs before the last commit of this batch.
+- Ruling: EXPIRES shows the RFC 3339 time to the second, `never` without expiry; REVOKED `yes`/`no` — the spec does not give the cell format — scripts that read the table may want another format.
