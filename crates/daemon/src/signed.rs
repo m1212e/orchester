@@ -55,6 +55,17 @@ impl<C: Claims> Signed<C> {
         postcard::from_bytes(&self.claims).context("The signed claims are not valid")
     }
 
+    /// The claims without checking the signature: only to file the
+    /// statement, never to trust it.
+    pub fn unverified_claims(&self) -> anyhow::Result<C> {
+        postcard::from_bytes(&self.claims).context("The signed claims are not valid")
+    }
+
+    /// The signed bytes, not yet checked.
+    pub(crate) fn claim_bytes(&self) -> &[u8] {
+        &self.claims
+    }
+
     /// The key that made the signature, whether or not it is valid.
     pub fn signer(&self) -> anyhow::Result<PublicKey> {
         Ok(self.signature()?.public_key().clone().into())

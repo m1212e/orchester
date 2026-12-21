@@ -11,6 +11,7 @@ pub mod node_identity;
 pub mod node_info;
 mod node_registry;
 pub mod removal;
+pub mod rotation;
 pub mod signed;
 #[cfg(test)]
 mod test_support;

@@ -17,6 +17,7 @@ use crate::cluster_id::ClusterId;
 use crate::gate::Members;
 use crate::join::JoinToken;
 use crate::removal::NodeRemoval;
+use crate::rotation::RootRotation;
 use types::NodeRegistryEntry;
 
 /// The addresses each node reports for itself, written under the node's own
@@ -26,6 +27,11 @@ const NODES_PREFIX: &[u8] = b"nodes/";
 const MEMBERS_PREFIX: &[u8] = b"members/";
 /// The signed removal of each node that is out of the cluster for good.
 const REMOVED_PREFIX: &[u8] = b"removed-nodes/";
+
+/// Root key rotations, under `root-rotations/<sequence>` (D4.5). Any member
+/// writes them; each counts on its two signatures.
+#[allow(dead_code)]
+const ROTATIONS_PREFIX: &[u8] = b"root-rotations/";
 
 /// The ticket of the state document, written by the founder (D3.3).
 const STATE_DOC_KEY: &[u8] = b"state-doc";
@@ -232,6 +238,42 @@ impl NodeRegistry {
     pub(crate) async fn set_state_ticket(&self, ticket: &DocTicket) -> anyhow::Result<()> {
         self.doc
             .set_bytes(self.author, STATE_DOC_KEY, ticket.to_string().into_bytes())
+            .await?;
+        Ok(())
+    }
+
+    // Used from D4.6 on, when nodes follow the rotations.
+    #[allow(dead_code)]
+    /// Every root rotation stored in the registry, by any author, valid or
+    /// not: [`crate::rotation::current_root`] checks them.
+    pub(crate) async fn rotations(&self) -> anyhow::Result<Vec<RootRotation>> {
+        let stream = self
+            .doc
+            .get_many(Query::key_prefix(ROTATIONS_PREFIX).build())
+            .await?;
+        let mut stream = std::pin::pin!(stream);
+        let mut rotations = Vec::new();
+        while let Some(entry) = stream.next().await.transpose()? {
+            // Content still downloading counts once it is here.
+            let Ok(bytes) = self.blobs.blobs().get_bytes(entry.content_hash()).await else {
+                continue;
+            };
+            match RootRotation::from_bytes(&bytes) {
+                Ok(rotation) => rotations.push(rotation),
+                Err(e) => tracing::debug!(error = %e, "ignoring an invalid root rotation entry"),
+            }
+        }
+        Ok(rotations)
+    }
+
+    #[allow(dead_code)]
+    /// Stores a root rotation for the whole cluster.
+    pub(crate) async fn add_rotation(&self, rotation: &RootRotation) -> anyhow::Result<()> {
+        let sequence = rotation.by_old.unverified_claims()?.sequence;
+        let mut key = ROTATIONS_PREFIX.to_vec();
+        key.extend_from_slice(sequence.to_string().as_bytes());
+        self.doc
+            .set_bytes(self.author, key, rotation.to_bytes()?)
             .await?;
         Ok(())
     }
@@ -576,6 +618,21 @@ mod tests {
                 addrs: vec![addr],
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn stored_rotations_are_read_back() {
+        use crate::rotation::tests::{claims, rotation};
+        let node = test_node().await;
+        let original = root_key();
+        node.found(&original);
+        let registry = node.registry().await;
+        let k2 = root_key();
+        let rotated = rotation(&original, &k2, &claims(1, &k2, vec![], vec![]));
+
+        registry.add_rotation(&rotated).await.unwrap();
+
+        assert_eq!(registry.rotations().await.unwrap(), vec![rotated]);
     }
 
     #[tokio::test]

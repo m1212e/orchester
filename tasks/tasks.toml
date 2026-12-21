@@ -347,7 +347,7 @@ done_when = [
     "cargo test -p daemon rotation::tests::two_rotations_chain",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D4.6"

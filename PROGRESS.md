@@ -206,3 +206,10 @@ delete earlier entries. Format:
 - Ruling: a `RevokeKey` for a name without a key applies and changes nothing, and the CLI refuses an unknown or already revoked key before signing ("No key named {name}", "Key {name} is revoked already") — the ids it names are revoked either way — none.
 - Ruling: `KeyEntry` gets `revocation_id` and SSH uses `op revocation --local` (docs/questions.md Q29) — the CLI must learn the id from a node — none before a release.
 - Ruling: `keys revoke` takes the root-only `--pubkey` (`RootPubkeyArgs`), not `--token` — only the root key revokes — none.
+
+## 2026-12-21 14:05 UTC — D4.5 — done
+- New `daemon::rotation`: `RootRotationClaims` (namespace `orchester-root-rotation`), `RootRotation { by_old, by_new }` with `verify` (old key, same claim bytes, cluster id, countersigned by the new key), `to_bytes`/`from_bytes`; `RootChain { current, retired, sequence }` with `members()`/`all_keys()`; pure `current_root`. `NodeRegistry::rotations` / `add_rotation` under `root-rotations/<sequence>` (any author; each counts by its signatures). `Signed::unverified_claims` (only to file a statement) and `claim_bytes`.
+- Tests: the four named `rotation::tests`, red first (with `current_root` stubbed by `todo!`; a "do nothing" stub would pass the "is ignored" tests), plus `node_registry::tests::stored_rotations_are_read_back`.
+- Verified: `scripts/done-when D4.5` passes.
+- Ruling: from each key, the valid rotation with the *lowest* sequence above the last one counts, ties broken by the smaller encoding (docs/questions.md Q30) — with "highest", a retired key could take the cluster back, and the spec's own test for that case would fail — a legitimate second rotation must be signed by the then current key, which it is anyway.
+- Ruling: `RootChain` also records the last sequence followed — D4.7 needs the next sequence — none.

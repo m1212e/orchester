@@ -73,3 +73,9 @@ Format:
 - Options: (a) append `revocation_id: Vec<u8>` to `KeyEntry` (nothing is released yet), and add a hidden plumbing command `orchester op revocation --local <name>` printing `revocation <hex> <live|revoked>` and then the kept hashes; (b) let the fold take the ids from the key object instead of the operation. I'd pick (a): the operation stays self-contained, as the pre-pass needs.
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q30 — D4.5 — `current_root` takes the rotation with the *highest* sequence
+- Context: D4.5 step 2 follows, from the current key, "the valid rotation with the highest `sequence` greater than the last one used". Then the test `a_rotation_from_a_retired_key_is_ignored` (original → K2, then the original signs a rotation to K3) passes only if that later rotation has a lower or equal sequence, and whoever still holds a retired key can always win by signing a rotation with a higher sequence.
+- Options: (a) take the valid rotation with the *lowest* sequence above the last one (the first rotation away from a key wins; a tie is broken by the smaller encoding, so all nodes agree); (b) the highest, as written. I'd pick (a): a retired key can no longer take the cluster back with a later rotation.
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)
