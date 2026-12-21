@@ -1078,7 +1078,7 @@ done_when = [
     "cargo test -p state fold::tests::the_first_upgrade_can_be_rolled_back_with_empty_binaries",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D12.2"

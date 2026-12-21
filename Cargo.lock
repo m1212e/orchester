@@ -6818,6 +6818,7 @@ dependencies = [
  "blake3",
  "data-encoding",
  "postcard",
+ "semver",
  "serde",
  "ssh-key",
  "thiserror 2.0.18",

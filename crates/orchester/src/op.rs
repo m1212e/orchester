@@ -252,6 +252,7 @@ pub(crate) fn format_object(object: &ObjectKey) -> String {
         },
         ObjectKey::SecretsKey => "secrets-key:".to_owned(),
         ObjectKey::Secret(path) => format!("secret:{path}"),
+        ObjectKey::Upgrade => "upgrade:".to_owned(),
     }
 }
 
@@ -268,8 +269,9 @@ pub(crate) fn parse_object(text: &str) -> anyhow::Result<ObjectKey> {
         }
         Some(("secrets-key", "")) => Ok(ObjectKey::SecretsKey),
         Some(("secret", path)) => Ok(ObjectKey::Secret(path.parse()?)),
+        Some(("upgrade", "")) => Ok(ObjectKey::Upgrade),
         _ => anyhow::bail!(
-            "Not an object: `{text}`. Expected deployment:<root>, key:<name>, pin:<space>/<name>, node-state:<node id>, secrets-key: or secret:[<space>/]<name>."
+            "Not an object: `{text}`. Expected deployment:<root>, key:<name>, pin:<space>/<name>, node-state:<node id>, secrets-key:, secret:[<space>/]<name> or upgrade:."
         ),
     }
 }

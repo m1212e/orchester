@@ -219,6 +219,26 @@ pub enum Operation {
     },
     /// Deletes a secret (D10.1).
     DeleteSecret { path: SecretPath, seq: u64 },
+    /// Publishes the orchester version every node upgrades to (D12.1), a
+    /// binary per target in the blob store; or, with `rollback`, an
+    /// earlier version to go back to.
+    Upgrade {
+        /// A semantic version, e.g. `1.2.0`.
+        version: String,
+        binaries: Vec<UpgradeBinary>,
+        rollback: bool,
+        seq: u64,
+    },
+}
+
+/// The binary of an upgrade for one target (D12.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradeBinary {
+    /// The Rust target triple, e.g. `x86_64-unknown-linux-gnu`.
+    pub target: String,
+    /// Its blake3 hash: its name in the blob store.
+    pub hash: [u8; 32],
+    pub size: u64,
 }
 
 #[cfg(test)]

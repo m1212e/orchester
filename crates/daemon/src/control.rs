@@ -218,6 +218,10 @@ impl Cluster for Node {
                 Some(seq) => (seq, true),
                 None => (0, false),
             },
+            ObjectKey::Upgrade => match &snapshot.upgrade {
+                Some(upgrade) => (upgrade.seq, true),
+                None => (0, false),
+            },
             ObjectKey::Secret(path) => {
                 if let Some(secret) = snapshot.secrets.get(path) {
                     (secret.seq, true)
@@ -976,7 +980,8 @@ pub(crate) mod tests {
                 | ObjectKey::Pin(_)
                 | ObjectKey::NodeState(_)
                 | ObjectKey::SecretsKey
-                | ObjectKey::Secret(_) => (0, false),
+                | ObjectKey::Secret(_)
+                | ObjectKey::Upgrade => (0, false),
             }
         }
 

@@ -302,3 +302,9 @@ Format:
 - Options: (a) `helper::protocol::Protocol { Udp, Tcp }` (a TCP socket comes listening); the helper's connection code answers `BindPort` itself and sends `Socket` with the descriptor in the same `sendmsg`; only port 53 on an IPv4 address of `orch0` is allowed until D15; the source map comes from the zone's records (the announcements, this node's own included); an unknown source gets NXDOMAIN for names under `internal.`; TTL 5 s; another record type of a known name gets NOERROR without records; the handler implements `async_trait`'s expansion by hand instead of adding the `async-trait` crate; without readable host resolvers, forwarded names get SERVFAIL; (b) read `status/` reports per query, a longer TTL. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q68 — D12.1 — Edges of the upgrade fold rules
+- Context: D12.1 says an `Upgrade` at or below the current version is invalid unless it is a rollback, and what a rollback may name. It does not say whether an upgrade may have no binaries, whether a rollback may name the current or a newer version, what a rollback with no upgrade before it means, nor how "an earlier valid `Upgrade` in the fold" survives retention, which keeps only the 5 newest operations of an object.
+- Options: (a) a non-rollback upgrade needs at least one binary and at most one per target; a rollback needs a current upgrade and a version strictly older than it; "earlier upgrades" are the valid ones among the retained operations (`UpgradeInfo::published`); (b) keep every `Upgrade` forever (always kept by retention) so any published version can be rolled back to. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

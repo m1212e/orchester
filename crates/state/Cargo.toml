@@ -15,6 +15,7 @@ data-encoding = "2"
 biscuit-auth = "=7.0.0"
 age = { version = "0.13.0", features = ["ssh"] }
 zeroize = "1.9.2"
+semver = "1.0.28"
 
 [features]
 # Signing with a private key at hand, for the tests of other crates.

@@ -34,6 +34,23 @@ pub struct Snapshot {
     /// Deleted secrets keep their `seq`, so the next `SetSecret` continues
     /// the count.
     pub deleted_secrets: BTreeMap<SecretPath, Tombstone>,
+    /// The version the nodes upgrade to (D12.1), once one was published.
+    pub upgrade: Option<UpgradeInfo>,
+}
+
+/// The upgrade the newest valid `Upgrade` published (D12.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpgradeInfo {
+    /// The operation that published it.
+    pub op: OpHash,
+    pub seq: u64,
+    /// The target version.
+    pub version: String,
+    pub binaries: Vec<crate::UpgradeBinary>,
+    pub rollback: bool,
+    /// Every version a valid `Upgrade` among the retained ones named,
+    /// oldest first; a rollback with binaries may name only one of them.
+    pub published: Vec<String>,
 }
 
 /// A generation of the cluster secrets key, as its `SetSecretsKey` set it.

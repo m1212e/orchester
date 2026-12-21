@@ -23,6 +23,7 @@ pub(crate) enum ObjectId {
     /// before it applies the secrets that name them (D10.1).
     SecretsKey,
     Secret(SecretPath),
+    Upgrade,
 }
 
 /// The object an operation changes. No `_` arm: a new variant must name its
@@ -43,6 +44,7 @@ pub(crate) fn object_of(operation: &Operation) -> ObjectId {
         Operation::SetSecret { path, .. } | Operation::DeleteSecret { path, .. } => {
             ObjectId::Secret(path.clone())
         }
+        Operation::Upgrade { .. } => ObjectId::Upgrade,
     }
 }
 
@@ -59,7 +61,8 @@ pub(crate) fn seq_of(operation: &Operation) -> u64 {
         | Operation::SetNodeState { seq, .. }
         | Operation::SetSecretsKey { seq, .. }
         | Operation::SetSecret { seq, .. }
-        | Operation::DeleteSecret { seq, .. } => *seq,
+        | Operation::DeleteSecret { seq, .. }
+        | Operation::Upgrade { seq, .. } => *seq,
     }
 }
 
@@ -231,6 +234,29 @@ fn validate(operation: &Operation) -> Result<(), String> {
             Ok(())
         }
         Operation::DeleteSecret { .. } => Ok(()),
+        Operation::Upgrade {
+            version,
+            binaries,
+            rollback,
+            ..
+        } => {
+            if semver::Version::parse(version).is_err() {
+                return Err(format!("{version} is not a semantic version"));
+            }
+            if binaries.is_empty() && !rollback {
+                return Err(format!("the upgrade to {version} has no binary"));
+            }
+            let mut targets = HashSet::new();
+            for binary in binaries {
+                if !targets.insert(&binary.target) {
+                    return Err(format!(
+                        "the upgrade to {version} has two binaries for {}",
+                        binary.target
+                    ));
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -429,6 +455,7 @@ fn current_version(snapshot: &Snapshot, object: &ObjectId) -> Option<OpHash> {
             .get(path)
             .map(|secret| secret.version)
             .or_else(|| snapshot.deleted_secrets.get(path).map(|t| t.version)),
+        ObjectId::Upgrade => snapshot.upgrade.as_ref().map(|upgrade| upgrade.op),
     }
 }
 
@@ -615,7 +642,74 @@ fn apply(snapshot: &mut Snapshot, candidate: &Candidate) -> Outcome {
                 .insert(path.clone(), Tombstone { seq, version: hash });
             Outcome::Applied
         }
+        Operation::Upgrade {
+            version,
+            binaries,
+            rollback,
+            ..
+        } => apply_upgrade(snapshot, hash, seq, version, binaries, *rollback),
     }
+}
+
+/// An upgrade publishes a newer version; a rollback goes back to an
+/// earlier one (D12.1).
+fn apply_upgrade(
+    snapshot: &mut Snapshot,
+    hash: OpHash,
+    seq: u64,
+    version: &str,
+    binaries: &[crate::UpgradeBinary],
+    rollback: bool,
+) -> Outcome {
+    // `validate` let only semantic versions through.
+    let parse = |v: &str| semver::Version::parse(v).expect("validated");
+    let new = parse(version);
+    match &snapshot.upgrade {
+        None if rollback => {
+            return Outcome::Invalid {
+                reason: format!("there is no upgrade to roll back to {version}"),
+            };
+        }
+        None => {}
+        Some(current) => {
+            if new <= parse(&current.version) && !rollback {
+                return Outcome::Invalid {
+                    reason: format!("version {version} is not newer than {}", current.version),
+                };
+            }
+            if rollback && new >= parse(&current.version) {
+                return Outcome::Invalid {
+                    reason: format!(
+                        "a rollback to {version} must name a version older than {}",
+                        current.version
+                    ),
+                };
+            }
+            // With binaries, a rollback names an earlier upgrade; without,
+            // the version the nodes ran before (their `orchester.prev`).
+            if rollback && !binaries.is_empty() && !current.published.iter().any(|v| *v == version)
+            {
+                return Outcome::Invalid {
+                    reason: format!("no earlier upgrade published version {version}"),
+                };
+            }
+        }
+    }
+    let mut published = snapshot
+        .upgrade
+        .as_ref()
+        .map(|upgrade| upgrade.published.clone())
+        .unwrap_or_default();
+    published.push(version.to_owned());
+    snapshot.upgrade = Some(crate::UpgradeInfo {
+        op: hash,
+        seq,
+        version: version.to_owned(),
+        binaries: binaries.to_vec(),
+        rollback,
+        published,
+    });
+    Outcome::Applied
 }
 
 fn no_deployment(root: &SpacePath) -> Outcome {
@@ -1527,5 +1621,164 @@ pub(crate) mod tests {
         assert!(snapshot.secrets.contains_key(&"my-app/x".parse().unwrap()));
         assert!(!snapshot.secrets.contains_key(&"x".parse().unwrap()));
         assert_eq!(snapshot.secrets_keys.len(), 1);
+    }
+
+    pub(crate) fn upgrade(version: &str, binaries: u8, rollback: bool, seq: u64) -> Operation {
+        Operation::Upgrade {
+            version: version.to_owned(),
+            binaries: (0..binaries)
+                .map(|n| crate::UpgradeBinary {
+                    target: format!("target-{n}"),
+                    hash: [n; 32],
+                    size: 1000 + u64::from(n),
+                })
+                .collect(),
+            rollback,
+            seq,
+        }
+    }
+
+    fn invalid(snapshot: &Snapshot, op: &SignedOperation) -> String {
+        match &snapshot.outcomes[&op.hash()] {
+            Outcome::Invalid { reason } => reason.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn target(snapshot: &Snapshot) -> Option<(String, bool)> {
+        snapshot
+            .upgrade
+            .as_ref()
+            .map(|upgrade| (upgrade.version.clone(), upgrade.rollback))
+    }
+
+    #[test]
+    fn an_upgrade_needs_the_upgrade_right() {
+        use crate::auth::tests::{clock, mint};
+        let root_signer = Signer::new();
+        let k = Signer::new().key;
+        let all = mint(
+            &root_signer.key,
+            &k,
+            "right(\"upgrade\");\nall_spaces(true);",
+        );
+        let scoped = mint(
+            &root_signer.key,
+            &k,
+            "right(\"upgrade\");\nspace_prefix(\"my-app\");",
+        );
+        let deployer = mint(
+            &root_signer.key,
+            &k,
+            "right(\"deploy\");\nall_spaces(true);",
+        );
+        let by_root = root_signer.sign(upgrade("1.1.0", 1, false, 1), 1);
+        let allowed = sign_with(&k, &upgrade("1.2.0", 1, false, 2), all, clock(2));
+        let only_a_space = sign_with(&k, &upgrade("1.3.0", 1, false, 3), scoped, clock(3));
+        let other_right = sign_with(&k, &upgrade("1.3.0", 1, false, 3), deployer, clock(4));
+
+        let snapshot = fold(
+            &set(&[&by_root, &allowed, &only_a_space, &other_right]),
+            &root_signer.authority(),
+        );
+
+        assert_eq!(snapshot.outcomes[&by_root.hash()], Outcome::Applied);
+        assert_eq!(snapshot.outcomes[&allowed.hash()], Outcome::Applied);
+        for refused in [&only_a_space, &other_right] {
+            invalid(&snapshot, refused);
+        }
+        assert_eq!(target(&snapshot), Some(("1.2.0".to_owned(), false)));
+        let upgrade = snapshot.upgrade.as_ref().unwrap();
+        assert_eq!(upgrade.op, allowed.hash());
+        assert_eq!(upgrade.binaries.len(), 1);
+        assert_eq!(upgrade.binaries[0].size, 1000);
+    }
+
+    #[test]
+    fn an_older_version_is_refused_unless_it_is_a_rollback() {
+        let signer = Signer::new();
+        let first = signer.sign(upgrade("1.2.0", 1, false, 1), 1);
+        let same = signer.sign(upgrade("1.2.0", 1, false, 2), 2);
+        let older = signer.sign(upgrade("1.1.9", 1, false, 3), 3);
+        let not_semver = signer.sign(upgrade("latest", 1, false, 4), 4);
+
+        let snapshot = fold(
+            &set(&[&first, &same, &older, &not_semver]),
+            &signer.authority(),
+        );
+
+        assert_eq!(
+            invalid(&snapshot, &same),
+            "version 1.2.0 is not newer than 1.2.0"
+        );
+        assert_eq!(
+            invalid(&snapshot, &older),
+            "version 1.1.9 is not newer than 1.2.0"
+        );
+        assert!(invalid(&snapshot, &not_semver).contains("latest"));
+        assert_eq!(target(&snapshot), Some(("1.2.0".to_owned(), false)));
+
+        // A newer one follows; a rollback to the earlier one is fine.
+        let newer = signer.sign(upgrade("1.10.0", 1, false, 2), 5);
+        let back = signer.sign(upgrade("1.2.0", 1, true, 3), 6);
+        let snapshot = fold(&set(&[&first, &newer, &back]), &signer.authority());
+        assert_eq!(snapshot.outcomes[&newer.hash()], Outcome::Applied);
+        assert_eq!(snapshot.outcomes[&back.hash()], Outcome::Applied);
+        assert_eq!(target(&snapshot), Some(("1.2.0".to_owned(), true)));
+
+        // A "rollback" to a newer version is no rollback.
+        let forward = signer.sign(upgrade("2.0.0", 0, true, 3), 7);
+        let snapshot = fold(&set(&[&first, &newer, &forward]), &signer.authority());
+        invalid(&snapshot, &forward);
+    }
+
+    #[test]
+    fn a_rollback_must_name_an_earlier_upgrade() {
+        let signer = Signer::new();
+        let first = signer.sign(upgrade("1.2.0", 1, false, 1), 1);
+        let second = signer.sign(upgrade("1.3.0", 1, false, 2), 2);
+        let unknown = signer.sign(upgrade("1.2.5", 1, true, 3), 3);
+        let known = signer.sign(upgrade("1.2.0", 1, true, 3), 4);
+
+        let snapshot = fold(&set(&[&first, &second, &unknown]), &signer.authority());
+        assert!(
+            invalid(&snapshot, &unknown).contains("1.2.5"),
+            "{:?}",
+            snapshot.outcomes
+        );
+        assert_eq!(target(&snapshot), Some(("1.3.0".to_owned(), false)));
+
+        let snapshot = fold(&set(&[&first, &second, &known]), &signer.authority());
+        assert_eq!(snapshot.outcomes[&known.hash()], Outcome::Applied);
+        assert_eq!(target(&snapshot), Some(("1.2.0".to_owned(), true)));
+
+        // Without any upgrade there is nothing to roll back.
+        let alone = signer.sign(upgrade("1.0.0", 1, true, 1), 5);
+        let snapshot = fold(&set(&[&alone]), &signer.authority());
+        invalid(&snapshot, &alone);
+        assert_eq!(snapshot.upgrade, None);
+    }
+
+    #[test]
+    fn the_first_upgrade_can_be_rolled_back_with_empty_binaries() {
+        let signer = Signer::new();
+        let first = signer.sign(upgrade("1.2.0", 1, false, 1), 1);
+        // The version before the first upgrade: no upgrade named it.
+        let back = signer.sign(upgrade("1.1.0", 0, true, 2), 2);
+
+        let snapshot = fold(&set(&[&first, &back]), &signer.authority());
+
+        assert_eq!(snapshot.outcomes[&back.hash()], Outcome::Applied);
+        assert_eq!(target(&snapshot), Some(("1.1.0".to_owned(), true)));
+        assert!(snapshot.upgrade.as_ref().unwrap().binaries.is_empty());
+
+        // An upgrade (not a rollback) needs a binary.
+        let empty = signer.sign(upgrade("1.3.0", 0, false, 3), 3);
+        let snapshot = fold(&set(&[&first, &back, &empty]), &signer.authority());
+        invalid(&snapshot, &empty);
+        // After the rollback, a newer version than 1.1.0 may follow.
+        let again = signer.sign(upgrade("1.2.0", 1, false, 3), 4);
+        let snapshot = fold(&set(&[&first, &back, &again]), &signer.authority());
+        assert_eq!(snapshot.outcomes[&again.hash()], Outcome::Applied);
     }
 }
