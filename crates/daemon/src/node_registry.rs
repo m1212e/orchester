@@ -7,7 +7,7 @@ use iroh_docs::engine::LiveEvent;
 use iroh_docs::store::Query;
 use iroh_docs::{AuthorId, ContentStatus, DocTicket, NamespaceId};
 use n0_future::{Stream, StreamExt};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
@@ -36,6 +36,9 @@ const REMOVED_ENDORSED_PREFIX: &[u8] = b"removed-nodes-endorsed/";
 /// Root key rotations, under `root-rotations/<sequence>` (D4.5). Any member
 /// writes them; each counts on its two signatures.
 const ROTATIONS_PREFIX: &[u8] = b"root-rotations/";
+
+/// The hostname each node reports for itself (D9.3, Q10).
+const NAMES_PREFIX: &[u8] = b"names/";
 
 /// The member relay each node runs, written by the node itself (D2.5).
 const RELAY_PREFIX: &[u8] = b"relay/";
@@ -652,6 +655,76 @@ impl NodeRegistry {
         Ok(reports)
     }
 
+    /// Records the name this node reports for itself (D9.3).
+    pub(crate) async fn report_name(&self, node_id: PublicKey, name: &str) -> anyhow::Result<()> {
+        let value = NodeName {
+            node_id: *node_id.as_bytes(),
+            name: name.to_owned(),
+        };
+        self.doc
+            .set_bytes(
+                self.author,
+                prefixed_key(NAMES_PREFIX, &node_id),
+                postcard::to_stdvec(&value)?,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Writes a name report as the node `key` itself would, for tests.
+    #[cfg(test)]
+    pub(crate) async fn report_name_as(
+        &self,
+        docs: &iroh_docs::protocol::Docs,
+        key: &iroh::SecretKey,
+        about: PublicKey,
+        name: &str,
+    ) -> anyhow::Result<()> {
+        let author = iroh_docs::Author::from_bytes(&key.to_bytes());
+        docs.author_import(author.clone()).await?;
+        let value = NodeName {
+            node_id: *about.as_bytes(),
+            name: name.to_owned(),
+        };
+        self.doc
+            .set_bytes(
+                author.id(),
+                prefixed_key(NAMES_PREFIX, &key.public()),
+                postcard::to_stdvec(&value)?,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The names the nodes report for themselves: each counts only if the
+    /// node it names wrote it, like [`NodeRegistry::list_nodes`].
+    pub(crate) async fn names(&self) -> anyhow::Result<BTreeMap<PublicKey, String>> {
+        let query = Query::key_prefix(NAMES_PREFIX).build();
+        let stream = self.doc.get_many(query).await?;
+        let mut stream = std::pin::pin!(stream);
+        let mut names = BTreeMap::new();
+        while let Some(entry) = stream.next().await.transpose()? {
+            let Some(reporter) = node_of_key(NAMES_PREFIX, entry.key()) else {
+                continue;
+            };
+            if entry.author() != author_of(reporter) {
+                tracing::debug!(node_id = %reporter, "ignoring a name written by another node");
+                continue;
+            }
+            let Ok(bytes) = self.blobs.blobs().get_bytes(entry.content_hash()).await else {
+                continue;
+            };
+            match postcard::from_bytes::<NodeName>(&bytes) {
+                Ok(name) if name.node_id == *reporter.as_bytes() => {
+                    names.insert(reporter, name.name);
+                }
+                Ok(_) => tracing::debug!(node_id = %reporter, "ignoring a name about another node"),
+                Err(e) => tracing::debug!(error = %e, "skipping an invalid name"),
+            }
+        }
+        Ok(names)
+    }
+
     /// Fires whenever an entry under `prefix` arrives or is written here,
     /// once its content is here.
     async fn events_under(
@@ -874,6 +947,25 @@ async fn wait_for_sync(mut events: LiveEvents) -> anyhow::Result<()> {
         }
     }
     anyhow::bail!("Stopped syncing with the cluster before it finished")
+}
+
+/// The name a node reports for itself under `names/<id>` (postcard).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct NodeName {
+    pub(crate) node_id: [u8; 32],
+    pub(crate) name: String,
+}
+
+/// The machine's hostname, trimmed, at most 63 bytes (D9.3).
+pub(crate) fn hostname() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    let name = text.trim();
+    let mut end = name.len().min(63);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let name = &name[..end];
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// The docs author of a node: its node key.
@@ -1386,6 +1478,42 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn names_count_only_when_the_node_wrote_its_own() {
+        let node = test_node().await;
+        node.found(&root_key());
+        let registry = node.registry().await;
+        registry.report_name(node.id(), "node1").await.unwrap();
+        // Another node's own name, and a name it writes about someone else.
+        let other = iroh::SecretKey::generate();
+        let third = iroh::SecretKey::generate();
+        registry
+            .report_name_as(&node.docs, &other, other.public(), "node2")
+            .await
+            .unwrap();
+        registry
+            .report_name_as(&node.docs, &third, node.id(), "forged")
+            .await
+            .unwrap();
+
+        let names = registry.names().await.unwrap();
+
+        assert_eq!(
+            names,
+            BTreeMap::from([
+                (node.id(), "node1".to_owned()),
+                (other.public(), "node2".to_owned())
+            ])
+        );
+    }
+
+    #[test]
+    fn the_hostname_is_short_and_trimmed() {
+        if let Some(name) = hostname() {
+            assert!(!name.is_empty() && name.len() <= 63 && name.trim() == name);
+        }
     }
 
     #[tokio::test]

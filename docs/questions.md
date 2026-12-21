@@ -132,3 +132,9 @@ Format:
 - Options: (a) add `iroh-relay` 1.0.3 (feature `server`), `rcgen` 0.14 (ring), `rustls` 0.23 (ring) and `sha2` 0.10 to the daemon (S4's set); an address lookup answers every node id with the member relay URLs (besides each member's direct addresses in the `MemoryLookup`); `Topics::join_peers` asks members that are not a topic's gossip neighbour again (at most every 10 s) and `peers::keep_fresh` runs every 15 s and on relay reports (D2.3 asked each member once, D2.1 refreshed every 60 s). Left out: cutting a removed node's open relay connection (S4: `on_disconnect` only notifies; new connections are refused); (b) something else. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q40 — D9.3 — `render` keeps its signature; names are not member-filtered
+- Context: D9.3 says `orchester nodes` renders the new columns and `render_lists_nodes_sorted_by_id` and `render_without_nodes_is_only_the_header` must keep passing as written; both call `render` with `NodeRegistryEntry`s (the second with `&[]`, which a generic `render` could not infer).
+- Options: (a) `render(&[NodeRegistryEntry])` and `render_status(&[NodeStatusEntry])` share one table with `NAME` and `STATUS` (`-` where unknown); `nodes` asks `NodeStatus` and falls back to `Nodes` (and `render`) when a node does not answer it; `NodeRegistry::names()` returns every author-checked `names/<id>` and `NodeStatus` joins it with the listed members; (b) change the old tests to `NodeStatusEntry`. I'd pick (a): no test changes, and the CLI still talks to an older daemon.
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

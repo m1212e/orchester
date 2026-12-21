@@ -212,6 +212,14 @@ pub async fn run_until(
         )
         .await?;
 
+    match node_registry::hostname() {
+        Some(name) => {
+            if let Err(e) = node_registry.report_name(endpoint.id(), &name).await {
+                tracing::warn!(error = %e, "could not report this node's name");
+            }
+        }
+        None => tracing::warn!("this machine has no hostname to report"),
+    }
     let member_relay = start_relay(config, &endpoint, iroh_port, &node).await;
     tokio::spawn(relay::confirm_probes(
         node.topics.clone(),

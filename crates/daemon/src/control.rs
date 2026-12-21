@@ -11,8 +11,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 use types::{
-    ControlRequest, ControlResponse, DeploymentInfo, KeyEntry, NodeRegistryEntry, ObjectKey,
-    OperationStatus,
+    ControlRequest, ControlResponse, DeploymentInfo, KeyEntry, NodeRegistryEntry, NodeStatusEntry,
+    ObjectKey, OperationStatus,
 };
 
 use crate::cluster_id::ClusterId;
@@ -40,6 +40,9 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = anyhow::Result<bool>> + Send;
     /// The members of the cluster.
     fn nodes(&self) -> impl Future<Output = anyhow::Result<Vec<NodeRegistryEntry>>> + Send;
+    /// The members with their names and liveness as this node sees it
+    /// (D9.3).
+    fn node_status(&self) -> impl Future<Output = anyhow::Result<Vec<NodeStatusEntry>>> + Send;
     /// Checks the operation's signature and stores it in the state document.
     fn submit_operation(
         &self,
@@ -78,6 +81,23 @@ impl Cluster for Node {
 
     async fn nodes(&self) -> anyhow::Result<Vec<NodeRegistryEntry>> {
         self.registry.list_nodes().await
+    }
+
+    async fn node_status(&self) -> anyhow::Result<Vec<NodeStatusEntry>> {
+        let nodes = self.registry.list_nodes().await?;
+        let mut names = self.registry.names().await?;
+        let health = self.health.lock().expect("tracker lock is not poisoned");
+        Ok(nodes
+            .into_iter()
+            .map(|entry| {
+                let id = PublicKey::from_bytes(&entry.node_id).ok();
+                NodeStatusEntry {
+                    name: id.and_then(|id| names.remove(&id)),
+                    liveness: id.map_or(types::Liveness::Suspect, |id| health.liveness(id)),
+                    entry,
+                }
+            })
+            .collect())
     }
 
     async fn submit_operation(&self, operation: &SignedOperation) -> anyhow::Result<OpHash> {
@@ -334,6 +354,12 @@ pub(crate) async fn respond(
         ControlRequest::RootSequence => ControlResponse::RootSequence {
             last: cluster.root_sequence(),
         },
+        ControlRequest::NodeStatus => match cluster.node_status().await {
+            Ok(nodes) => ControlResponse::NodeStatus { nodes },
+            Err(e) => ControlResponse::Error {
+                message: e.to_string(),
+            },
+        },
     }
 }
 
@@ -389,6 +415,15 @@ pub async fn remove_node_any(path: &Path, removal: &AnyRemoval) -> anyhow::Resul
 }
 
 /// Asks the daemon listening on `path` for the members of the cluster.
+/// The members with names and liveness, from the daemon listening on
+/// `path` (D9.3).
+pub async fn node_status(path: &Path) -> anyhow::Result<Vec<NodeStatusEntry>> {
+    match request(path, &ControlRequest::NodeStatus).await? {
+        ControlResponse::NodeStatus { nodes } => Ok(nodes),
+        response => unexpected(response),
+    }
+}
+
 pub async fn nodes(path: &Path) -> anyhow::Result<Vec<NodeRegistryEntry>> {
     match request(path, &ControlRequest::Nodes).await? {
         ControlResponse::Nodes { nodes } => Ok(nodes),
@@ -567,6 +602,19 @@ pub(crate) mod tests {
                 capabilities: vec!["containerd".to_owned()],
                 addrs: vec!["10.0.0.1:11204".parse().unwrap()],
             }])
+        }
+
+        async fn node_status(&self) -> anyhow::Result<Vec<types::NodeStatusEntry>> {
+            Ok(self
+                .nodes()
+                .await?
+                .into_iter()
+                .map(|entry| types::NodeStatusEntry {
+                    entry,
+                    name: Some("other".to_owned()),
+                    liveness: types::Liveness::Alive,
+                })
+                .collect())
         }
 
         async fn submit_operation(&self, operation: &SignedOperation) -> anyhow::Result<OpHash> {

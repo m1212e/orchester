@@ -192,6 +192,14 @@ impl Cluster {
         assert!(restarted.success, "{}", restarted.stderr);
     }
 
+    /// Stops the machine `nodeN` the way a shutdown does, with its state
+    /// kept.
+    #[track_caller]
+    pub fn stop(&self, n: usize) {
+        let stopped = self.compose(&["stop", &machine(n)], None);
+        assert!(stopped.success, "{}", stopped.stderr);
+    }
+
     #[track_caller]
     fn node_info(&self, n: usize, key: &str) -> Option<String> {
         let info = self.node(n, &["id"]).expect_success();
@@ -267,8 +275,15 @@ pub fn peer(node_id: &str, n: usize) -> String {
 /// Waits until the condition holds. Panics if it does not within half a
 /// minute.
 #[track_caller]
-pub fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + PATIENCE;
+pub fn eventually(what: &str, condition: impl FnMut() -> bool) {
+    eventually_within(PATIENCE, what, condition);
+}
+
+/// Waits until the condition holds. Panics if it does not within
+/// `patience`.
+#[track_caller]
+pub fn eventually_within(patience: Duration, what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + patience;
     while !condition() {
         assert!(Instant::now() < deadline, "gave up waiting until {what}");
         std::thread::sleep(Duration::from_millis(250));

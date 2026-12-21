@@ -7,12 +7,15 @@ use daemon::removal::AnyRemoval;
 use state::{OpHash, SignedOperation};
 use std::path::PathBuf;
 use types::{
-    ControlRequest, ControlResponse, DeploymentInfo, NodeRegistryEntry, ObjectKey, OperationStatus,
+    ControlRequest, ControlResponse, DeploymentInfo, NodeRegistryEntry, NodeStatusEntry, ObjectKey,
+    OperationStatus,
 };
 
 /// A node that answers control requests.
 pub(crate) trait NodeApi {
     async fn nodes(&self) -> anyhow::Result<Vec<NodeRegistryEntry>>;
+    /// The members with names and liveness (D9.3).
+    async fn node_status(&self) -> anyhow::Result<Vec<NodeStatusEntry>>;
     async fn submit_operation(&self, operation: &SignedOperation) -> anyhow::Result<OpHash>;
     async fn operation_status(&self, hash: OpHash) -> anyhow::Result<OperationStatus>;
     async fn object_version(&self, object: ObjectKey) -> anyhow::Result<(u64, bool)>;
@@ -27,6 +30,10 @@ pub(crate) struct ControlSocket(pub(crate) PathBuf);
 impl NodeApi for ControlSocket {
     async fn nodes(&self) -> anyhow::Result<Vec<NodeRegistryEntry>> {
         control::nodes(&self.0).await
+    }
+
+    async fn node_status(&self) -> anyhow::Result<Vec<NodeStatusEntry>> {
+        control::node_status(&self.0).await
     }
 
     async fn submit_operation(&self, operation: &SignedOperation) -> anyhow::Result<OpHash> {
@@ -61,6 +68,13 @@ impl NodeApi for IrohClient {
     async fn nodes(&self) -> anyhow::Result<Vec<NodeRegistryEntry>> {
         match self.request(&ControlRequest::Nodes).await? {
             ControlResponse::Nodes { nodes } => Ok(nodes),
+            response => unexpected(response),
+        }
+    }
+
+    async fn node_status(&self) -> anyhow::Result<Vec<NodeStatusEntry>> {
+        match self.request(&ControlRequest::NodeStatus).await? {
+            ControlResponse::NodeStatus { nodes } => Ok(nodes),
             response => unexpected(response),
         }
     }

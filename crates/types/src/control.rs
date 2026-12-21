@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 
-use crate::{DeploymentInfo, KeyEntry, ObjectKey, OperationStatus};
+use crate::{DeploymentInfo, KeyEntry, Liveness, ObjectKey, OperationStatus};
 
 /// A single node's record in the node registry document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -11,6 +11,16 @@ pub struct NodeRegistryEntry {
     /// Direct addresses the node reported for itself, so other nodes can
     /// sync with it without address lookup.
     pub addrs: Vec<SocketAddr>,
+}
+
+/// A member as `orchester nodes` shows it (D9.3): its report, the
+/// hostname it reports in `names/<id>`, and its liveness as the answering
+/// node sees it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeStatusEntry {
+    pub entry: NodeRegistryEntry,
+    pub name: Option<String>,
+    pub liveness: Liveness,
 }
 
 /// A request from the CLI to the daemon on the same machine, sent over the
@@ -46,6 +56,8 @@ pub enum ControlRequest {
     RootSignedOperations,
     /// Asks for the sequence of the last root rotation followed (D4.7).
     RootSequence,
+    /// Asks for the members with their names and liveness (D9.3).
+    NodeStatus,
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -91,5 +103,8 @@ pub enum ControlResponse {
     },
     RootSequence {
         last: u64,
+    },
+    NodeStatus {
+        nodes: Vec<NodeStatusEntry>,
     },
 }
