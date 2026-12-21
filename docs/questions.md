@@ -192,3 +192,9 @@ Format:
 - Options: (a) append `state: NodeState` to `NodeStatusEntry` (a postcard layout change of a control response; nothing is released yet, and the CLI falls back to the plain member list when it cannot decode the answer); a replica on a draining node stays while no active node can take it; `plan` moves at most one replica per container off draining nodes per call, and the owner loop skips such a move for a container it moved less than 10 s ago (an owner change restarts that clock); `node drain --cancel` sets `Active`; (b) a separate `NodeStates` request, unplacing replicas with nowhere to go, or a `now` and last-move map as `plan` parameters. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q50 — D8.9 — Defaults of `logs`, and which node it asks
+- Context: D8.9 gives `logs <container> [--replica N] [--lines 100]` but no default replica, does not say how a node knows it "runs" a replica, what the error says when the replica is unplaced, or what `--via` means when the logs must come from the replica's own node.
+- Options: (a) `--replica` defaults to 0; a node runs a replica when its runtime lists the container `<space>/<name>/<replica>`; an unplaced replica's error ends "it is not placed on any node"; `--via` (or the cluster file's nodes) answers `ps --ids`, and the logs come from the replica's node through its SSH target in the cluster file; over `--iroh` the CLI asks any node for `Containers`, then dials the replica's node from the cluster file; (b) `--replica` required, or a node forwarding the request to the replica's node itself. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

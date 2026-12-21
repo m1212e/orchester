@@ -77,6 +77,14 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     /// The operator's pin of a container and the one in its `compose.rhai`
     /// (D8.7).
     fn pin(&self, container: &ContainerPath) -> (Option<Pin>, Option<Pin>);
+    /// The last `lines` lines of a replica this node runs (D8.9); an error
+    /// naming the node it runs on otherwise.
+    fn logs(
+        &self,
+        container: &ContainerPath,
+        replica: u32,
+        lines: u32,
+    ) -> impl Future<Output = anyhow::Result<Vec<String>>> + Send;
 }
 
 impl Cluster for Node {
@@ -227,6 +235,55 @@ impl Cluster for Node {
             space,
             &unplaced_reason,
         ))
+    }
+
+    async fn logs(
+        &self,
+        container: &ContainerPath,
+        replica: u32,
+        lines: u32,
+    ) -> anyhow::Result<Vec<String>> {
+        use n0_future::StreamExt;
+
+        let id = types::ContainerId::of(&container.space, &container.name, replica);
+        let runs_here = self
+            .runtime
+            .list_containers()
+            .await
+            .map_err(|e| anyhow::anyhow!("Could not list the containers: {e}"))?
+            .iter()
+            .any(|running| running.id == id);
+        if !runs_here {
+            let placed = match self.placements.get(container, replica).await? {
+                Some(placement) => placement.node_id(),
+                None => None,
+            };
+            let elsewhere = match placed {
+                Some(node) => {
+                    let name = self.registry.names().await?.remove(&node);
+                    format!("it runs on {}", name.unwrap_or_else(|| node.to_string()))
+                }
+                None => "it is not placed on any node".to_owned(),
+            };
+            anyhow::bail!(
+                "Replica {replica} of {container} does not run on this node; {elsewhere}"
+            );
+        }
+        let mut stream = self
+            .runtime
+            .stream_logs(&id)
+            .await
+            .map_err(|e| anyhow::anyhow!("Could not read the logs: {e}"))?;
+        let keep = lines as usize;
+        let mut tail = std::collections::VecDeque::with_capacity(keep.min(1024));
+        while let Some(line) = stream.next().await {
+            let line = line.map_err(|e| anyhow::anyhow!("Could not read the logs: {e}"))?;
+            tail.push_back(line);
+            if tail.len() > keep {
+                tail.pop_front();
+            }
+        }
+        Ok(tail.into())
     }
 
     fn pin(&self, container: &ContainerPath) -> (Option<Pin>, Option<Pin>) {
@@ -419,6 +476,16 @@ pub(crate) async fn respond(
                 message: e.to_string(),
             },
         },
+        ControlRequest::Logs {
+            container,
+            replica,
+            lines,
+        } => match cluster.logs(&container, replica, lines).await {
+            Ok(lines) => ControlResponse::Logs { lines },
+            Err(e) => ControlResponse::Error {
+                message: format!("{e:#}"),
+            },
+        },
         ControlRequest::Pin { container } => {
             let (operator, compose) = cluster.pin(&container);
             ControlResponse::Pin { operator, compose }
@@ -549,6 +616,25 @@ pub async fn containers(
 ) -> anyhow::Result<Vec<ContainerEntry>> {
     match request(path, &ControlRequest::Containers { space }).await? {
         ControlResponse::Containers { containers } => Ok(containers),
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` for the last `lines` lines of a
+/// replica it runs (D8.9).
+pub async fn logs(
+    path: &Path,
+    container: ContainerPath,
+    replica: u32,
+    lines: u32,
+) -> anyhow::Result<Vec<String>> {
+    let request_ = ControlRequest::Logs {
+        container,
+        replica,
+        lines,
+    };
+    match request(path, &request_).await? {
+        ControlResponse::Logs { lines } => Ok(lines),
         response => unexpected(response),
     }
 }
@@ -787,6 +873,15 @@ pub(crate) mod tests {
             _container: &types::ContainerPath,
         ) -> (Option<types::Pin>, Option<types::Pin>) {
             (None, None)
+        }
+
+        async fn logs(
+            &self,
+            _container: &types::ContainerPath,
+            _replica: u32,
+            _lines: u32,
+        ) -> anyhow::Result<Vec<String>> {
+            anyhow::bail!("not in this test")
         }
     }
 

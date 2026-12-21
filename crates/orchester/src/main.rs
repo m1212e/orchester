@@ -343,7 +343,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Undeploy { undeploy_args } => undeploy::handle(undeploy_args, &config).await?,
         Commands::Redeploy { redeploy_args } => redeploy::handle(redeploy_args, &config).await?,
         Commands::Status => status::handle().await?,
-        Commands::Logs { logs_args } => logs::handle(logs_args)?,
+        Commands::Logs { logs_args } => logs::handle(logs_args, &config).await?,
         Commands::Pin { command } => pin::handle(command, &config).await?,
         Commands::Secrets { command } => secrets::handle(command)?,
         Commands::Keys { command } => keys::handle(command, &config).await?,

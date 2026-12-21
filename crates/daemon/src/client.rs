@@ -212,6 +212,11 @@ pub fn access(request: &ControlRequest) -> Access {
         | ControlRequest::NodeStatus
         | ControlRequest::Containers { .. }
         | ControlRequest::Pin { .. } => Access::AnySession,
+        // Container output can hold secrets.
+        ControlRequest::Logs { container, .. } => Access::Right {
+            right: "deploy",
+            space: Some(container.space.clone()),
+        },
         // The payload carries its own signature, checked as over SSH.
         ControlRequest::RemoveNode { .. }
         | ControlRequest::SubmitOperation { .. }
@@ -665,6 +670,14 @@ mod tests {
             right: "deploy",
             space: Some(space.clone()),
         };
+        assert_eq!(
+            access(&ControlRequest::Logs {
+                container: types::ContainerPath::new(space.clone(), "web"),
+                replica: 0,
+                lines: 100,
+            }),
+            needs_deploy
+        );
         let root = ROOT_KEY.public_key();
         let (key, token) = delegated(&ROOT_KEY, "right(\"pin\");\nall_spaces(true);");
         let holder = SessionHolder {

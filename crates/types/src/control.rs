@@ -68,6 +68,13 @@ pub enum ControlRequest {
     Containers { space: Option<SpacePath> },
     /// Asks how a container is pinned (D8.7).
     Pin { container: ContainerPath },
+    /// Asks for the last `lines` lines a replica this node runs wrote
+    /// (D8.9).
+    Logs {
+        container: ContainerPath,
+        replica: u32,
+        lines: u32,
+    },
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -125,6 +132,9 @@ pub enum ControlResponse {
     Pin {
         operator: Option<Pin>,
         compose: Option<Pin>,
+    },
+    Logs {
+        lines: Vec<String>,
     },
 }
 

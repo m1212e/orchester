@@ -27,6 +27,13 @@ pub(crate) trait NodeApi {
     /// The operator's pin of a container and the one in `compose.rhai`
     /// (D8.7).
     async fn pin(&self, container: ContainerPath) -> anyhow::Result<(Option<Pin>, Option<Pin>)>;
+    /// The last `lines` lines of a replica the node runs (D8.9).
+    async fn logs(
+        &self,
+        container: ContainerPath,
+        replica: u32,
+        lines: u32,
+    ) -> anyhow::Result<Vec<String>>;
 }
 
 /// The daemon on this machine, through its control socket.
@@ -67,6 +74,15 @@ impl NodeApi for ControlSocket {
 
     async fn pin(&self, container: ContainerPath) -> anyhow::Result<(Option<Pin>, Option<Pin>)> {
         control::pin(&self.0, container).await
+    }
+
+    async fn logs(
+        &self,
+        container: ContainerPath,
+        replica: u32,
+        lines: u32,
+    ) -> anyhow::Result<Vec<String>> {
+        control::logs(&self.0, container, replica, lines).await
     }
 }
 
@@ -152,6 +168,23 @@ impl NodeApi for IrohClient {
     async fn pin(&self, container: ContainerPath) -> anyhow::Result<(Option<Pin>, Option<Pin>)> {
         match self.request(&ControlRequest::Pin { container }).await? {
             ControlResponse::Pin { operator, compose } => Ok((operator, compose)),
+            response => unexpected(response),
+        }
+    }
+
+    async fn logs(
+        &self,
+        container: ContainerPath,
+        replica: u32,
+        lines: u32,
+    ) -> anyhow::Result<Vec<String>> {
+        let request = ControlRequest::Logs {
+            container,
+            replica,
+            lines,
+        };
+        match self.request(&request).await? {
+            ControlResponse::Logs { lines } => Ok(lines),
             response => unexpected(response),
         }
     }

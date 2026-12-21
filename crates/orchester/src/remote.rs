@@ -208,6 +208,21 @@ impl Remote {
         self.run(&format!("{} ps --local{ids}{space}", self.bin), None)
     }
 
+    /// Asks the remote node for the last lines of a replica it runs, as
+    /// text.
+    pub fn logs(
+        &self,
+        container: &types::ContainerPath,
+        replica: u32,
+        lines: u32,
+    ) -> anyhow::Result<String> {
+        let command = format!(
+            "{} logs --local {container} --replica {replica} --lines {lines}",
+            self.bin
+        );
+        self.run(&command, None)
+    }
+
     /// Asks the remote node how a container is pinned, as text.
     pub fn pin_show(&self, container: &types::ContainerPath) -> anyhow::Result<String> {
         self.run(&format!("{} pin show --local {container}", self.bin), None)

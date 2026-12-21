@@ -180,3 +180,21 @@ fn drain_moves_containers_off_a_node() {
         listed.success && !listed.stdout.contains("my-app")
     });
 }
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn logs_show_the_output_of_a_container() {
+    let cluster = deployed(
+        "logs",
+        2,
+        r#", command: ["busybox", "sh", "-c", "echo started; exec busybox httpd -f -p 8080"]"#,
+    );
+    eventually_within(PATIENCE, "ps shows my-app/web running", || {
+        running_on(&cluster).len() == 1
+    });
+
+    eventually_within(PATIENCE, "logs show `started`", || {
+        let logs = cluster.admin(&["logs", "my-app/web"]);
+        logs.success && logs.stdout.lines().any(|line| line == "started")
+    });
+}
