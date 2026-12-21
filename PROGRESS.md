@@ -488,3 +488,9 @@ delete earlier entries. Format:
 - Verified: `scripts/done-when D6.2 --skip-just`, `just check`, and the new e2e test.
 - Ruling (docs/questions.md Q52): `ip` commands with fixed argument lists, never a shell — rtnetlink cannot create the TUN device or a named namespace, and configuring inside a namespace needs `setns` threads — needs iproute2 on the node.
 - Ruling (docs/questions.md Q52): an `orch0` of another owner is made again, `ContainerNetwork` replaces an existing network of the container, `eth0` gets MTU 1280, `CreateTun` is sent again after a reclaim — the spec leaves these open — none.
+
+## 2026-12-21 18:30 UTC — D6.3 — done
+- New `daemon::net::forward`: `ALPN` (`orchester/net/0`, behind the membership gate), `PacketDevice` with `TunDevice` (`tun-rs`, attaches to `orch0` by name), pure `route` (`Local`, `Node`, `Drop`), `Forwarder` (reads the device, sends each packet with hop byte 0 as one datagram on a per-peer connection; drops and counts packets larger than `max_datagram_size`; accepts a datagram only with hop byte 0, a source in the sender's subnet and a destination in ours) and `NetProtocol`. `net::keep_claim` also publishes every member's subnet (`Node::subnets`); `net::start_forwarder` runs once `orch0` is up.
+- Tests: the three named `net::forward::tests` (two and more in-process endpoints with fake devices), red first with `--red` (`todo!` stubs).
+- Verified: `scripts/done-when D6.3` passes. The iroh path between real nodes is proven by D6.4's e2e test.
+- Ruling (docs/questions.md Q53): per-peer queues of 256 packets while a connection is dialled, no new dial for 1 s after a failure, each node dials its own connection; `bytes` as a direct dependency, `tun-rs` without default features — the spec says only "a cached connection" — packets are lost while a peer is unreachable, as on any IP path.

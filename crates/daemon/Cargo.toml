@@ -27,6 +27,8 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 sha2 = "0.10"
 curve25519-dalek = "5"
+tun-rs = { version = "2.8.21", default-features = false, features = ["async"] }
+bytes = "1"
 
 [features]
 # Test helpers for the `testkit` crate: signing with a key at hand.

@@ -1,6 +1,7 @@
 //! The container network (D6, §17): subnet claims, the helper's devices,
 //! the iroh path and space isolation.
 
+pub(crate) mod forward;
 pub(crate) mod host;
 pub(crate) mod subnets;
 
@@ -89,6 +90,7 @@ pub(crate) async fn keep_claim(
     registry: crate::node_registry::NodeRegistry,
     wg_public: [u8; 32],
     subnet: tokio::sync::watch::Sender<Option<[u8; 3]>>,
+    subnets: tokio::sync::watch::Sender<std::collections::BTreeMap<iroh::PublicKey, [u8; 3]>>,
 ) {
     use n0_future::StreamExt;
     let events = match registry.net_report_events().await {
@@ -101,7 +103,12 @@ pub(crate) async fn keep_claim(
     let mut events = std::pin::pin!(events);
     loop {
         match check_claim(&registry, wg_public).await {
-            Ok(owned) => {
+            Ok((owned, assigned)) => {
+                subnets.send_if_modified(|current| {
+                    let changed = *current != assigned;
+                    *current = assigned;
+                    changed
+                });
                 subnet.send_if_modified(|current| {
                     let changed = *current != owned;
                     if changed {
@@ -120,11 +127,15 @@ pub(crate) async fn keep_claim(
     }
 }
 
-/// One round of [`keep_claim`]: the subnet this node owns after it, if any.
+/// One round of [`keep_claim`]: the subnet this node owns after it, if
+/// any, and the subnets of all members.
 async fn check_claim(
     registry: &crate::node_registry::NodeRegistry,
     wg_public: [u8; 32],
-) -> anyhow::Result<Option<[u8; 3]>> {
+) -> anyhow::Result<(
+    Option<[u8; 3]>,
+    std::collections::BTreeMap<iroh::PublicKey, [u8; 3]>,
+)> {
     let own = registry.own_id()?;
     let members = crate::health::member_ids(registry).await?;
     let reports = registry.net_reports().await?;
@@ -143,17 +154,17 @@ async fn check_claim(
                 })
                 .await?;
         }
-        return Ok(Some(subnet));
+        return Ok((Some(subnet), assigned));
     }
     // A node that is not listed yet (before its first sync) waits, so it
     // does not claim against an empty view of the cluster.
     if !members.contains(&own) {
-        return Ok(None);
+        return Ok((None, assigned));
     }
     let taken = assigned.values().copied().collect();
     let Some(subnet) = subnets::next_claim(own, &taken) else {
         tracing::warn!("every subnet of the overlay is taken; this node gets no network");
-        return Ok(None);
+        return Ok((None, assigned));
     };
     if previous.is_some() {
         tracing::warn!(
@@ -174,5 +185,30 @@ async fn check_claim(
         })
         .await?;
     // It owns the subnet once the next round sees its claim win.
-    Ok(None)
+    Ok((None, assigned))
+}
+
+/// Starts the iroh path once `orch0` is up (D6.3): attaches to the device
+/// and forwards packets between it and the other members. Without `orch0`
+/// the forwarder does not start.
+pub(crate) async fn start_forwarder(
+    endpoint: iroh::Endpoint,
+    mut tun: tokio::sync::watch::Receiver<Option<Ipv4Addr>>,
+    subnets: tokio::sync::watch::Receiver<std::collections::BTreeMap<iroh::PublicKey, [u8; 3]>>,
+    protocol: forward::NetProtocol,
+) {
+    if tun.wait_for(Option::is_some).await.is_err() {
+        return;
+    }
+    let device = match forward::TunDevice::open() {
+        Ok(device) => device,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not open orch0; the iroh path does not run");
+            return;
+        }
+    };
+    let forwarder = forward::Forwarder::new(endpoint, Arc::new(device), subnets);
+    let _ = protocol.forwarder.set(forwarder.clone());
+    tracing::info!("forwarding overlay packets over iroh");
+    forwarder.run().await;
 }

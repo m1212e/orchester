@@ -214,6 +214,7 @@ async fn run_until_on(
     )));
     let (subnet_tx, subnet_rx) = tokio::sync::watch::channel(None);
     let (tun_tx, tun_rx) = tokio::sync::watch::channel(None);
+    let (subnets_tx, subnets_rx) = tokio::sync::watch::channel(Default::default());
     let node = Node {
         registry: node_registry.clone(),
         state,
@@ -224,6 +225,7 @@ async fn run_until_on(
         placements: placement::PlacementStore::new(node_registry.clone()),
         usage: Arc::default(),
         subnet: subnet_rx,
+        subnets: subnets_rx,
         net_host,
         tun: tun_rx,
     };
@@ -276,6 +278,7 @@ async fn run_until_on(
         registry_key.clone(),
     ));
 
+    let net_protocol = net::forward::NetProtocol::default();
     let router = Router::builder(endpoint.clone())
         .accept(
             join::ALPN,
@@ -297,6 +300,7 @@ async fn run_until_on(
         )
         .accept(client::ALPN, ClientProtocol::new(info, node.clone()))
         .accept(ALPN, PeerProtocol)
+        .accept(net::forward::ALPN, net_protocol.clone())
         .accept(BLOBS_ALPN, BlobsProtocol::new(&blobs, None))
         .accept(GOSSIP_ALPN, gossip)
         .accept(DOCS_ALPN, docs.clone())
@@ -309,9 +313,20 @@ async fn run_until_on(
     node_registry.start_sync(endpoint.id()).await?;
     // After the first sync, so a joining node claims against the subnets
     // the others claimed (D6.1).
-    tokio::spawn(net::keep_claim(node_registry.clone(), wg_public, subnet_tx));
+    tokio::spawn(net::keep_claim(
+        node_registry.clone(),
+        wg_public,
+        subnet_tx,
+        subnets_tx,
+    ));
     if let Some(host) = node.net_host.clone() {
         tokio::spawn(net::keep_tun(host, node.subnet.clone(), tun_tx));
+        tokio::spawn(net::start_forwarder(
+            endpoint.clone(),
+            node.tun.clone(),
+            node.subnets.clone(),
+            net_protocol.clone(),
+        ));
     }
     tokio::spawn(content::keep_registry_complete(
         node_registry.clone(),

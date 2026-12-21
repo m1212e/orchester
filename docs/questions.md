@@ -210,3 +210,9 @@ Format:
 - Options: (a) `ip` commands with fixed argument lists (`tokio::process::Command`, `ip` looked up only in `/usr/sbin`, `/sbin`, `/usr/bin`, `/bin`, never a shell); an `orch0` of another owner is deleted and made again; its addresses are replaced (a new claim); `ContainerNetwork` removes a container's old namespace and veth first; `eth0` gets MTU 1280 like `orch0`; the daemon sends `CreateTun` once it owns a subnet and again when it changes; daemons started with `run_until_with` (testkit) run without a network; (b) rtnetlink plus custom ioctls and `setns` threads. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q53 — D6.3 — Connections and queues of the iroh path
+- Context: D6.3 says packets go "on a cached connection" to the peer but not what happens to packets while that connection is being made or after it failed, whether both nodes share one connection, or which crate provides the `Bytes` that `send_datagram` takes.
+- Options: (a) each node dials its own connection to a peer when the first packet for it comes (packets wait in a queue of 256 per peer, more are dropped and counted); a failed dial (10 s timeout) is not tried again for 1 s, and packets meanwhile are dropped; incoming connections only receive; `bytes` 1 (already in the tree through iroh) is a direct dependency; `tun-rs` without its default `address-management` feature (the helper configures the device); non-IPv4 packets are dropped until D6.9; the protocol closes connections until the node's forwarder runs; (b) one shared connection per pair, or blocking on the dial. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

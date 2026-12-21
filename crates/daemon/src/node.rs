@@ -24,6 +24,9 @@ pub(crate) struct Node {
     pub(crate) usage: crate::health::SharedUsage,
     /// The overlay /24 this node owns, once it owns one (D6.1).
     pub(crate) subnet: tokio::sync::watch::Receiver<Option<[u8; 3]>>,
+    /// The subnets the members own (D6.1).
+    pub(crate) subnets:
+        tokio::sync::watch::Receiver<std::collections::BTreeMap<iroh::PublicKey, [u8; 3]>>,
     /// The helper's network requests; `None` runs without a network (D6.2).
     pub(crate) net_host: Option<Arc<dyn crate::net::host::NetHost>>,
     /// The node's overlay address while `orch0` has it (D6.2).
