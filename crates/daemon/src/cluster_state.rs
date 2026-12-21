@@ -265,12 +265,22 @@ impl ClusterState {
         Ok(())
     }
 
-    /// Verifies the signature (not the authorization), writes
+    /// Verifies the signature (not the authorization) and that a delegation
+    /// token has not expired at this node's clock, writes
     /// `ops/<hex hash>` as this node's author, and returns the hash.
     pub(crate) async fn submit(&self, operation: &SignedOperation) -> anyhow::Result<OpHash> {
         operation
             .verify()
             .map_err(|e| anyhow::anyhow!("The operation is not validly signed: {e:#}"))?;
+        // Expiry at the door (§7): the fold judges a token by the clock its
+        // signer set, so a backdated operation is refused here.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if state::auth::token_expired_at(operation, &self.inner.authority, now_ms) {
+            anyhow::bail!("The delegation token has expired");
+        }
         let bytes = operation.to_bytes();
         if bytes.len() as u64 > MAX_OPERATION_BYTES {
             anyhow::bail!("The operation is larger than 1 MiB");

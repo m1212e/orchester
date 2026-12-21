@@ -170,3 +170,13 @@ delete earlier entries. Format:
 - Ruling: the anchor is picked among the first operation of each `seq` only — a `Deploy` that lost its `seq` never applied (Q25) — none if Felix agrees.
 - Ruling: retention and the fold share one pass of the one-operation checks (`fold::candidates`), and `always_kept`/`anchor_of` are exhaustive matches without `_` — as Part III asks — none.
 - Ruling: added docs/questions.md Q24 for the D3.3 signature changes logged there.
+
+## 2026-12-21 12:43 UTC — D4.1 — done
+- Set D4.1 from `blocked` to `todo` (S1 findings checked: works as specified; Felix asked for the whole app on this branch), then did it.
+- `state` depends on `biscuit-auth = "=7.0.0"` (the version S1 used). `state::auth`: `authorize` (root key without token, else the Biscuit token rooted in the root key's Ed25519 key, one authorizer run per touched space with `time` = the operation's clock), `right_of`, `touched_spaces`, `needs_host_access`, `token_expired_at`, `key_text` (OpenSSH without comment), `biscuit_root_key`, `datalog_date`, `RIGHTS`. `ClusterState::submit` refuses "The delegation token has expired" at the node's wall clock.
+- Tests: the nine named tests, red first with `--red` (with `authorize` refusing every token and `token_expired_at` always false).
+- Verified: `scripts/done-when D4.1` passes.
+- Ruling: the host-access check is `check if needs("host-access"), right("host-access")`, added only when the operation needs host access — the spec's `check all needs($r), right($r)` fails whenever nothing is needed (docs/questions.md Q26) — none if Felix agrees.
+- Ruling: authorizer runs keep biscuit-auth's default limits but `max_time` = 1 s — the default is 1 ms, which the spec calls flaky, and time limits make the fold node-dependent (Q27) — a pathological token takes up to 1 s per run.
+- Ruling: a non-root signer without a token keeps D3's reason "not signed by the root key"; a token that does not verify gives "the delegation token is not signed by the root key"; a failed check gives "the delegation token does not allow this: <rule>" — as the spec words them — none.
+- Ruling: `token_expired_at` counts a failed check whose rule mentions `time(` as expiry, and is false for tokens that do not verify (the fold refuses those anyway) — "reports only whether an expiry check fails" — an attenuation check on `time` that is not an expiry also counts.

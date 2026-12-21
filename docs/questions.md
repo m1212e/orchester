@@ -49,3 +49,15 @@ Format:
 - Options: (a) the test checks that a deleted object's tombstone and the versions before it are kept a year of cluster time later (valid root-signed operations never expire) and that a replayed old deploy cannot bring it back; the anchor is chosen among the first operations of each `seq` only; (b) leave "root statements" to D4. I'd pick (a), and let D4 extend the test with `RegisterKey`/`RevokeKey`.
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q26 — D4.1 — `check all needs($r), right($r)` does not express "every need is granted"
+- Context: D4's authorizer has `check all needs($r), right($r);`. In biscuit-auth 7.0.0 a `check all` with no matching facts fails, so every operation without a need (any plain deploy) was refused; and with a need that is not granted, `needs($r), right($r)` has no match either.
+- Options: (a) add `needs("host-access")` and `check if needs("host-access"), right("host-access");` only when the operation needs host access (one such check per need); (b) keep the spec's Datalog, which refuses every delegated operation. I'd pick (a): same meaning as intended, and it is what the named tests ask.
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)
+
+## Q27 — D4.1 — biscuit-auth's default time limit is 1 ms
+- Context: D4.1 step 4 says to use biscuit-auth's default `AuthorizerLimits` and not shrink them, "a 1 ms time limit makes tests flaky". The default in 7.0.0 is exactly 1 ms (`RunLimits::max_time`), and a time limit makes the fold depend on how busy a node is, so two nodes could disagree on an operation.
+- Options: (a) keep the default fact, iteration and step limits (deterministic) and raise `max_time` to 1 s, as a guard that should never fire; (b) the plain defaults. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

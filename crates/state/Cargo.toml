@@ -12,6 +12,7 @@ blake3        = "1"
 ssh-key       = { workspace = true, features = ["crypto", "serde"] }
 types         = { path = "../types" }
 data-encoding = "2"
+biscuit-auth = "=7.0.0"
 
 [features]
 # Signing with a private key at hand, for the tests of other crates.

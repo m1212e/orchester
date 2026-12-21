@@ -286,8 +286,7 @@ done_when = [
     "cargo test -p state auth::tests::a_backdated_operation_with_an_expired_token_is_refused_at_the_door",
     "just check",
 ]
-status = "blocked"
-blocked_by = "Needs the S1 findings and a supervised check of the D4 spec"
+status = "done"
 
 [[task]]
 id = "D4.2"

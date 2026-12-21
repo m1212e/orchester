@@ -1,9 +1,17 @@
-//! Who may sign what. D3: only the root key, without a token.
+//! Who may sign what (orchester.md §7, D4): the root key without a token, or
+//! a delegated key whose Biscuit token, minted by the root key, grants the
+//! right the operation needs for every space it touches.
 
+use biscuit_auth::builder::{Algorithm, Term, fact, string};
+use biscuit_auth::error::{FailedCheck, Logic, Token};
+use biscuit_auth::{AuthorizerBuilder, AuthorizerLimits, Biscuit};
 use serde::{Deserialize, Serialize};
 use ssh_key::PublicKey;
+use ssh_key::public::KeyData;
+use std::time::Duration;
+use types::SpacePath;
 
-use crate::Operation;
+use crate::{Hlc, Operation, SignedOperation};
 
 /// What a node trusts when it folds operations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -11,16 +19,502 @@ pub struct Authority {
     pub root_key: PublicKey,
 }
 
-/// Whether `signer`, holding `token`, may make `operation`.
+/// The rights a delegation token can grant (Q7).
+pub const RIGHTS: &[&str] = &[
+    "deploy",
+    "host-access",
+    "secrets",
+    "pin",
+    "nodes",
+    "join",
+    "remove-node",
+    "cluster-config",
+    "upgrade",
+];
+
+/// A public key as the Datalog of a token names it: OpenSSH format without
+/// the comment.
+pub fn key_text(key: &PublicKey) -> String {
+    PublicKey::from(key.key_data().clone())
+        .to_openssh()
+        .expect("a public key encodes in OpenSSH format")
+}
+
+/// The Biscuit root key of an SSH root key: its Ed25519 public key. Only
+/// `ssh-ed25519` keys can sign Biscuit root blocks (S1).
+pub fn biscuit_root_key(key: &PublicKey) -> Option<biscuit_auth::PublicKey> {
+    match key.key_data() {
+        KeyData::Ed25519(key) => {
+            biscuit_auth::PublicKey::from_bytes(&key.0, Algorithm::Ed25519).ok()
+        }
+        _ => None,
+    }
+}
+
+/// A date in Datalog (RFC 3339), from seconds since the Unix epoch.
+pub fn datalog_date(seconds: u64) -> String {
+    Term::Date(seconds).to_string()
+}
+
+/// The right an operation needs.
+pub fn right_of(operation: &Operation) -> &'static str {
+    // No `_` arm: a new variant must name its right.
+    match operation {
+        Operation::Deploy { .. } | Operation::Undeploy { .. } | Operation::Redeploy { .. } => {
+            "deploy"
+        }
+    }
+}
+
+/// The spaces an operation touches. A deploy replaces its whole root, so it
+/// touches the root and every space it puts a container in.
+pub fn touched_spaces(operation: &Operation) -> Vec<SpacePath> {
+    match operation {
+        Operation::Deploy {
+            root, containers, ..
+        } => {
+            let mut spaces = vec![root.clone()];
+            for container in containers {
+                if !spaces.contains(&container.space) {
+                    spaces.push(container.space.clone());
+                }
+            }
+            spaces
+        }
+        Operation::Undeploy { root, .. } | Operation::Redeploy { root, .. } => vec![root.clone()],
+    }
+}
+
+/// Whether an operation needs the `host-access` right on top of its own
+/// (§7): host ports, exposed ports and proxy backends.
+pub fn needs_host_access(operation: &Operation) -> bool {
+    match operation {
+        Operation::Deploy { containers, .. } => containers.iter().any(|container| {
+            container.spec.backend.is_some()
+                || container
+                    .spec
+                    .ports
+                    .iter()
+                    .any(|port| port.host.is_some() || port.expose)
+        }),
+        Operation::Undeploy { .. } | Operation::Redeploy { .. } => false,
+    }
+}
+
+/// The limits of one authorizer run: `biscuit-auth`'s defaults, except the
+/// time limit, raised from 1 ms so a busy node does not judge a token
+/// differently from the others. The step, fact and iteration limits bound
+/// the work deterministically.
+fn limits() -> AuthorizerLimits {
+    AuthorizerLimits {
+        max_time: Duration::from_secs(1),
+        ..AuthorizerLimits::default()
+    }
+}
+
+/// Whether `signer`, holding `token`, may make `operation` at `clock`.
 pub(crate) fn authorize(
     signer: &PublicKey,
     token: &[u8],
-    _operation: &Operation,
+    operation: &Operation,
+    clock: Hlc,
     authority: &Authority,
 ) -> Result<(), String> {
-    if signer.key_data() == authority.root_key.key_data() && token.is_empty() {
-        Ok(())
+    if token.is_empty() {
+        return if signer.key_data() == authority.root_key.key_data() {
+            Ok(())
+        } else {
+            Err("not signed by the root key".to_owned())
+        };
+    }
+    let biscuit = parse(token, authority)?;
+    let failed = run(&biscuit, signer, operation, clock.wall_ms / 1000)?;
+    match failed.first() {
+        None => Ok(()),
+        Some(check) => Err(format!("the delegation token does not allow this: {check}")),
+    }
+}
+
+fn parse(token: &[u8], authority: &Authority) -> Result<Biscuit, String> {
+    const NOT_ROOT: &str = "the delegation token is not signed by the root key";
+    let root = biscuit_root_key(&authority.root_key).ok_or(NOT_ROOT)?;
+    Biscuit::from(token, root).map_err(|_| NOT_ROOT.to_owned())
+}
+
+/// Runs the authorizer once per touched space (once without a `space` fact
+/// for an operation that touches none) with `time(seconds)`. Returns the
+/// rules of the checks that failed, in order; an error if the token cannot
+/// be evaluated at all.
+fn run(
+    biscuit: &Biscuit,
+    signer: &PublicKey,
+    operation: &Operation,
+    seconds: u64,
+) -> Result<Vec<String>, String> {
+    let spaces = touched_spaces(operation);
+    let runs: Vec<Option<&SpacePath>> = if spaces.is_empty() {
+        vec![None]
     } else {
-        Err("not signed by the root key".to_owned())
+        spaces.iter().map(Some).collect()
+    };
+    let mut failed = Vec::new();
+    for space in runs {
+        failed.extend(run_once(biscuit, signer, operation, space, seconds)?);
+    }
+    Ok(failed)
+}
+
+fn run_once(
+    biscuit: &Biscuit,
+    signer: &PublicKey,
+    operation: &Operation,
+    space: Option<&SpacePath>,
+    seconds: u64,
+) -> Result<Vec<String>, String> {
+    let error = |e: Token| format!("the delegation token cannot be checked: {e}");
+    let mut builder = AuthorizerBuilder::new()
+        .set_limits(limits())
+        .fact(fact("operation", &[string(right_of(operation))]))
+        .and_then(|b| b.fact(fact("signer", &[string(&key_text(signer))])))
+        .and_then(|b| b.fact(fact("time", &[Term::Date(seconds)])))
+        .map_err(error)?;
+    let mut code = String::from(
+        "check if signer($k), holder($k);\n\
+         check if operation($r), right($r);\n",
+    );
+    // One check per need: biscuit's `check all needs($r), right($r)` fails
+    // when nothing is needed, and passes when a need is not granted.
+    if needs_host_access(operation) {
+        builder = builder
+            .fact(fact("needs", &[string("host-access")]))
+            .map_err(error)?;
+        code.push_str("check if needs(\"host-access\"), right(\"host-access\");\n");
+    }
+    match space {
+        Some(space) => {
+            builder = builder
+                .fact(fact("space", &[string(space.as_str())]))
+                .map_err(error)?;
+            code.push_str(
+                "check if space($s), space_prefix($p), $s == $p || $s.starts_with($p + \"/\") \
+                 or all_spaces(true);\n",
+            );
+        }
+        None => code.push_str("check if all_spaces(true);\n"),
+    }
+    code.push_str("allow if true;\n");
+    let mut authorizer = builder
+        .code(code)
+        .and_then(|b| b.build(biscuit))
+        .map_err(error)?;
+    match authorizer.authorize() {
+        Ok(_) => Ok(vec![]),
+        Err(Token::FailedLogic(
+            Logic::Unauthorized { checks, .. } | Logic::NoMatchingPolicy { checks },
+        )) => Ok(checks.iter().map(rule_of).collect()),
+        Err(e) => Err(error(e)),
+    }
+}
+
+fn rule_of(check: &FailedCheck) -> String {
+    match check {
+        FailedCheck::Block(check) => check.rule.clone(),
+        FailedCheck::Authorizer(check) => check.rule.clone(),
+    }
+}
+
+/// Whether the operation's token has expired at the node's wall clock
+/// `now_ms` (§7, "expiry at the door"): its checks run with `time(now)`
+/// instead of the operation's clock, and only a failed check on `time`
+/// counts. The fold never calls it: it judges by the operation's clock.
+pub fn token_expired_at(operation: &SignedOperation, root: &Authority, now_ms: u64) -> bool {
+    if operation.token.is_empty() {
+        return false;
+    }
+    let Ok((signer, payload)) = operation.verify() else {
+        return false;
+    };
+    let Ok(biscuit) = parse(&operation.token, root) else {
+        return false;
+    };
+    match run(&biscuit, &signer, &payload, now_ms / 1000) {
+        Ok(failed) => failed.iter().any(|rule| rule.contains("time(")),
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::fold::tests::{Signer, container, root};
+    use crate::{Hlc, sign_with};
+    use biscuit_auth::BlockBuilder;
+    use ssh_key::PrivateKey;
+    use types::Port;
+
+    /// A Biscuit private key from the test root key's Ed25519 private bytes.
+    pub(crate) fn biscuit_key(root: &PrivateKey) -> biscuit_auth::PrivateKey {
+        let keypair = root.key_data().ed25519().expect("an Ed25519 test key");
+        biscuit_auth::PrivateKey::from_bytes(&keypair.private.to_bytes(), Algorithm::Ed25519)
+            .unwrap()
+    }
+
+    /// A token for `holder`, minted by `root`, with `facts` and `checks` in
+    /// its root block.
+    pub(crate) fn mint(root: &PrivateKey, holder: &PrivateKey, block: &str) -> Vec<u8> {
+        let source = format!("holder(\"{}\");\n{block}", key_text(holder.public_key()));
+        Biscuit::builder()
+            .code(source)
+            .unwrap()
+            .build(&biscuit_key(root))
+            .unwrap()
+            .to_vec()
+            .unwrap()
+    }
+
+    pub(crate) fn clock(wall_ms: u64) -> Hlc {
+        Hlc {
+            wall_ms,
+            logical: 0,
+        }
+    }
+
+    fn deploy_of(name: &str, spaces: &[&str]) -> Operation {
+        Operation::Deploy {
+            root: root(name),
+            containers: spaces
+                .iter()
+                .enumerate()
+                .map(|(i, space)| container(space, &format!("c{i}")))
+                .collect(),
+            seq: 1,
+        }
+    }
+
+    fn check(
+        signer: &PrivateKey,
+        token: &[u8],
+        operation: &Operation,
+        root: &Signer,
+    ) -> Result<(), String> {
+        check_at(signer, token, operation, root, 1_000_000)
+    }
+
+    fn check_at(
+        signer: &PrivateKey,
+        token: &[u8],
+        operation: &Operation,
+        root: &Signer,
+        wall_ms: u64,
+    ) -> Result<(), String> {
+        authorize(
+            signer.public_key(),
+            token,
+            operation,
+            clock(wall_ms),
+            &root.authority(),
+        )
+    }
+
+    fn refused_because(result: Result<(), String>, rule: &str) {
+        let error = result.expect_err("refused");
+        assert!(
+            error.starts_with("the delegation token does not allow this: ") && error.contains(rule),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_delegated_key_may_deploy_within_its_space() {
+        let root = Signer::new();
+        let k = Signer::new().key;
+        let token = mint(
+            &root.key,
+            &k,
+            "right(\"deploy\");\nspace_prefix(\"my-app\");",
+        );
+
+        let operation = deploy_of("my-app", &["my-app", "my-app/api"]);
+
+        assert_eq!(check(&k, &token, &operation, &root), Ok(()));
+        assert_eq!(
+            touched_spaces(&operation),
+            vec![root_space("my-app"), root_space("my-app/api")]
+        );
+    }
+
+    fn root_space(text: &str) -> SpacePath {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn a_prefix_does_not_match_a_longer_segment() {
+        let root = Signer::new();
+        let k = Signer::new().key;
+        let token = mint(
+            &root.key,
+            &k,
+            "right(\"deploy\");\nspace_prefix(\"my-app\");",
+        );
+
+        refused_because(
+            check(&k, &token, &deploy_of("my-app2", &["my-app2"]), &root),
+            "space_prefix",
+        );
+        assert_eq!(
+            check(&k, &token, &deploy_of("my-app", &["my-app"]), &root),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn an_attenuated_token_is_narrower() {
+        let root = Signer::new();
+        let k = Signer::new().key;
+        let token = mint(
+            &root.key,
+            &k,
+            "right(\"deploy\");\nspace_prefix(\"my-app\");",
+        );
+        let attenuated = Biscuit::from(&token, biscuit_root_key(root.key.public_key()).unwrap())
+            .unwrap()
+            .append(
+                BlockBuilder::new()
+                    .code("check if space($s), $s.starts_with(\"my-app/api\");")
+                    .unwrap(),
+            )
+            .unwrap()
+            .to_vec()
+            .unwrap();
+
+        let operation = deploy_of("my-app", &["my-app/api"]);
+        assert_eq!(check(&k, &token, &operation, &root), Ok(()));
+        refused_because(
+            check(&k, &attenuated, &operation, &root),
+            "$s.starts_with(\"my-app/api\")",
+        );
+    }
+
+    #[test]
+    fn host_ports_need_the_host_access_right() {
+        let root = Signer::new();
+        let k = Signer::new().key;
+        let mut web = container("my-app", "web");
+        web.spec.ports.push(Port {
+            container: 80,
+            host: Some(80),
+            expose: false,
+        });
+        let operation = Operation::Deploy {
+            root: root_space("my-app"),
+            containers: vec![web],
+            seq: 1,
+        };
+        assert!(needs_host_access(&operation));
+        assert!(!needs_host_access(&deploy_of("my-app", &["my-app"])));
+
+        let token = mint(
+            &root.key,
+            &k,
+            "right(\"deploy\");\nspace_prefix(\"my-app\");",
+        );
+        refused_because(check(&k, &token, &operation, &root), "needs");
+
+        let token = mint(
+            &root.key,
+            &k,
+            "right(\"deploy\");\nright(\"host-access\");\nspace_prefix(\"my-app\");",
+        );
+        assert_eq!(check(&k, &token, &operation, &root), Ok(()));
+    }
+
+    /// A token for `deploy` in `my-app` that expires at `expiry_s`.
+    fn expiring(root: &Signer, k: &PrivateKey, expiry_s: u64) -> Vec<u8> {
+        mint(
+            &root.key,
+            k,
+            &format!(
+                "right(\"deploy\");\nspace_prefix(\"my-app\");\ncheck if time($t), $t <= {};",
+                datalog_date(expiry_s)
+            ),
+        )
+    }
+
+    #[test]
+    fn expiry_is_judged_by_the_operation_clock() {
+        let root = Signer::new();
+        let k = Signer::new().key;
+        // T lies far in the past and far in the future of any test run.
+        for t_s in [1_000_000_u64, 4_000_000_000] {
+            let token = expiring(&root, &k, t_s);
+            let operation = deploy_of("my-app", &["my-app"]);
+
+            assert_eq!(
+                check_at(&k, &token, &operation, &root, (t_s - 1) * 1000),
+                Ok(())
+            );
+            refused_because(
+                check_at(&k, &token, &operation, &root, (t_s + 1) * 1000),
+                "time($t)",
+            );
+        }
+    }
+
+    #[test]
+    fn an_operation_signed_by_another_key_than_the_holder_is_refused() {
+        let root = Signer::new();
+        let k = Signer::new().key;
+        let thief = Signer::new().key;
+        let token = mint(
+            &root.key,
+            &k,
+            "right(\"deploy\");\nspace_prefix(\"my-app\");",
+        );
+        let operation = deploy_of("my-app", &["my-app"]);
+
+        refused_because(check(&thief, &token, &operation, &root), "holder($k)");
+        assert_eq!(check(&k, &token, &operation, &root), Ok(()));
+    }
+
+    #[test]
+    fn a_token_from_another_root_key_is_refused() {
+        let root = Signer::new();
+        let other_root = Signer::new();
+        let k = Signer::new().key;
+        let token = mint(
+            &other_root.key,
+            &k,
+            "right(\"deploy\");\nspace_prefix(\"my-app\");",
+        );
+
+        assert_eq!(
+            check(&k, &token, &deploy_of("my-app", &["my-app"]), &root),
+            Err("the delegation token is not signed by the root key".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_backdated_operation_with_an_expired_token_is_refused_at_the_door() {
+        let root = Signer::new();
+        let k = Signer::new().key;
+        let t_s = 2_000_000_000;
+        let token = expiring(&root, &k, t_s);
+        let operation = sign_with(
+            &k,
+            &deploy_of("my-app", &["my-app"]),
+            token,
+            clock((t_s - 1) * 1000),
+        );
+
+        assert!(token_expired_at(
+            &operation,
+            &root.authority(),
+            (t_s + 1) * 1000
+        ));
+        assert!(!token_expired_at(
+            &operation,
+            &root.authority(),
+            (t_s - 2) * 1000
+        ));
     }
 }

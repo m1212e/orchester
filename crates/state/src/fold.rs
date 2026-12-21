@@ -67,7 +67,7 @@ pub(crate) fn check<'a>(
         return Err("stored under another hash".to_owned());
     }
     let (signer, operation) = signed.verify().map_err(|e| format!("{e:#}"))?;
-    authorize(&signer, &signed.token, &operation, authority)?;
+    authorize(&signer, &signed.token, &operation, signed.clock, authority)?;
     validate(&operation)?;
     Ok(Candidate {
         hash: *key,
@@ -412,6 +412,37 @@ pub(crate) mod tests {
             }
         );
         assert!(snapshot.deployments.is_empty());
+    }
+
+    #[test]
+    fn a_delegated_deploy_is_applied_and_a_foreign_one_is_invalid() {
+        use crate::auth::tests::{clock, mint};
+        let root_signer = Signer::new();
+        let k = Signer::new().key;
+        let token = mint(
+            &root_signer.key,
+            &k,
+            "right(\"deploy\");\nspace_prefix(\"a\");",
+        );
+        let foreign_token = mint(
+            &Signer::new().key,
+            &k,
+            "right(\"deploy\");\nspace_prefix(\"b\");",
+        );
+        let delegated = sign_with(&k, &deploy("a", "a:1", 1), token, clock(1));
+        let foreign = sign_with(&k, &deploy("b", "b:1", 1), foreign_token, clock(2));
+
+        let snapshot = fold(&set(&[&delegated, &foreign]), &root_signer.authority());
+
+        assert_eq!(snapshot.outcomes[&delegated.hash()], Outcome::Applied);
+        assert_eq!(image(&snapshot, "a").as_deref(), Some("a:1"));
+        assert_eq!(
+            snapshot.outcomes[&foreign.hash()],
+            Outcome::Invalid {
+                reason: "the delegation token is not signed by the root key".to_owned()
+            }
+        );
+        assert!(!snapshot.deployments.contains_key(&root("b")));
     }
 
     #[test]
