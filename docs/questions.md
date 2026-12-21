@@ -162,3 +162,15 @@ Format:
 - Options: (a) `ContainerId` reads `<space>/<name>/<replica>` (`ContainerId::of`, `RunSpec::container_id`); `create_container` returns `()` and refuses an id that is not its spec's; `HelperRuntime` parses the id for every other call (an id that does not parse is `ContainerNotFound`); `stop_container` waits 10 s; a missing helper is `RuntimeError::Unavailable`, the helper's `Error` is `RuntimeError::Other`; `types` re-exports `futures_core::future::BoxFuture`; `Node` gets a hand-written `Debug` that leaves the runtime out; (b) other formats or a timeout parameter. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q45 — D8.4 — Containers no longer deployed, sticky placements on dead nodes, and how often owners plan
+- Context: D8.4 says what `plan` writes for deployed containers but not what happens to the placements of a container that was undeployed or dropped from its deployment, whether a sticky (`Pin::Auto`) placement on a `Dead` node moves before D9.4, or how "runs when … change (debounced to once per second)" is detected.
+- Options: (a) the owner unplaces (`fencing + 1`) placements of containers that are no longer deployed, but only if the snapshot holds their deployment root, live or tombstoned (a node that has not synced a deployment never unplaces it); a sticky placement on a `Dead` member stays (Q11), other `Dead` placements move until D9.4 takes over; a replica with no eligible node is written unplaced once, not again while it stays unplaced; members without a reported capacity count with zero free resources; the loop plans every second (capacity changes with each heartbeat anyway, and `plan` writes nothing while nothing changes); (b) leave stale placements, move sticky ones too, or watch each input. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)
+
+## Q46 — D8.5 — Deleting containers, the start retry, and where node reports live
+- Context: D8.5's actions "stop, delete", but `ContainerRuntime` had no delete; the spec names no retry policy for a replica that fails to start, and does not say whether replicas at or above `replicas` count as desired before the owner unplaces them.
+- Options: (a) `ContainerRuntime::delete_container` (missing containers are no error) next to `list_containers`; a failed start deletes what was made, reports the replica `Failed` with the error as `message` (fencing 0) and tries again after 10 s; only replicas below the deployment's `replicas` are desired; `NodeContainers`/`ContainerReport` live in `daemon::node_registry` (`report_containers`, `container_reports`, author- and member-checked like `names/`); the reconciler rounds every second and also the owner's; (b) stop without deleting, retry each second, follow placements only. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

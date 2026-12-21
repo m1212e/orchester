@@ -415,7 +415,7 @@ delete earlier entries. Format:
 - `scheduler::run`, spawned in `run_until` after the state is folded: plans every second from the snapshot, `PlacementStore::all`, the tracker's liveness and capacity (this node: `Node::own_capacity`) and writes the result. `Node` gains `placements: PlacementStore`.
 - Tests: the six named `scheduler::owner::tests`, red first with `--red` (`todo!` stub).
 - Verified: `scripts/done-when D8.4` passes.
-- Ruling: the loop plans every second instead of watching each input — capacity changes with every heartbeat anyway, and `plan` writes nothing while nothing changes — one registry read per second.
+- Ruling (docs/questions.md Q45): the loop plans every second instead of watching each input — capacity changes with every heartbeat anyway, and `plan` writes nothing while nothing changes — one registry read per second.
 - Ruling: a replica that finds no node is written unplaced once (`fencing + 1`), not again while it stays unplaced — "the rest stay unplaced" — none.
 - Ruling: placements of containers no longer deployed are unplaced by their owner, but only when the snapshot knows their deployment root (live or tombstoned) — a node that has not synced a deployment must not unplace it — stale placements under unknown roots stay.
 - Ruling: a sticky (`Pin::Auto`) placement on a `Dead` member stays (Q11: it waits through a node failure); other `Dead` placements move as if the node were no member until D9.4 — none.
@@ -427,7 +427,7 @@ delete earlier entries. Format:
 - Heartbeat capacity: `health::Usage` (sum of running replicas' `cpu_millicores`, their number), shared as `Node::usage`; `capacity_with` subtracts it from CPUs × 1000; memory stays `MemAvailable`.
 - Tests: the three named `reconciler::tests` and testkit `scheduler::a_deployed_container_starts_on_two_nodes`, red first with `--red` (`actions` a `todo!`, no reconciling task); plus `a_running_replica_is_read_back_from_its_labels`, helper id/protocol round trips extended. `helper_runtime_translates_calls` and the mock test only gained the new `labels` field in their fixtures.
 - Verified: `scripts/done-when D8.5` passes; testkit `cluster::nodes_see_each_other` failed twice in `just check` runs before (known flaky; see the FIX entry below).
-- Ruling: `ContainerRuntime::delete_container` added next to `list_containers` — the spec's actions delete, and the trait had no delete — none.
+- Ruling (docs/questions.md Q46): `ContainerRuntime::delete_container` added next to `list_containers` — the spec's actions delete, and the trait had no delete — none.
 - Ruling: only replicas below the deployment's `replicas` are desired, even before the owner unplaces the rest — none.
 - Ruling: a replica that fails to start is deleted, reported `Failed` with the error as `message` (fencing 0), and tried again after 10 s — the spec names no retry policy — a broken image is pulled every 10 s.
 - Ruling: `NodeContainers`/`ContainerReport` live in `daemon::node_registry` like `NodeName` — D8.6 joins them into `types::ContainerEntry` — none.
