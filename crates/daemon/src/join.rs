@@ -192,7 +192,10 @@ pub async fn join_cluster(
     // is the cluster to join. Check it before trusting any node with it.
     let root_key = token.signer()?;
     anyhow::ensure!(
-        root_key.algorithm() == ssh_key::Algorithm::Ed25519,
+        matches!(
+            root_key.algorithm(),
+            ssh_key::Algorithm::Ed25519 | ssh_key::Algorithm::SkEd25519
+        ),
         "The join token is not valid: the root key is not an Ed25519 key"
     );
     let cluster_id = token

@@ -284,7 +284,7 @@ fn init_refuses_a_root_key_that_is_not_ed25519() {
         .expect_failure();
 
     assert!(
-        error.contains("Only Ed25519 keys can be the root key"),
+        error.contains("Only Ed25519 keys (ssh-ed25519 or sk-ssh-ed25519) can be the root key"),
         "{error}"
     );
     assert_eq!(cluster.cluster_id(1), None);

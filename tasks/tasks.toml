@@ -32,7 +32,7 @@ done_when = [
 keeps_passing = [
     "cargo test -p daemon signed::tests::verify_accepts_an_sk_ed25519_signature",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "R2"

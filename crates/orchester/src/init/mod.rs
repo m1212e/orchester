@@ -185,28 +185,30 @@ fn agent_keys() -> anyhow::Result<Vec<PublicKey>> {
     only_ed25519(keys)
 }
 
-/// The root key must be Ed25519, like the node keys and the iroh documents
-/// it signs for.
+/// Whether a key can be the root key: Ed25519, like the node keys and the
+/// iroh documents it signs for, kept in a file or on a FIDO hardware key.
+fn is_ed25519(key: &PublicKey) -> bool {
+    matches!(key.algorithm(), Algorithm::Ed25519 | Algorithm::SkEd25519)
+}
+
+/// The root key must be Ed25519 (`ssh-ed25519` or `sk-ssh-ed25519`).
 fn ensure_ed25519(key: PublicKey) -> anyhow::Result<PublicKey> {
-    if key.algorithm() != Algorithm::Ed25519 {
+    if !is_ed25519(&key) {
         anyhow::bail!(
-            "Only Ed25519 keys can be the root key, but this is a {} key. Create one with `ssh-keygen -t ed25519`.",
+            "Only Ed25519 keys (ssh-ed25519 or sk-ssh-ed25519) can be the root key, but this is a {} key. Create one with `ssh-keygen -t ed25519`.",
             key.algorithm()
         );
     }
     Ok(key)
 }
 
-/// Keeps the Ed25519 keys, and fails if there are none.
+/// Keeps the Ed25519 keys (plain or FIDO), and fails if there are none.
 fn only_ed25519(keys: Vec<PublicKey>) -> anyhow::Result<Vec<PublicKey>> {
     let found = keys.len();
-    let keys: Vec<PublicKey> = keys
-        .into_iter()
-        .filter(|key| key.algorithm() == Algorithm::Ed25519)
-        .collect();
+    let keys: Vec<PublicKey> = keys.into_iter().filter(is_ed25519).collect();
     if keys.is_empty() {
         anyhow::bail!(
-            "Only Ed25519 keys can be the root key, and none of the {found} keys in the SSH agent is one. Create one with `ssh-keygen -t ed25519` and add it with `ssh-add`."
+            "Only Ed25519 keys (ssh-ed25519 or sk-ssh-ed25519) can be the root key, and none of the {found} keys in the SSH agent is one. Create one with `ssh-keygen -t ed25519` and add it with `ssh-add`."
         );
     }
     Ok(keys)
@@ -254,7 +256,7 @@ fn describe_key(key: &PublicKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::{describe_key, ensure_ed25519, only_ed25519};
-    use ssh_key::public::{Ed25519PublicKey, KeyData, RsaPublicKey};
+    use ssh_key::public::{Ed25519PublicKey, KeyData, RsaPublicKey, SkEd25519};
     use ssh_key::{Mpint, PublicKey};
 
     fn test_key(byte: u8, comment: &str) -> PublicKey {
@@ -302,5 +304,24 @@ mod tests {
 
         assert_eq!(keys, [test_key(1, "a")]);
         assert!(only_ed25519(vec![rsa_key()]).is_err());
+    }
+
+    fn sk_key(byte: u8) -> PublicKey {
+        PublicKey::new(
+            KeyData::SkEd25519(SkEd25519::new(Ed25519PublicKey([byte; 32]), "ssh:")),
+            "",
+        )
+    }
+
+    #[test]
+    fn ensure_ed25519_accepts_an_sk_ed25519_key() {
+        assert_eq!(ensure_ed25519(sk_key(1)).unwrap(), sk_key(1));
+    }
+
+    #[test]
+    fn only_ed25519_keeps_sk_ed25519_keys() {
+        let keys = only_ed25519(vec![rsa_key(), test_key(1, "a"), sk_key(2)]).unwrap();
+
+        assert_eq!(keys, [test_key(1, "a"), sk_key(2)]);
     }
 }

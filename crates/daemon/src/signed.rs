@@ -182,6 +182,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn verify_accepts_an_sk_ed25519_signature() {
+        use ed25519_dalek::Signer;
+        use sha2::{Digest, Sha256};
+        use ssh_key::public::{Ed25519PublicKey, KeyData, SkEd25519};
+        use ssh_key::{Algorithm, Signature};
+
+        // A FIDO authenticator holding this key, registered for "ssh:".
+        let authenticator = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let application = "ssh:";
+        let key = KeyData::SkEd25519(SkEd25519::new(
+            Ed25519PublicKey(authenticator.verifying_key().to_bytes()),
+            application,
+        ));
+
+        // What sshsig hands the authenticator, and what the authenticator
+        // signs: sha256(application) || flags || counter || sha256(data).
+        let claims = Hello(1).to_bytes().unwrap();
+        let data = SshSig::signed_data(Hello::NAMESPACE, SIGNATURE_HASH, &claims).unwrap();
+        let flags_and_counter = [0x01, 0, 0, 0, 1];
+        let mut signed = Sha256::digest(application).to_vec();
+        signed.extend(flags_and_counter);
+        signed.extend(Sha256::digest(&data));
+        let mut bytes = authenticator.sign(&signed).to_bytes().to_vec();
+        bytes.extend(flags_and_counter);
+
+        let signature = Signature::new(Algorithm::SkEd25519, bytes).unwrap();
+        let sshsig = SshSig::new(key.clone(), Hello::NAMESPACE, SIGNATURE_HASH, signature).unwrap();
+        let signed = Signed::new(&Hello(1), &sshsig).unwrap();
+
+        assert_eq!(signed.verify(&PublicKey::from(key)).unwrap(), Hello(1));
+    }
+
+    #[test]
     fn decode_rejects_garbage() {
         assert!(Signed::<Hello>::decode("not a statement").is_err());
     }

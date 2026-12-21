@@ -19,3 +19,9 @@ Format:
 ```
 
 ---
+
+## Q21 — R1 — The e2e test `init_refuses_a_root_key_that_is_not_ed25519` asserts the old error text
+- Context: R1 step 1 gives the new error text "Only Ed25519 keys (ssh-ed25519 or sk-ssh-ed25519) can be the root key, …". `crates/e2e/tests/cluster.rs` asserts the old substring "Only Ed25519 keys can be the root key", so `just e2e` fails with the spec's text unless that test changes, and Part II makes changing a test outside `done_when` a question.
+- Options: (a) keep the spec's text and update the e2e assertion to the new substring (equally strict); (b) word the error so both substrings match, deviating from the spec's exact text. I'd pick (a): the spec's quoted text is exact, and the assertion stays as strict as before.
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a), the e2e assertion now expects "Only Ed25519 keys (ssh-ed25519 or sk-ssh-ed25519) can be the root key".
+- Answer: (Felix)
