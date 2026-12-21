@@ -1,4 +1,20 @@
+//! `orchester cluster upgrade` (D12.2): publishes a new orchester binary
+//! for the nodes to upgrade to, shows how far the upgrade is, and rolls it
+//! back.
+
+use anyhow::Context;
 use clap::{Args, Subcommand};
+use orchester_config::AppConfig;
+use state::Operation;
+use std::io::Read;
+use types::{ObjectKey, UpgradeBinary, UpgradeEntry};
+
+use crate::iroh_client;
+use crate::known_nodes;
+use crate::node_api::{ControlSocket, NodeApi};
+use crate::ops;
+use crate::remote::{Remote, TargetArgs, on_any_node};
+use crate::root_key::RootKeyArgs;
 
 #[derive(Subcommand, Debug)]
 pub enum ClusterCommand {
@@ -7,8 +23,25 @@ pub enum ClusterCommand {
 }
 
 #[derive(Args, Debug)]
-#[group(required = true, multiple = false)]
 pub struct UpgradeArgs {
+    #[command(flatten)]
+    pub action: UpgradeAction,
+    #[arg(
+        long = "binary",
+        value_name = "TARGET=PATH",
+        requires = "version",
+        help = "The binary for one target, e.g. x86_64-unknown-linux-gnu=./orchester; once per target"
+    )]
+    pub binaries: Vec<BinaryArg>,
+    #[command(flatten)]
+    pub target: TargetArgs,
+    #[command(flatten)]
+    pub root_key: RootKeyArgs,
+}
+
+#[derive(Args, Debug)]
+#[group(required = true, multiple = false)]
+pub struct UpgradeAction {
     #[arg(long, help = "The version to upgrade to")]
     pub version: Option<String>,
     #[arg(long, help = "Show how far the upgrade is")]
@@ -17,8 +50,298 @@ pub struct UpgradeArgs {
     pub rollback: bool,
 }
 
-pub fn handle(command: &ClusterCommand) -> anyhow::Result<()> {
+pub async fn handle(command: &ClusterCommand, config: &AppConfig) -> anyhow::Result<()> {
     match command {
-        ClusterCommand::Upgrade(_) => crate::not_implemented("cluster upgrade"),
+        ClusterCommand::Upgrade(args) => {
+            if args.action.status {
+                status(args, config).await
+            } else if args.action.rollback {
+                rollback(args, config).await
+            } else {
+                let version = args.action.version.as_deref().expect("one action is given");
+                publish(version, args, config).await
+            }
+        }
+    }
+}
+
+/// Uploads each binary to a node, checks the hash it stored, then signs
+/// and submits the `Upgrade`.
+async fn publish(version: &str, args: &UpgradeArgs, config: &AppConfig) -> anyhow::Result<()> {
+    semver::Version::parse(version)
+        .with_context(|| format!("`{version}` is not a semantic version, e.g. 1.2.0"))?;
+    if args.binaries.is_empty() {
+        anyhow::bail!("cluster upgrade needs a binary: pass --binary <target>=<path>");
+    }
+    if args.target.iroh {
+        anyhow::bail!(
+            "cluster upgrade needs SSH access to one node (--via or the cluster file); --iroh cannot upload binaries yet"
+        );
+    }
+    let mut binaries = Vec::new();
+    for binary in &args.binaries {
+        let (hash, size) = hash_file(&binary.path)?;
+        binaries.push(UpgradeBinary {
+            target: binary.target.clone(),
+            hash,
+            size,
+        });
+    }
+    let stored = if args.target.local {
+        let mut stored = Vec::new();
+        for binary in &args.binaries {
+            stored.push(crate::blob::add_local(config, &binary.path).await?.0);
+        }
+        stored
+    } else {
+        let (_, known) = known_nodes::load_in_use(config)?;
+        on_any_node(&args.target, &known, None, |remote: &Remote| {
+            args.binaries
+                .iter()
+                .map(|binary| remote.add_blob(&binary.path))
+                .collect::<anyhow::Result<Vec<_>>>()
+        })?
+    };
+    for ((binary, wanted), got) in args.binaries.iter().zip(&binaries).zip(&stored) {
+        if *got != wanted.hash {
+            anyhow::bail!(
+                "The node stored {} as {}, not as {}: the upload was damaged",
+                binary.path.display(),
+                state::OpHash(*got),
+                state::OpHash(wanted.hash)
+            );
+        }
+    }
+    let (_, status) = ops::submit(
+        &args.target,
+        config,
+        &args.root_key,
+        ObjectKey::Upgrade,
+        |seq, _| {
+            Ok(Operation::Upgrade {
+                version: version.to_owned(),
+                binaries: binaries.clone(),
+                rollback: false,
+                seq,
+            })
+        },
+    )
+    .await?;
+    ops::expect_applied(&format!("The upgrade to {version}"), status, "upgrade")?;
+    let targets: Vec<&str> = binaries.iter().map(|b| b.target.as_str()).collect();
+    println!(
+        "Published version {version} for {}; the nodes upgrade one at a time.",
+        targets.join(", ")
+    );
+    Ok(())
+}
+
+/// The blake3 hash and size of a file.
+fn hash_file(path: &std::path::Path) -> anyhow::Result<([u8; 32], u64)> {
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("Cannot read {}", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = vec![0; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| format!("Cannot read {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        size += read as u64;
+    }
+    Ok((*hasher.finalize().as_bytes(), size))
+}
+
+/// The published upgrade, as a node reports it.
+async fn published(args: &UpgradeArgs, config: &AppConfig) -> anyhow::Result<Option<UpgradeEntry>> {
+    if args.target.local {
+        return ControlSocket(config.control_socket_path()).upgrade().await;
+    }
+    let (_, known) = known_nodes::load_in_use(config)?;
+    if args.target.iroh {
+        let signer = args.root_key.resolve(config)?;
+        let client = iroh_client::connect_any(config, &known, None, &signer).await?;
+        let upgrade = client.upgrade().await;
+        client.close().await;
+        return upgrade;
+    }
+    on_any_node(&args.target, &known, None, |remote: &Remote| {
+        remote.upgrade()
+    })
+}
+
+async fn status(args: &UpgradeArgs, config: &AppConfig) -> anyhow::Result<()> {
+    print!("{}", render_status(published(args, config).await?.as_ref()));
+    Ok(())
+}
+
+/// What `cluster upgrade --status` prints about the published upgrade.
+pub(crate) fn render_status(upgrade: Option<&UpgradeEntry>) -> String {
+    match upgrade {
+        None => "No upgrade published\n".to_owned(),
+        Some(upgrade) => format!(
+            "Target version {} ({} binaries){}\n",
+            upgrade.version,
+            upgrade.targets.len(),
+            if upgrade.rollback { ", a rollback" } else { "" }
+        ),
+    }
+}
+
+/// The rollback from `current`: to the newest earlier upgrade older than
+/// it, with its binaries; else to `own` (the version of this CLI) with
+/// none, when it is older (the nodes go back to their `orchester.prev`).
+pub(crate) fn rollback_target(
+    current: &UpgradeEntry,
+    own: &str,
+) -> anyhow::Result<(String, Vec<UpgradeBinary>)> {
+    let parse = |v: &str| semver::Version::parse(v).ok();
+    let now = parse(&current.version)
+        .with_context(|| format!("`{}` is not a semantic version", current.version))?;
+    let earlier = current
+        .earlier
+        .iter()
+        .filter_map(|p| Some((parse(&p.version)?, p)))
+        .filter(|(v, _)| *v < now)
+        .max_by(|(a, _), (b, _)| a.cmp(b));
+    if let Some((_, previous)) = earlier {
+        return Ok((previous.version.clone(), previous.binaries.clone()));
+    }
+    match parse(own) {
+        Some(own_version) if own_version < now => Ok((own.to_owned(), Vec::new())),
+        _ => anyhow::bail!(
+            "Cannot tell which version to roll back to from {}: no earlier upgrade is kept, and this orchester ({own}) is not older",
+            current.version
+        ),
+    }
+}
+
+async fn rollback(args: &UpgradeArgs, config: &AppConfig) -> anyhow::Result<()> {
+    let current = published(args, config)
+        .await?
+        .context("No upgrade published; there is nothing to roll back")?;
+    let (version, binaries) = rollback_target(&current, daemon::VERSION)?;
+    let (_, status) = ops::submit(
+        &args.target,
+        config,
+        &args.root_key,
+        ObjectKey::Upgrade,
+        |seq, _| {
+            Ok(Operation::Upgrade {
+                version: version.clone(),
+                binaries: binaries.clone(),
+                rollback: true,
+                seq,
+            })
+        },
+    )
+    .await?;
+    ops::expect_applied(&format!("The rollback to {version}"), status, "rollback")?;
+    println!("Rolling back to version {version}; the nodes go back one at a time.");
+    Ok(())
+}
+
+/// A binary to publish: `<target>=<path>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryArg {
+    pub target: String,
+    pub path: std::path::PathBuf,
+}
+
+impl std::str::FromStr for BinaryArg {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let (target, path) = text
+            .split_once('=')
+            .ok_or_else(|| format!("`{text}` is not <target>=<path>"))?;
+        let target_ok = !target.is_empty()
+            && target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
+        if !target_ok {
+            return Err(format!("`{target}` is not a target triple"));
+        }
+        if path.is_empty() {
+            return Err(format!("`{text}` names no file"));
+        }
+        Ok(Self {
+            target: target.to_owned(),
+            path: path.into(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_binaries_as_target_and_path() {
+        assert_eq!(
+            "x86_64-unknown-linux-gnu=/tmp/orchester".parse(),
+            Ok(BinaryArg {
+                target: "x86_64-unknown-linux-gnu".to_owned(),
+                path: "/tmp/orchester".into(),
+            })
+        );
+        // The path may hold `=`; the target may not.
+        assert_eq!(
+            "aarch64-unknown-linux-gnu=./out/a=b".parse::<BinaryArg>(),
+            Ok(BinaryArg {
+                target: "aarch64-unknown-linux-gnu".to_owned(),
+                path: "./out/a=b".into(),
+            })
+        );
+        for bad in [
+            "x86_64-unknown-linux-gnu",
+            "=/tmp/orchester",
+            "x86_64-unknown-linux-gnu=",
+            "x86 64=/tmp/orchester",
+        ] {
+            assert!(bad.parse::<BinaryArg>().is_err(), "{bad} parsed");
+        }
+    }
+
+    fn entry(version: &str, earlier: &[&str]) -> UpgradeEntry {
+        UpgradeEntry {
+            version: version.to_owned(),
+            targets: vec!["x".to_owned()],
+            rollback: false,
+            earlier: earlier
+                .iter()
+                .map(|v| types::PublishedUpgrade {
+                    version: (*v).to_owned(),
+                    binaries: vec![UpgradeBinary {
+                        target: "x".to_owned(),
+                        hash: [1; 32],
+                        size: 2,
+                    }],
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_rollback_goes_to_the_newest_older_upgrade_else_to_this_version() {
+        let (version, binaries) =
+            rollback_target(&entry("1.3.0", &["1.1.0", "1.2.0"]), "1.0.0").unwrap();
+        assert_eq!((version.as_str(), binaries.len()), ("1.2.0", 1));
+        let (version, binaries) = rollback_target(&entry("99.0.0", &[]), "0.1.0").unwrap();
+        assert_eq!((version.as_str(), binaries.len()), ("0.1.0", 0));
+        assert!(rollback_target(&entry("1.0.0", &[]), "1.0.0").is_err());
+    }
+
+    #[test]
+    fn status_names_the_target() {
+        assert_eq!(render_status(None), "No upgrade published\n");
+        assert_eq!(
+            render_status(Some(&entry("99.0.0", &[]))),
+            "Target version 99.0.0 (1 binaries)\n"
+        );
     }
 }

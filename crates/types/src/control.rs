@@ -96,6 +96,11 @@ pub enum ControlRequest {
     /// Asks for the secrets in `scope` and the spaces below it, or every
     /// secret; names only, never values (D10.3).
     Secrets { scope: Option<SpacePath> },
+    /// Imports a file of the data directory's `incoming/` folder into the
+    /// node's blob store and removes it (D12.2). Control socket only.
+    AddBlob { path: String },
+    /// Asks for the upgrade the cluster state publishes (D12.2).
+    Upgrade,
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -175,6 +180,28 @@ pub enum ControlResponse {
     Secrets {
         secrets: Vec<SecretEntry>,
     },
+    /// The blake3 hash and size of an imported blob (D12.2).
+    BlobAdded {
+        hash: [u8; 32],
+        size: u64,
+    },
+    /// The published upgrade; `None` before the first (D12.2).
+    Upgrade {
+        upgrade: Option<UpgradeEntry>,
+    },
+}
+
+/// The upgrade the cluster state publishes, as `cluster upgrade --status`
+/// shows it (D12.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradeEntry {
+    pub version: String,
+    /// The targets it has a binary for.
+    pub targets: Vec<String>,
+    pub rollback: bool,
+    /// What the retained upgrades published before it, oldest first, so
+    /// `--rollback` can name the previous version and its binaries.
+    pub earlier: Vec<crate::PublishedUpgrade>,
 }
 
 /// A secret as `secrets list` shows it (D10.3): never its value.

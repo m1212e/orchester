@@ -16,3 +16,4 @@ pub use hlc::*;
 pub use operation::*;
 pub use retention::retained;
 pub use snapshot::*;
+pub use types::{PublishedUpgrade, UpgradeBinary};

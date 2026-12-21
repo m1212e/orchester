@@ -687,7 +687,9 @@ fn apply_upgrade(
             }
             // With binaries, a rollback names an earlier upgrade; without,
             // the version the nodes ran before (their `orchester.prev`).
-            if rollback && !binaries.is_empty() && !current.published.iter().any(|v| *v == version)
+            if rollback
+                && !binaries.is_empty()
+                && !current.published.iter().any(|p| p.version == version)
             {
                 return Outcome::Invalid {
                     reason: format!("no earlier upgrade published version {version}"),
@@ -700,7 +702,10 @@ fn apply_upgrade(
         .as_ref()
         .map(|upgrade| upgrade.published.clone())
         .unwrap_or_default();
-    published.push(version.to_owned());
+    published.push(crate::PublishedUpgrade {
+        version: version.to_owned(),
+        binaries: binaries.to_vec(),
+    });
     snapshot.upgrade = Some(crate::UpgradeInfo {
         op: hash,
         seq,

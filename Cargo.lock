@@ -4683,6 +4683,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "biscuit-auth",
+ "blake3",
  "clap",
  "compose",
  "daemon",
@@ -4695,6 +4696,7 @@ dependencies = [
  "orchester-config",
  "postcard",
  "ratatui",
+ "semver",
  "serde",
  "ssh-agent-client-rs",
  "ssh-key",

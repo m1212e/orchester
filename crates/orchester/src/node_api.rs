@@ -40,6 +40,8 @@ pub(crate) trait NodeApi {
     async fn secrets_key(&self) -> anyhow::Result<(u32, Option<String>)>;
     /// The secrets in `scope` and below, names only (D10.3).
     async fn secrets(&self, scope: Option<SpacePath>) -> anyhow::Result<Vec<types::SecretEntry>>;
+    /// The upgrade the cluster state publishes (D12.2).
+    async fn upgrade(&self) -> anyhow::Result<Option<types::UpgradeEntry>>;
 }
 
 /// The daemon on this machine, through its control socket.
@@ -101,6 +103,10 @@ impl NodeApi for ControlSocket {
 
     async fn secrets(&self, scope: Option<SpacePath>) -> anyhow::Result<Vec<types::SecretEntry>> {
         control::secrets(&self.0, scope).await
+    }
+
+    async fn upgrade(&self) -> anyhow::Result<Option<types::UpgradeEntry>> {
+        control::upgrade(&self.0).await
     }
 }
 
@@ -227,6 +233,13 @@ impl NodeApi for IrohClient {
     async fn secrets(&self, scope: Option<SpacePath>) -> anyhow::Result<Vec<types::SecretEntry>> {
         match self.request(&ControlRequest::Secrets { scope }).await? {
             ControlResponse::Secrets { secrets } => Ok(secrets),
+            response => unexpected(response),
+        }
+    }
+
+    async fn upgrade(&self) -> anyhow::Result<Option<types::UpgradeEntry>> {
+        match self.request(&ControlRequest::Upgrade).await? {
+            ControlResponse::Upgrade { upgrade } => Ok(upgrade),
             response => unexpected(response),
         }
     }

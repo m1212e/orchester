@@ -235,6 +235,34 @@ impl Remote {
         crate::secrets::KeyState::parse(&self.run(&command, None)?)
     }
 
+    /// Streams `file` into the remote node's blob store and returns the
+    /// hash it stored it under (D12.2).
+    pub fn add_blob(&self, file: &std::path::Path) -> anyhow::Result<[u8; 32]> {
+        let input =
+            std::fs::File::open(file).with_context(|| format!("Cannot read {}", file.display()))?;
+        let command = format!("{} blob add --local --file -", self.bin);
+        let output = Command::new(&self.ssh)
+            .args(["--", &self.target, &command])
+            .stdin(Stdio::from(input))
+            .stdout(Stdio::piped())
+            .output()
+            .context("Failed to run ssh")?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "`{command}` on {} failed with {}",
+                self.target,
+                output.status
+            );
+        }
+        let hash: OpHash = String::from_utf8_lossy(&output.stdout).trim().parse()?;
+        Ok(hash.0)
+    }
+
+    /// Asks the remote node for the published upgrade (D12.2).
+    pub fn upgrade(&self) -> anyhow::Result<Option<types::UpgradeEntry>> {
+        op::decode_upgrade(&self.run(&format!("{} op upgrade --local", self.bin), None)?)
+    }
+
     /// Asks the remote node for the secrets in `scope`, as text.
     pub fn secrets_list(&self, scope: Option<&types::SpacePath>) -> anyhow::Result<String> {
         let scope = scope.map_or_else(String::new, |scope| format!(" {scope}"));

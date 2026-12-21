@@ -215,7 +215,10 @@ pub fn access(request: &ControlRequest) -> Access {
         | ControlRequest::NetPaths
         | ControlRequest::SecretsKey
         // Names only, never values.
-        | ControlRequest::Secrets { .. } => Access::AnySession,
+        | ControlRequest::Secrets { .. }
+        | ControlRequest::Upgrade => Access::AnySession,
+        // Names a path on the node's disk.
+        ControlRequest::AddBlob { .. } => Access::LocalOnly,
         // Container output can hold secrets.
         ControlRequest::Logs { container, .. } => Access::Right {
             right: "deploy",
@@ -670,6 +673,13 @@ mod tests {
         );
         // Secret names and generations, never values (D10.3).
         assert_eq!(access(&ControlRequest::SecretsKey), Access::AnySession);
+        assert_eq!(access(&ControlRequest::Upgrade), Access::AnySession);
+        assert_eq!(
+            access(&ControlRequest::AddBlob {
+                path: "/tmp/x".to_owned()
+            }),
+            Access::LocalOnly
+        );
         assert_eq!(
             access(&ControlRequest::Secrets { scope: None }),
             Access::AnySession

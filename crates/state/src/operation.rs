@@ -7,7 +7,7 @@ use ssh_key::{HashAlg, PublicKey, SshSig};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
-use types::{Container, ContainerPath, NodeState, Pin, SecretPath, SpacePath};
+use types::{Container, ContainerPath, NodeState, Pin, SecretPath, SpacePath, UpgradeBinary};
 
 use crate::Hlc;
 
@@ -229,16 +229,6 @@ pub enum Operation {
         rollback: bool,
         seq: u64,
     },
-}
-
-/// The binary of an upgrade for one target (D12.1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpgradeBinary {
-    /// The Rust target triple, e.g. `x86_64-unknown-linux-gnu`.
-    pub target: String,
-    /// Its blake3 hash: its name in the blob store.
-    pub hash: [u8; 32],
-    pub size: u64,
 }
 
 #[cfg(test)]

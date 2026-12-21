@@ -85,3 +85,20 @@ pub enum Liveness {
     Suspect,
     Dead,
 }
+
+/// The binary of an upgrade for one target (D12.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradeBinary {
+    /// The Rust target triple, e.g. `x86_64-unknown-linux-gnu`.
+    pub target: String,
+    /// Its blake3 hash: its name in the blob store.
+    pub hash: [u8; 32],
+    pub size: u64,
+}
+
+/// A version an `Upgrade` published, with its binaries (D12.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedUpgrade {
+    pub version: String,
+    pub binaries: Vec<UpgradeBinary>,
+}

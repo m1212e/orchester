@@ -45,6 +45,10 @@ pub(crate) struct Node {
     pub(crate) own_records: crate::dns::OwnRecords,
     /// Every member's replicas by name (D11.1).
     pub(crate) zone: crate::dns::SharedZone,
+    /// The node's blob store: registry content and upgrade binaries (D12.2).
+    pub(crate) blobs: iroh_blobs::api::Store,
+    /// Where `AddBlob` takes files from (D12.2).
+    pub(crate) incoming: std::path::PathBuf,
 }
 
 impl std::fmt::Debug for Node {

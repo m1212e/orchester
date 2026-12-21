@@ -30,6 +30,7 @@ mod secrets;
 pub mod signed;
 #[cfg(test)]
 mod test_support;
+mod upgrade;
 
 use db::Db;
 use iroh::{
@@ -61,6 +62,16 @@ use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::Notify;
 use types::ContainerRuntime;
+
+/// The version of this orchester binary (D12): `ORCHESTER_VERSION` at build
+/// time, else the crate's.
+pub const VERSION: &str = match option_env!("ORCHESTER_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+/// The Rust target triple this binary was built for (D12).
+pub const TARGET: &str = env!("ORCHESTER_TARGET");
 
 /// ALPN identifying the orchester peer protocol. Bumping the version breaks
 /// compatibility with nodes running an older/newer daemon.
@@ -239,6 +250,8 @@ async fn run_until_on(
         secrets: secrets::SecretsKeys::new(registry_key.clone()),
         own_records: Arc::new(tokio::sync::watch::channel(Vec::new()).0),
         zone: Arc::default(),
+        blobs: (*blobs).clone(),
+        incoming: config.incoming_path(),
     };
     tokio::spawn(dns::run(node.clone()));
     tokio::spawn(dns::serve(node.clone()));

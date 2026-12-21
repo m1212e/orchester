@@ -93,9 +93,22 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     /// The secrets in `scope` and below, or all of them, sorted by path;
     /// never their values (D10.3).
     fn secrets(&self, scope: Option<&SpacePath>) -> Vec<types::SecretEntry>;
+    /// Imports `path`, a file in the data directory's `incoming/` folder,
+    /// into the blob store, tags it and removes the file (D12.2).
+    fn add_blob(&self, path: &str) -> impl Future<Output = anyhow::Result<([u8; 32], u64)>> + Send;
+    /// The upgrade the cluster state publishes (D12.2).
+    fn upgrade(&self) -> Option<types::UpgradeEntry>;
 }
 
 impl Cluster for Node {
+    async fn add_blob(&self, path: &str) -> anyhow::Result<([u8; 32], u64)> {
+        crate::upgrade::add_blob(&self.blobs, &self.incoming, Path::new(path)).await
+    }
+
+    fn upgrade(&self) -> Option<types::UpgradeEntry> {
+        crate::upgrade::entry(&self.state.snapshot())
+    }
+
     fn secrets_key(&self) -> (u32, Option<String>) {
         let snapshot = self.state.snapshot();
         match snapshot.secrets_keys.iter().next_back() {
@@ -591,6 +604,15 @@ pub(crate) async fn respond(
         ControlRequest::Secrets { scope } => ControlResponse::Secrets {
             secrets: cluster.secrets(scope.as_ref()),
         },
+        ControlRequest::AddBlob { path } => match cluster.add_blob(&path).await {
+            Ok((hash, size)) => ControlResponse::BlobAdded { hash, size },
+            Err(e) => ControlResponse::Error {
+                message: format!("{e:#}"),
+            },
+        },
+        ControlRequest::Upgrade => ControlResponse::Upgrade {
+            upgrade: cluster.upgrade(),
+        },
     }
 }
 
@@ -763,6 +785,26 @@ pub async fn secrets(
 ) -> anyhow::Result<Vec<types::SecretEntry>> {
     match request(path, &ControlRequest::Secrets { scope }).await? {
         ControlResponse::Secrets { secrets } => Ok(secrets),
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` to import `file`, which must lie
+/// in its `incoming/` folder, into its blob store (D12.2).
+pub async fn add_blob(path: &Path, file: &Path) -> anyhow::Result<([u8; 32], u64)> {
+    let add = ControlRequest::AddBlob {
+        path: file.display().to_string(),
+    };
+    match request(path, &add).await? {
+        ControlResponse::BlobAdded { hash, size } => Ok((hash, size)),
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` for the published upgrade (D12.2).
+pub async fn upgrade(path: &Path) -> anyhow::Result<Option<types::UpgradeEntry>> {
+    match request(path, &ControlRequest::Upgrade).await? {
+        ControlResponse::Upgrade { upgrade } => Ok(upgrade),
         response => unexpected(response),
     }
 }
@@ -1053,6 +1095,14 @@ pub(crate) mod tests {
 
         fn secrets(&self, _scope: Option<&types::SpacePath>) -> Vec<types::SecretEntry> {
             Vec::new()
+        }
+
+        async fn add_blob(&self, _path: &str) -> anyhow::Result<([u8; 32], u64)> {
+            anyhow::bail!("no blob store")
+        }
+
+        fn upgrade(&self) -> Option<types::UpgradeEntry> {
+            None
         }
     }
 

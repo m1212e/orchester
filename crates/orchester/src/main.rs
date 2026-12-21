@@ -1,3 +1,4 @@
+mod blob;
 mod cluster;
 mod daemon;
 mod deploy;
@@ -295,9 +296,16 @@ enum Commands {
         #[command(subcommand)]
         command: OpCommand,
     },
+    /// files for the blob store, as the CLI hands them to a node over SSH.
+    #[command(hide = true)]
+    Blob {
+        #[command(subcommand)]
+        command: blob::BlobCommand,
+    },
 }
 
 /// For commands that parse their arguments but do nothing yet.
+#[allow(dead_code)] // Every command has its logic now; kept for the next.
 pub(crate) fn not_implemented(command: &str) -> anyhow::Result<()> {
     anyhow::bail!("`orchester {command}` is not implemented yet")
 }
@@ -348,9 +356,10 @@ async fn main() -> anyhow::Result<()> {
         Commands::Secrets { command } => secrets::handle(command, &config).await?,
         Commands::Keys { command } => keys::handle(command, &config).await?,
         Commands::RootKey { command } => root_key_cmd::handle(command, &config).await?,
-        Commands::Cluster { command } => cluster::handle(command)?,
+        Commands::Cluster { command } => cluster::handle(command, &config).await?,
         Commands::Helper { helper_args } => helper::handle(helper_args).await?,
         Commands::Op { command } => op::handle(command, &config).await?,
+        Commands::Blob { command } => blob::handle(command, &config).await?,
     }
 
     Ok(())

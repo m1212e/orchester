@@ -48,9 +48,10 @@ pub struct UpgradeInfo {
     pub version: String,
     pub binaries: Vec<crate::UpgradeBinary>,
     pub rollback: bool,
-    /// Every version a valid `Upgrade` among the retained ones named,
-    /// oldest first; a rollback with binaries may name only one of them.
-    pub published: Vec<String>,
+    /// Every version a valid `Upgrade` among the retained ones named, with
+    /// its binaries, oldest first; a rollback with binaries may name only
+    /// one of them.
+    pub published: Vec<crate::PublishedUpgrade>,
 }
 
 /// A generation of the cluster secrets key, as its `SetSecretsKey` set it.

@@ -308,3 +308,9 @@ Format:
 - Options: (a) a non-rollback upgrade needs at least one binary and at most one per target; a rollback needs a current upgrade and a version strictly older than it; "earlier upgrades" are the valid ones among the retained operations (`UpgradeInfo::published`); (b) keep every `Upgrade` forever (always kept by retention) so any published version can be rolled back to. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q69 — D12.2 — What `--rollback` rolls back to, and the shape of `--binary`
+- Context: D12.2 says `--rollback` signs "an upgrade to the previous version … (the hashes are those of that earlier upgrade)", but the spec's `UpgradeEntry { version, targets, rollback }` carries neither earlier versions nor hashes, and for the first upgrade the previous version is only known to the nodes (`orchester.prev`). `main::tests::parses_the_commands_that_are_not_implemented_yet` parses `cluster upgrade --version 1.2.0` without `--binary`. The tag that keeps a binary in the blob store has no rule for when it goes.
+- Options: (a) `UpgradeEntry` gains `earlier` (the retained upgrades before the target, with binaries); `--rollback` picks the newest earlier one older than the target, else this CLI's own version with empty binaries if older, else fails; `--binary` is optional at parse time and required at run time; SSH reads the entry through hidden `op upgrade --local`; tags stay until a later task; (b) add a version argument to `--rollback` and nodes report the version of their `orchester.prev`. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

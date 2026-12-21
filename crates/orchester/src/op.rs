@@ -52,6 +52,11 @@ pub enum OpCommand {
         #[arg(long, required = true, help = "Ask the daemon on this machine")]
         local: bool,
     },
+    /// print the published upgrade, encoded (D12.2).
+    Upgrade {
+        #[arg(long, required = true, help = "Ask the daemon on this machine")]
+        local: bool,
+    },
 }
 
 pub async fn handle(command: &OpCommand, config: &AppConfig) -> anyhow::Result<()> {
@@ -88,8 +93,34 @@ pub async fn handle(command: &OpCommand, config: &AppConfig) -> anyhow::Result<(
             };
             println!("{}", key.format());
         }
+        OpCommand::Upgrade { .. } => {
+            println!("{}", encode_upgrade(&control::upgrade(&socket).await?));
+        }
     }
     Ok(())
+}
+
+/// The published upgrade as `op upgrade --local` prints it: its postcard
+/// bytes in hex.
+pub(crate) fn encode_upgrade(upgrade: &Option<types::UpgradeEntry>) -> String {
+    postcard::to_stdvec(upgrade)
+        .expect("an upgrade encodes")
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub(crate) fn decode_upgrade(text: &str) -> anyhow::Result<Option<types::UpgradeEntry>> {
+    let text = text.trim();
+    let bad = || anyhow::anyhow!("Not an encoded upgrade: `{text}`");
+    if !text.len().is_multiple_of(2) || !text.is_ascii() {
+        return Err(bad());
+    }
+    let bytes = (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(|_| bad()))
+        .collect::<anyhow::Result<Vec<u8>>>()?;
+    postcard::from_bytes(&bytes).map_err(|_| bad())
 }
 
 /// What `root-key rotate` needs from a node: the sequence of the last

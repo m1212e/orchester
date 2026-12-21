@@ -32,6 +32,8 @@ helper = { path = "../helper" }
 postcard = { workspace = true, features = ["alloc"] }
 biscuit-auth = "=7.0.0"
 zeroize = "1.9.2"
+blake3 = "1"
+semver = "1.0.28"
 
 [dev-dependencies]
 tempfile = "3.27.0"
