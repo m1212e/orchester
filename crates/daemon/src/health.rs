@@ -180,7 +180,6 @@ impl Tracker {
         }
     }
 
-    #[allow(dead_code)] // `orchester nodes` reads it (D9.3).
     pub(crate) fn liveness(&self, node: PublicKey) -> Liveness {
         if node == self.own_id {
             return Liveness::Alive;
@@ -201,6 +200,22 @@ impl Tracker {
                     .map(|(id, _)| *id),
             )
             .collect()
+    }
+
+    /// Whether more than half of the members are alive, this node included
+    /// (D9.2): true alone, false for one of two.
+    pub(crate) fn sees_majority(&self, members: &[PublicKey]) -> bool {
+        let mut counted: Vec<PublicKey> = members.to_vec();
+        if !counted.contains(&self.own_id) {
+            counted.push(self.own_id);
+        }
+        counted.sort();
+        counted.dedup();
+        let alive = counted
+            .iter()
+            .filter(|id| self.liveness(**id) == Liveness::Alive)
+            .count();
+        alive > counted.len() / 2
     }
 
     /// The capacity a node last reported.
@@ -370,6 +385,28 @@ mod tests {
             "MemTotal:       16384000 kB\nMemFree:  100 kB\nMemAvailable:    8192000 kB\n";
         assert_eq!(mem_available_mb(meminfo), Some(8000));
         assert!(capacity_now().free_cpu_millicores >= 1000);
+    }
+
+    #[test]
+    fn majority_counts_self_and_needs_more_than_half() {
+        let own = SecretKey::generate().public();
+        let others: Vec<PublicKey> = (0..3).map(|_| SecretKey::generate().public()).collect();
+        let mut tracker = Tracker::new(own, LivenessConfig::default());
+        let t0 = Instant::now();
+        tracker.heartbeat(others[0], t0, Capacity::default());
+        let cluster = |n: usize| -> Vec<PublicKey> {
+            std::iter::once(own)
+                .chain(others[..n - 1].iter().copied())
+                .collect()
+        };
+        tracker.tick(&cluster(4), t0);
+
+        // others[0] is alive, others[1] and others[2] are suspect.
+        assert!(tracker.sees_majority(&cluster(1)), "1 of 1");
+        assert!(!tracker.sees_majority(&[own, others[1]]), "1 of 2");
+        assert!(tracker.sees_majority(&cluster(3)), "2 of 3");
+        assert!(!tracker.sees_majority(&cluster(4)), "2 of 4");
+        assert!(tracker.sees_majority(&cluster(2)), "2 of 2");
     }
 
     #[test]

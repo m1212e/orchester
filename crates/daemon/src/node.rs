@@ -13,6 +13,19 @@ pub(crate) struct Node {
     /// The node's gossip topics (D2.3).
     pub(crate) topics: crate::gossip::Topics,
     /// The members' liveness, from their heartbeats (D9.1).
-    #[allow(dead_code)] // Read from D9.2 on.
     pub(crate) health: crate::health::SharedTracker,
+}
+
+impl Node {
+    /// Whether this node sees a majority of the members alive (D9.2), which
+    /// it needs before it places or reschedules anything (§13).
+    #[allow(dead_code)] // D8's owners ask it.
+    pub(crate) async fn sees_majority(&self) -> anyhow::Result<bool> {
+        let members = crate::health::member_ids(&self.registry).await?;
+        Ok(self
+            .health
+            .lock()
+            .expect("tracker lock is not poisoned")
+            .sees_majority(&members))
+    }
 }

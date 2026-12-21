@@ -327,3 +327,9 @@ delete earlier entries. Format:
 - Ruling: a member never heard from becomes `Alive` with its first heartbeat (the hysteresis applies to `Suspect`/`Dead` nodes heard from before) — "Suspect until its first heartbeat" — a new node is alive 2 s sooner.
 - Ruling: thresholds are "more than": suspect after more than 3 intervals (6 s) of silence, dead after more than 11 (22 s); a never-heard member is dead after more than 8 intervals (16 s) — "after 3 missed" — up to one tick (1 s) later.
 - Ruling: the tick forgets nodes that are no longer listed members, and a node removed and listed again starts `Suspect` — none.
+
+## 2026-12-21 21:25 UTC — D9.2 — done
+- `Tracker::sees_majority(members)`: the alive members, this node included, are more than half of the members; `Node::sees_majority()` reads the member list from the registry (`health::member_ids`).
+- Tests: `health::tests::majority_counts_self_and_needs_more_than_half` (1 of 1, 1 of 2, 2 of 3, 2 of 4, plus 2 of 2), red first with `--red` (`sees_majority` stubbed by `todo!`).
+- Verified: `scripts/done-when D9.2` passes.
+- Ruling: this node counts once and always, even if the list given lacks it (a joining node before its first sync) — "self included" — a node that is not listed yet sees itself as one more member.
