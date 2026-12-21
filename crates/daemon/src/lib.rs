@@ -24,6 +24,7 @@ pub mod removal;
 pub mod rotation;
 pub mod runtime;
 mod scheduler;
+mod secrets;
 pub mod signed;
 #[cfg(test)]
 mod test_support;
@@ -233,7 +234,13 @@ async fn run_until_on(
         net_paths: Arc::default(),
         net_relay: Arc::default(),
         forwarder: net_protocol.forwarder.clone(),
+        secrets: secrets::SecretsKeys::new(registry_key.clone()),
     };
+    tokio::spawn(secrets::run(
+        node.secrets.clone(),
+        node_registry.clone(),
+        node.state.clone(),
+    ));
     tokio::spawn(health::run(
         node.topics.clone(),
         node_registry.clone(),

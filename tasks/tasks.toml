@@ -984,7 +984,7 @@ done_when = [
     "cargo test -p daemon secrets::tests::a_joining_node_gets_the_key_from_a_member",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D10.3"

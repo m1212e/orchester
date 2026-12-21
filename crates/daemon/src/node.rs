@@ -39,6 +39,8 @@ pub(crate) struct Node {
     pub(crate) net_relay: crate::net::path::RelayStates,
     /// The iroh path, once it runs (D6.3).
     pub(crate) forwarder: Arc<std::sync::OnceLock<crate::net::forward::Forwarder>>,
+    /// The generations of the cluster secrets key this node holds (D10.2).
+    pub(crate) secrets: crate::secrets::SecretsKeys,
 }
 
 impl std::fmt::Debug for Node {

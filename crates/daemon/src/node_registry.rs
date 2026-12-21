@@ -1167,7 +1167,7 @@ fn prefixed_key(prefix: &[u8], node_id: &PublicKey) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::join::JoinClaims;
     use crate::removal::RemovalClaims;
@@ -1176,7 +1176,7 @@ mod tests {
     use iroh_docs::protocol::Docs;
     use ssh_key::PrivateKey;
 
-    fn token(key: &PrivateKey, cluster_id: ClusterId, node_id: PublicKey) -> JoinToken {
+    pub(crate) fn token(key: &PrivateKey, cluster_id: ClusterId, node_id: PublicKey) -> JoinToken {
         JoinToken::sign(
             key,
             &JoinClaims::new(cluster_id, node_id, Duration::from_secs(60)),
@@ -1386,7 +1386,7 @@ mod tests {
 
     /// Lets `node` join the cluster of `registry` as `orchester join` leaves
     /// it: in the cluster, with the ticket `registry` shares.
-    async fn join_through(
+    pub(crate) async fn join_through(
         node: &TestNode,
         registry: &NodeRegistry,
         key: &PrivateKey,

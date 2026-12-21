@@ -7,6 +7,7 @@ mod fold;
 mod hlc;
 mod operation;
 pub mod retention;
+pub mod secrets;
 mod snapshot;
 
 pub use auth::Authority;

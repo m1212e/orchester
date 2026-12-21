@@ -272,3 +272,9 @@ Format:
 - Options: (a) always keep every `SetSecretsKey`; add `seq` to both infos and a `deleted_secrets` tombstone map; refuse ciphertexts over 64 KiB + 1 KiB in the fold and values over 64 KiB in the CLI; keep X25519 with `#[allow(deprecated)]`; (b) compute "in use" across objects in retention, and switch to `age::pq` now. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q63 — D10.2 — One registry key per node and generation for wraps
+- Context: Part III and D10.2 put a member's wrap for node `<id>` under `secrets-key/<id>`. iroh-docs keeps one entry per author and key, so a member that wraps generation 2 for a node replaces its wrap of generation 1. A node that joined between two generations, and is not in either operation's `wrapped`, would lose generation 1 after a restart (the identities are in memory only).
+- Options: (a) `secrets-key/<id>/<generation>`, with the payload's `node_id` and `generation` checked against the key, and only members' entries counting; (b) the bare key, holding every generation in one `Vec<WrappedKey>` per author. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)
