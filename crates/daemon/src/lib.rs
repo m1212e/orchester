@@ -155,6 +155,7 @@ pub async fn run_until(
                 cluster_id,
                 own_id,
                 removed: removed.clone(),
+                registry: Some(node_registry.clone()),
             },
         )
         .accept(ALPN, PeerProtocol)

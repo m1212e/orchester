@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 use crate::cluster_id::ClusterId;
+use crate::node_registry::NodeRegistry;
 use crate::signed::{Claims, Signed};
 
 /// ALPN of the protocol that tells a node it was removed. It is open to
@@ -72,23 +73,33 @@ pub(crate) struct RemovalNotices {
     pub(crate) own_id: iroh::PublicKey,
     /// Notified once this node was removed.
     pub(crate) removed: Arc<Notify>,
+    /// Where the node records its own removal before it stops, so it
+    /// refuses to start again: the cluster no longer syncs with a removed
+    /// node, so the removal may never reach its registry otherwise. `None`
+    /// only where the protocol is tested on its own.
+    pub(crate) registry: Option<NodeRegistry>,
 }
 
 impl RemovalNotices {
-    async fn receive(&self, connection: &Connection) -> anyhow::Result<()> {
+    async fn receive(&self, connection: &Connection) -> anyhow::Result<NodeRemoval> {
         let mut recv = connection.accept_uni().await?;
         let removal = NodeRemoval::from_bytes(&recv.read_to_end(MAX_REMOVAL_BYTES).await?)?;
         let removed = removal.verify_for(&self.root_key, self.cluster_id)?;
         anyhow::ensure!(removed == self.own_id, "the removal is for another node");
-        Ok(())
+        Ok(removal)
     }
 }
 
 impl ProtocolHandler for RemovalNotices {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         match tokio::time::timeout(TIMEOUT, self.receive(&connection)).await {
-            Ok(Ok(())) => {
+            Ok(Ok(removal)) => {
                 tracing::warn!(from = %connection.remote_id(), "told that this node was removed");
+                if let Some(registry) = &self.registry
+                    && let Err(e) = registry.remove(&removal).await
+                {
+                    tracing::warn!(error = %e, "could not record the removal of this node");
+                }
                 self.removed.notify_one();
             }
             Ok(Err(e)) => {
@@ -177,6 +188,7 @@ mod tests {
             cluster_id: CLUSTER,
             own_id: receiving.id(),
             removed: removed.clone(),
+            registry: None,
         };
         let router = Router::builder(receiving).accept(ALPN, notices).spawn();
 
@@ -213,6 +225,7 @@ mod tests {
             cluster_id: CLUSTER,
             own_id: receiving.id(),
             removed: removed.clone(),
+            registry: None,
         };
         let router = Router::builder(receiving).accept(ALPN, notices).spawn();
 

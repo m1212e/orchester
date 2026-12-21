@@ -64,3 +64,8 @@ delete earlier entries. Format:
 - Tests: `join::tests::verify_join_rejects_a_token_valid_for_too_long` (red first), regression `join::tests::verify_member_ignores_the_validity`; `a_huge_validity_does_not_overflow` still passes.
 - Verified: `scripts/done-when R2 --red`, then `scripts/done-when R2` passes.
 - Ruling: the bound is computed with saturating adds — so a node's clock near `u64::MAX` cannot overflow — none.
+
+## 2026-12-21 11:45 UTC — FIX — done
+- The e2e test `a_removed_node_stops_and_the_other_nodes_drop_it` failed in 3 of 4 runs here: the removed node was told of its removal before its replica held the `removed-nodes/` entry, started again after the restart, and the cluster no longer syncs with it, so it never learned. `RemovalNotices` now records a verified removal of the node itself in its own registry (`NodeRegistry::remove`) before it stops (`registry: Option<NodeRegistry>`, `None` in the protocol's own tests), so the next start refuses.
+- Verified: the e2e test passed 4 of 4 runs; `just check` passes. Needed for R3, whose `done_when` runs `just e2e`.
+- Ruling: a separate `FIX:` commit on this branch outside the task list — R3's `done_when` cannot pass with the flaky test, and Part II's red-main rule fixes such failures in their own change — if wrong, revert this commit; the test turns flaky again.
