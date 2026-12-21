@@ -1,15 +1,19 @@
 //! The orchester daemon: the long-running process on each node.
 
 pub mod cluster_id;
+mod cluster_state;
 pub mod control;
 mod gate;
 pub mod join;
 mod limit;
+mod node;
 pub mod node_identity;
 pub mod node_info;
 mod node_registry;
 pub mod removal;
 pub mod signed;
+#[cfg(test)]
+mod test_support;
 
 use db::Db;
 use iroh::{
@@ -25,10 +29,12 @@ use orchester_config::AppConfig;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use cluster_id::ClusterId;
+use cluster_state::ClusterState;
 use control::ControlServer;
 use gate::MembershipGate;
 use join::JoinProtocol;
 use limit::ConnectionLimit;
+use node::Node;
 use node_info::NodeInfo;
 use node_registry::NodeRegistry;
 use removal::RemovalNotices;
@@ -116,6 +122,10 @@ pub async fn run_until(
         anyhow::bail!("{REMOVED}");
     }
     gate.set_members(node_registry.clone());
+    let node = Node {
+        registry: node_registry.clone(),
+        state: ClusterState::new(&node_registry),
+    };
 
     let removed = Arc::new(Notify::new());
     tokio::spawn(watch_removals(
@@ -169,7 +179,7 @@ pub async fn run_until(
         .accept(ALPN, PeerProtocol)
         .accept(BLOBS_ALPN, BlobsProtocol::new(&blobs, None))
         .accept(GOSSIP_ALPN, gossip)
-        .accept(DOCS_ALPN, docs)
+        .accept(DOCS_ALPN, docs.clone())
         .spawn();
 
     // Only after the router is up, so the other nodes can sync back.
@@ -177,6 +187,12 @@ pub async fn run_until(
         node_registry.finish_first_sync(db, first_sync).await?;
     }
     node_registry.start_sync(endpoint.id()).await?;
+    // After the first sync, so a joining node folds what it synced.
+    node.state.open(db, &docs).await?;
+    tracing::info!(
+        deployments = node.state.snapshot().deployments.len(),
+        "folded the cluster state"
+    );
 
     tracing::info!(
         nodes = ?node_registry.list_nodes().await?,

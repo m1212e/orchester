@@ -27,6 +27,9 @@ const MEMBERS_PREFIX: &[u8] = b"members/";
 /// The signed removal of each node that is out of the cluster for good.
 const REMOVED_PREFIX: &[u8] = b"removed-nodes/";
 
+/// The ticket of the state document, written by the founder (D3.3).
+const STATE_DOC_KEY: &[u8] = b"state-doc";
+
 const FIRST_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The iroh-docs document holding the cluster's node registry, shared by all
@@ -50,7 +53,7 @@ pub struct NodeRegistry {
     bootstrap: Arc<Mutex<HashSet<PublicKey>>>,
 }
 
-type LiveEvents = Pin<Box<dyn Stream<Item = anyhow::Result<LiveEvent>> + Send>>;
+pub(crate) type LiveEvents = Pin<Box<dyn Stream<Item = anyhow::Result<LiveEvent>> + Send>>;
 
 /// The first sync of a node that just joined, see [`NodeRegistry::open`].
 pub struct FirstSync {
@@ -150,7 +153,16 @@ impl NodeRegistry {
 
     /// Starts syncing with the other nodes in the registry.
     pub async fn start_sync(&self, own_id: PublicKey) -> anyhow::Result<()> {
-        let peers: Vec<EndpointAddr> = self
+        let peers = self.peers(own_id).await?;
+        if !peers.is_empty() {
+            self.doc.start_sync(peers).await?;
+        }
+        Ok(())
+    }
+
+    /// The other members, with the addresses they reported.
+    pub(crate) async fn peers(&self, own_id: PublicKey) -> anyhow::Result<Vec<EndpointAddr>> {
+        Ok(self
             .list_nodes()
             .await?
             .into_iter()
@@ -162,11 +174,65 @@ impl NodeRegistry {
                     entry.addrs.into_iter().map(TransportAddr::Ip),
                 ))
             })
-            .collect();
+            .collect())
+    }
 
-        if !peers.is_empty() {
-            self.doc.start_sync(peers).await?;
+    pub(crate) fn blobs(&self) -> &BlobsStore {
+        &self.blobs
+    }
+
+    pub(crate) fn root_key(&self) -> &ssh_key::PublicKey {
+        &self.root_key
+    }
+
+    /// This node's id: its docs author is its node key.
+    pub(crate) fn own_id(&self) -> anyhow::Result<PublicKey> {
+        Ok(PublicKey::from_bytes(self.author.as_bytes())?)
+    }
+
+    /// Whether this node founded the cluster.
+    pub(crate) fn is_founder(&self) -> anyhow::Result<bool> {
+        Ok(self.cluster_id.is_founder(self.own_id()?))
+    }
+
+    /// The live events of the registry document.
+    pub(crate) async fn subscribe(&self) -> anyhow::Result<LiveEvents> {
+        Ok(Box::pin(self.doc.subscribe().await?))
+    }
+
+    /// The ticket of the state document, as the founder wrote it. Every
+    /// member can write the key, so only the founder's entry counts.
+    pub(crate) async fn state_ticket(&self) -> anyhow::Result<Option<DocTicket>> {
+        let stream = self.doc.get_many(Query::key_exact(STATE_DOC_KEY)).await?;
+        let mut stream = std::pin::pin!(stream);
+        while let Some(entry) = stream.next().await.transpose()? {
+            let founder = PublicKey::from_bytes(entry.author().as_bytes())
+                .is_ok_and(|author| self.cluster_id.is_founder(author));
+            if !founder {
+                tracing::debug!("ignoring a state-doc entry not written by the founder");
+                continue;
+            }
+            // Content still downloading counts once it is here.
+            let Ok(bytes) = self.blobs.blobs().get_bytes(entry.content_hash()).await else {
+                continue;
+            };
+            match std::str::from_utf8(&bytes)
+                .map_err(anyhow::Error::from)
+                .and_then(|text| Ok(text.parse::<DocTicket>()?))
+            {
+                Ok(ticket) => return Ok(Some(ticket)),
+                Err(e) => tracing::warn!(error = %e, "ignoring an invalid state-doc entry"),
+            }
         }
+        Ok(None)
+    }
+
+    /// Names the state document for the whole cluster. Only the founder's
+    /// entry counts.
+    pub(crate) async fn set_state_ticket(&self, ticket: &DocTicket) -> anyhow::Result<()> {
+        self.doc
+            .set_bytes(self.author, STATE_DOC_KEY, ticket.to_string().into_bytes())
+            .await?;
         Ok(())
     }
 
@@ -460,82 +526,9 @@ mod tests {
     use crate::join::JoinClaims;
     use crate::removal::RemovalClaims;
     use crate::signed::tests::root_key;
+    use crate::test_support::{TestNode, test_node};
     use iroh_docs::protocol::Docs;
-    use iroh_gossip::net::Gossip;
     use ssh_key::PrivateKey;
-
-    struct TestNode {
-        _dir: tempfile::TempDir,
-        db: Db,
-        key: SecretKey,
-        endpoint: iroh::Endpoint,
-        blobs: iroh_blobs::store::mem::MemStore,
-        docs: Docs,
-        _router: iroh::protocol::Router,
-    }
-
-    impl TestNode {
-        fn id(&self) -> PublicKey {
-            self.endpoint.id()
-        }
-
-        /// Initializes a cluster on this node, as `orchester init` does.
-        fn found(&self, key: &PrivateKey) -> ClusterId {
-            let cluster_id = ClusterId::founded_by(self.id());
-            self.db
-                .enter_cluster(key.public_key(), cluster_id.as_bytes(), None)
-                .unwrap();
-            cluster_id
-        }
-
-        async fn registry(&self) -> NodeRegistry {
-            NodeRegistry::open(&self.db, &self.docs, &self.blobs, &self.key)
-                .await
-                .unwrap()
-                .0
-        }
-    }
-
-    async fn test_node() -> TestNode {
-        let dir = tempfile::tempdir().unwrap();
-        let config = orchester_config::AppConfig {
-            data_dir: dir.path().join("data").to_string_lossy().into_owned(),
-            ..Default::default()
-        };
-        let db = Db::open(&config).unwrap();
-        let key = crate::node_identity::load_or_create(&db).unwrap();
-        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
-            .secret_key(key.clone())
-            .relay_mode(iroh::RelayMode::Disabled)
-            .bind()
-            .await
-            .expect("endpoint should bind");
-        let blobs = iroh_blobs::store::mem::MemStore::new();
-        let gossip = Gossip::builder().spawn(endpoint.clone());
-        let docs = Docs::memory()
-            .spawn(endpoint.clone(), (*blobs).clone(), gossip.clone())
-            .await
-            .expect("docs engine should spawn");
-        // Serves the document, so another test node can sync with this one.
-        let router = iroh::protocol::Router::builder(endpoint.clone())
-            .accept(
-                iroh_blobs::ALPN,
-                iroh_blobs::BlobsProtocol::new(&blobs, None),
-            )
-            .accept(iroh_gossip::ALPN, gossip)
-            .accept(iroh_docs::ALPN, docs.clone())
-            .spawn();
-
-        TestNode {
-            _dir: dir,
-            db,
-            key,
-            endpoint,
-            blobs,
-            docs,
-            _router: router,
-        }
-    }
 
     fn token(key: &PrivateKey, cluster_id: ClusterId, node_id: PublicKey) -> JoinToken {
         JoinToken::sign(

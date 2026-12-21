@@ -200,7 +200,7 @@ done_when = [
     "cargo test -p daemon cluster_state::tests::the_state_document_is_the_one_the_founder_named",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D3.4"

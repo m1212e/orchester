@@ -1,0 +1,571 @@
+//! The cluster state: every node folds the signed operations in the state
+//! document into the same snapshot (orchester.md §7, Part III "Where state
+//! lives").
+//!
+//! The state document is an iroh-docs document of its own that holds only
+//! `ops/<hex hash>` entries. The founder creates it and names it in the
+//! registry under `state-doc`; every other node opens it from there.
+
+// The control socket uses it from D3.4 on.
+#![allow(dead_code)]
+
+use anyhow::Context;
+use db::Db;
+use iroh::{EndpointAddr, PublicKey};
+#[cfg(test)]
+use iroh_docs::DocTicket;
+use iroh_docs::api::protocol::{AddrInfoOptions, ShareMode};
+use iroh_docs::api::{Doc, DocsApi};
+use iroh_docs::engine::LiveEvent;
+use iroh_docs::store::Query;
+use iroh_docs::{AuthorId, NamespaceId};
+use n0_future::StreamExt;
+use state::{Authority, OpHash, Outcome, SignedOperation, Snapshot};
+use std::collections::btree_map::Entry as MapEntry;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::watch;
+
+use crate::node_registry::{LiveEvents, NodeRegistry};
+
+const OPS_PREFIX: &[u8] = b"ops/";
+const MAX_OPERATION_BYTES: u64 = 1024 * 1024;
+
+/// This node's view of the cluster state: the operations it holds and the
+/// snapshot folded from them, published on a watch channel.
+#[derive(Debug, Clone)]
+pub(crate) struct ClusterState {
+    inner: Arc<Inner>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    registry: NodeRegistry,
+    authority: Authority,
+    /// The state document, once this node has it.
+    doc: OnceLock<Doc>,
+    snapshot: watch::Sender<Arc<Snapshot>>,
+    ops: Mutex<BTreeMap<OpHash, SignedOperation>>,
+    /// Reading the document and submitting take turns, so a read that
+    /// started before a submit cannot hide the submitted operation.
+    turn: tokio::sync::Mutex<()>,
+    /// Invalid and conflicting operations already logged.
+    reported: Mutex<HashSet<OpHash>>,
+}
+
+impl ClusterState {
+    /// An empty state, until [`ClusterState::open`] finds the document.
+    pub(crate) fn new(registry: &NodeRegistry) -> Self {
+        let (snapshot, _) = watch::channel(Arc::new(Snapshot::default()));
+        Self {
+            inner: Arc::new(Inner {
+                registry: registry.clone(),
+                authority: Authority {
+                    root_key: registry.root_key().clone(),
+                },
+                doc: OnceLock::new(),
+                snapshot,
+                ops: Mutex::new(BTreeMap::new()),
+                turn: tokio::sync::Mutex::new(()),
+                reported: Mutex::new(HashSet::new()),
+            }),
+        }
+    }
+
+    /// Reads every `ops/` entry, folds, publishes, and keeps folding as
+    /// entries arrive.
+    pub(crate) async fn start(
+        db: &Db,
+        registry: &NodeRegistry,
+        docs: &DocsApi,
+    ) -> anyhow::Result<Self> {
+        let state = Self::new(registry);
+        state.open(db, docs).await?;
+        Ok(state)
+    }
+
+    /// Opens the state document: the one this node opened before, the one
+    /// the founder named in the registry, or, on the founder, a new one. A
+    /// node that finds none yet keeps the empty snapshot and opens the
+    /// document as soon as the founder's entry arrives.
+    pub(crate) async fn open(&self, db: &Db, docs: &DocsApi) -> anyhow::Result<()> {
+        let registry = &self.inner.registry;
+        let store = db.registry();
+        let named = registry.state_ticket().await?;
+
+        let (doc, peers) = if let Some(id) = store.state_id()? {
+            let doc = docs
+                .open(NamespaceId::from(id))
+                .await?
+                .context("the state document is missing")?;
+            (doc, named.map(|ticket| ticket.nodes).unwrap_or_default())
+        } else if let Some(ticket) = named {
+            let doc = docs.import_namespace(ticket.capability).await?;
+            store.set_state_id(doc.id().as_bytes())?;
+            (doc, ticket.nodes)
+        } else if registry.is_founder()? {
+            let doc = docs.create().await?;
+            store.set_state_id(doc.id().as_bytes())?;
+            (doc, Vec::new())
+        } else {
+            tracing::info!("the cluster has no state document yet; waiting for the founder's");
+            tokio::spawn(self.clone().wait_for_document(docs.clone()));
+            return Ok(());
+        };
+
+        if registry.is_founder()? && registry.state_ticket().await?.is_none() {
+            let ticket = doc
+                .share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
+                .await?;
+            registry.set_state_ticket(&ticket).await?;
+        }
+        self.attach(doc, peers).await
+    }
+
+    /// Waits for the founder's `state-doc` entry, then opens the document.
+    /// Its id is stored on the next start, which finds the entry.
+    async fn wait_for_document(self, docs: DocsApi) {
+        let opened = async {
+            let mut events: LiveEvents = self.inner.registry.subscribe().await?;
+            loop {
+                if let Some(ticket) = self.inner.registry.state_ticket().await? {
+                    let doc = docs.import_namespace(ticket.capability).await?;
+                    return self.attach(doc, ticket.nodes).await;
+                }
+                match events.next().await {
+                    Some(event) => {
+                        event?;
+                    }
+                    None => anyhow::bail!("the registry stopped"),
+                }
+            }
+        };
+        match opened.await {
+            Ok(()) => tracing::info!("opened the cluster's state document"),
+            Err(e) => tracing::error!(error = %e, "could not open the cluster's state document"),
+        }
+    }
+
+    /// Starts using `doc`: reads it, keeps reading it as entries arrive, and
+    /// syncs it with the other members.
+    async fn attach(&self, doc: Doc, mut peers: Vec<EndpointAddr>) -> anyhow::Result<()> {
+        let events = doc.subscribe().await?;
+        if self.inner.doc.set(doc.clone()).is_err() {
+            anyhow::bail!("the state document is already open");
+        }
+        self.reread().await?;
+        tokio::spawn(self.clone().follow(Box::pin(events)));
+
+        let own_id = self.inner.registry.own_id()?;
+        peers.retain(|peer| peer.id != own_id);
+        for peer in self.inner.registry.peers(own_id).await? {
+            if !peers.iter().any(|known| known.id == peer.id) {
+                peers.push(peer);
+            }
+        }
+        // Even without peers, so the others can sync with this node.
+        doc.start_sync(peers).await?;
+        Ok(())
+    }
+
+    /// Reads the document again whenever an entry or its content arrives.
+    async fn follow(self, mut events: LiveEvents) {
+        while let Some(event) = events.next().await {
+            let changed = matches!(
+                event,
+                Ok(LiveEvent::InsertLocal { .. }
+                    | LiveEvent::InsertRemote { .. }
+                    | LiveEvent::ContentReady { .. }
+                    | LiveEvent::PendingContentReady)
+            );
+            if changed && let Err(e) = self.reread().await {
+                tracing::warn!(error = %e, "could not read the state document");
+            }
+        }
+    }
+
+    /// Reads every `ops/` entry of every author and folds them.
+    async fn reread(&self) -> anyhow::Result<()> {
+        let Some(doc) = self.inner.doc.get() else {
+            return Ok(());
+        };
+        let _turn = self.inner.turn.lock().await;
+        let stream = doc.get_many(Query::key_prefix(OPS_PREFIX)).await?;
+        let mut stream = std::pin::pin!(stream);
+        let mut ops = BTreeMap::new();
+        while let Some(entry) = stream.next().await.transpose()? {
+            let Some(key) = hash_of_key(entry.key()) else {
+                tracing::debug!("ignoring an entry that names no operation");
+                continue;
+            };
+            if entry.content_len() > MAX_OPERATION_BYTES {
+                tracing::warn!(%key, "ignoring an operation larger than 1 MiB");
+                continue;
+            }
+            // Content synced from another node may still be downloading;
+            // it counts once it is here.
+            let Ok(bytes) = self
+                .inner
+                .registry
+                .blobs()
+                .blobs()
+                .get_bytes(entry.content_hash())
+                .await
+            else {
+                continue;
+            };
+            let Ok(operation) = SignedOperation::from_bytes(&bytes) else {
+                tracing::debug!(%key, "ignoring an entry that is not an operation");
+                continue;
+            };
+            keep(&mut ops, key, operation);
+        }
+        *self.inner.ops.lock().expect("ops lock is not poisoned") = ops;
+        self.fold();
+        Ok(())
+    }
+
+    /// Verifies the signature (not the authorization), writes
+    /// `ops/<hex hash>` as this node's author, and returns the hash.
+    pub(crate) async fn submit(&self, operation: &SignedOperation) -> anyhow::Result<OpHash> {
+        operation
+            .verify()
+            .map_err(|e| anyhow::anyhow!("The operation is not validly signed: {e:#}"))?;
+        let bytes = operation.to_bytes();
+        if bytes.len() as u64 > MAX_OPERATION_BYTES {
+            anyhow::bail!("The operation is larger than 1 MiB");
+        }
+        let doc = self.inner.doc.get().context(
+            "This node has not received the cluster's state document yet. Try again in a moment.",
+        )?;
+        let hash = operation.hash();
+
+        let _turn = self.inner.turn.lock().await;
+        doc.set_bytes(self.author()?, key_of(hash), bytes).await?;
+        keep(
+            &mut self.inner.ops.lock().expect("ops lock is not poisoned"),
+            hash,
+            operation.clone(),
+        );
+        self.fold();
+        Ok(hash)
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
+        self.inner.snapshot.borrow().clone()
+    }
+
+    /// For what acts on cluster state (owners, the reconciler, DNS, power).
+    #[allow(dead_code)]
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<Snapshot>> {
+        self.inner.snapshot.subscribe()
+    }
+
+    fn author(&self) -> anyhow::Result<AuthorId> {
+        Ok(author_of(self.inner.registry.own_id()?))
+    }
+
+    /// Folds the operations held and publishes the snapshot.
+    fn fold(&self) {
+        let snapshot = {
+            let ops = self.inner.ops.lock().expect("ops lock is not poisoned");
+            state::fold(&ops, &self.inner.authority)
+        };
+        self.report(&snapshot);
+        self.inner.snapshot.send_replace(Arc::new(snapshot));
+    }
+
+    /// Logs each new invalid or conflicting operation once.
+    fn report(&self, snapshot: &Snapshot) {
+        let mut reported = self
+            .inner
+            .reported
+            .lock()
+            .expect("reported lock is not poisoned");
+        for (hash, outcome) in &snapshot.outcomes {
+            match outcome {
+                Outcome::Applied => {}
+                Outcome::Invalid { reason } => {
+                    if reported.insert(*hash) {
+                        tracing::warn!(%hash, %reason, "invalid operation");
+                    }
+                }
+                Outcome::Conflict { current } => {
+                    if reported.insert(*hash) {
+                        let current = current.map(|c| c.to_string()).unwrap_or_default();
+                        tracing::info!(%hash, %current, "conflicting operation");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn doc(&self) -> Option<&Doc> {
+        self.inner.doc.get()
+    }
+}
+
+/// Keeps one operation per key: two entries under the same key from
+/// different authors are the same bytes, or one of them is wrong, so the one
+/// whose bytes hash to the key wins.
+fn keep(ops: &mut BTreeMap<OpHash, SignedOperation>, key: OpHash, operation: SignedOperation) {
+    match ops.entry(key) {
+        MapEntry::Vacant(vacant) => {
+            vacant.insert(operation);
+        }
+        MapEntry::Occupied(mut occupied) => {
+            if occupied.get().hash() != key && operation.hash() == key {
+                occupied.insert(operation);
+            }
+        }
+    }
+}
+
+fn key_of(hash: OpHash) -> Vec<u8> {
+    let mut key = OPS_PREFIX.to_vec();
+    key.extend_from_slice(hash.to_string().as_bytes());
+    key
+}
+
+fn hash_of_key(key: &[u8]) -> Option<OpHash> {
+    std::str::from_utf8(key.strip_prefix(OPS_PREFIX)?)
+        .ok()?
+        .parse()
+        .ok()
+}
+
+/// The docs author of a node: its node key.
+fn author_of(node_id: PublicKey) -> AuthorId {
+    AuthorId::from(node_id.as_bytes())
+}
+
+/// The ticket a node shares for the state document.
+#[cfg(test)]
+async fn ticket_of(doc: &Doc) -> DocTicket {
+    doc.share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses)
+        .await
+        .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster_id::ClusterId;
+    use crate::join::{JoinClaims, JoinToken};
+    use crate::signed::tests::root_key;
+    use crate::test_support::{TestNode, test_node};
+    use ssh_key::PrivateKey;
+    use state::{Hlc, Operation, sign_with};
+    use std::time::Duration;
+    use types::{Container, ContainerSpec};
+
+    fn deploy(name: &str, seq: u64) -> Operation {
+        Operation::Deploy {
+            root: name.parse().unwrap(),
+            containers: vec![Container {
+                space: name.parse().unwrap(),
+                name: "web".to_owned(),
+                spec: ContainerSpec {
+                    image: "nginx".to_owned(),
+                    replicas: 1,
+                    volumes: vec![],
+                    env: Default::default(),
+                    ports: vec![],
+                    resources: None,
+                    pin: None,
+                    proxy: None,
+                    backend: None,
+                    command: None,
+                    power: None,
+                },
+            }],
+            seq,
+        }
+    }
+
+    fn signed(key: &PrivateKey, operation: &Operation) -> SignedOperation {
+        sign_with(key, operation, vec![], Hlc::now(None))
+    }
+
+    /// A founder with its registry and state, reachable by other test nodes.
+    async fn founder(key: &PrivateKey) -> (TestNode, ClusterId, NodeRegistry, ClusterState) {
+        let node = test_node().await;
+        let cluster_id = node.found(key);
+        let registry = node.registry().await;
+        registry
+            .register(
+                node.id(),
+                Vec::new(),
+                node.endpoint.addr().ip_addrs().copied().collect(),
+            )
+            .await
+            .unwrap();
+        let state = ClusterState::start(&node.db, &registry, &node.docs)
+            .await
+            .unwrap();
+        (node, cluster_id, registry, state)
+    }
+
+    /// Lets a new node join through `through`, as `orchester join` and the
+    /// first daemon start do.
+    async fn join(
+        through: &NodeRegistry,
+        key: &PrivateKey,
+        cluster_id: ClusterId,
+    ) -> (TestNode, NodeRegistry) {
+        let node = test_node().await;
+        let token = JoinToken::sign(
+            key,
+            &JoinClaims::new(cluster_id, node.id(), Duration::from_secs(60)),
+        );
+        through.admit(node.id(), &token).await.unwrap();
+        let ticket = through.share().await.unwrap().to_string();
+        node.db
+            .enter_cluster(key.public_key(), cluster_id.as_bytes(), Some(&ticket))
+            .unwrap();
+        let (registry, first_sync) =
+            NodeRegistry::open(&node.db, &node.docs, &node.blobs, &node.key)
+                .await
+                .unwrap();
+        registry
+            .finish_first_sync(&node.db, first_sync.unwrap())
+            .await
+            .unwrap();
+        (node, registry)
+    }
+
+    /// Polls `check` for up to 10 s.
+    async fn eventually(mut check: impl FnMut() -> bool) -> bool {
+        for _ in 0..100 {
+            if check() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        check()
+    }
+
+    #[tokio::test]
+    async fn a_submitted_operation_is_folded_into_the_snapshot() {
+        let key = root_key();
+        let (_node, _, _, state) = founder(&key).await;
+        let operation = signed(&key, &deploy("my-app", 1));
+
+        let hash = state.submit(&operation).await.unwrap();
+
+        assert_eq!(hash, operation.hash());
+        let snapshot = state.snapshot();
+        assert!(
+            snapshot
+                .deployments
+                .contains_key(&"my-app".parse().unwrap())
+        );
+        assert_eq!(snapshot.outcomes[&hash], Outcome::Applied);
+    }
+
+    #[tokio::test]
+    async fn an_operation_synced_from_another_node_is_folded() {
+        let key = root_key();
+        let (_founder, cluster_id, registry, state) = founder(&key).await;
+        let (member, member_registry) = join(&registry, &key, cluster_id).await;
+        let member_state = ClusterState::start(&member.db, &member_registry, &member.docs)
+            .await
+            .unwrap();
+
+        let hash = state
+            .submit(&signed(&key, &deploy("my-app", 1)))
+            .await
+            .unwrap();
+
+        assert!(
+            eventually(|| member_state.snapshot().outcomes.get(&hash) == Some(&Outcome::Applied))
+                .await,
+            "the member never folded the operation"
+        );
+        assert!(
+            member_state
+                .snapshot()
+                .deployments
+                .contains_key(&"my-app".parse().unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_entry_stored_under_the_wrong_hash_is_ignored() {
+        let key = root_key();
+        let (node, _, _registry, state) = founder(&key).await;
+        let operation = signed(&key, &deploy("my-app", 1));
+        let other = OpHash([7; 32]);
+
+        state
+            .doc()
+            .unwrap()
+            .set_bytes(author_of(node.id()), key_of(other), operation.to_bytes())
+            .await
+            .unwrap();
+
+        assert!(
+            eventually(|| state.snapshot().outcomes.contains_key(&other)).await,
+            "the entry was never read"
+        );
+        let snapshot = state.snapshot();
+        assert!(matches!(snapshot.outcomes[&other], Outcome::Invalid { .. }));
+        assert!(snapshot.deployments.is_empty());
+    }
+
+    #[tokio::test]
+    async fn submit_refuses_a_bad_signature() {
+        let key = root_key();
+        let (_node, _, _, state) = founder(&key).await;
+        let mut operation = signed(&key, &deploy("my-app", 1));
+        operation.payload = postcard::to_stdvec(&deploy("other", 1)).unwrap();
+
+        let error = state.submit(&operation).await.unwrap_err();
+
+        assert!(error.to_string().contains("not validly signed"), "{error}");
+        let stream = state
+            .doc()
+            .unwrap()
+            .get_many(Query::key_prefix(OPS_PREFIX))
+            .await
+            .unwrap();
+        assert_eq!(std::pin::pin!(stream).count().await, 0);
+        assert!(state.snapshot().outcomes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_state_document_is_the_one_the_founder_named() {
+        let key = root_key();
+        let (founder_node, cluster_id, registry, state) = founder(&key).await;
+        let (member, member_registry) = join(&registry, &key, cluster_id).await;
+
+        // The member names a document of its own.
+        let own = member.docs.create().await.unwrap();
+        member_registry
+            .set_state_ticket(&ticket_of(&own).await)
+            .await
+            .unwrap();
+        let member_state = ClusterState::start(&member.db, &member_registry, &member.docs)
+            .await
+            .unwrap();
+
+        let founders = state.doc().unwrap().id();
+        assert_eq!(member_state.doc().unwrap().id(), founders);
+        assert_eq!(
+            member_registry
+                .state_ticket()
+                .await
+                .unwrap()
+                .unwrap()
+                .capability
+                .id(),
+            founders
+        );
+        // The founder keeps its own document after a restart, too.
+        let again = ClusterState::start(&founder_node.db, &registry, &founder_node.docs)
+            .await
+            .unwrap();
+        assert_eq!(again.doc().unwrap().id(), founders);
+    }
+}
