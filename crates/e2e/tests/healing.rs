@@ -135,3 +135,60 @@ fn a_returning_node_stops_its_moved_container() {
     assert!(runtime_runs_no_replica(&cluster, n));
     assert_eq!(running_on(&cluster).len(), 1);
 }
+
+/// The `(container, replica, node)` of each row of `ps`.
+fn placements_in(rows: &[Vec<String>]) -> Vec<(String, String, String)> {
+    rows.iter()
+        .map(|row| (row[0].clone(), row[1].clone(), row[2].clone()))
+        .collect()
+}
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn the_minority_side_of_a_partition_starts_nothing() {
+    let (cluster, a) = running("heal-partition");
+    let before = ps_rows(&cluster, Some(a)).expect("ps --local answers on the node");
+    let majority: Vec<usize> = (1..=3).filter(|n| *n != a).collect();
+    let alone = format!("node{a}");
+
+    cluster.partition(&[a]);
+
+    // The majority side moves the container to one of its nodes.
+    let via = format!("node{}", majority[0]);
+    let ps_majority = || {
+        let listed = cluster.admin(&["ps", "--via", &via]);
+        if listed.success && listed.stdout.starts_with("CONTAINER") {
+            listed
+                .stdout
+                .lines()
+                .skip(1)
+                .map(|line| line.split_whitespace().map(str::to_owned).collect())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
+    eventually_within(MOVE_WITHIN, "the majority side runs my-app/web", || {
+        let nodes = running_in(&ps_majority());
+        nodes.len() == 1 && nodes[0] != alone
+    });
+    // A, alone, keeps its replica running and writes no placement.
+    let during = ps_rows(&cluster, Some(a)).expect("ps --local answers on the cut-off node");
+    assert_eq!(placements_in(&during), placements_in(&before));
+    let listed = cluster
+        .node(a, &["helper", "check", "--list"])
+        .expect_success();
+    assert!(
+        listed
+            .lines()
+            .any(|line| line.starts_with("my-app/web/0 ") && line.ends_with(" Running")),
+        "{listed}"
+    );
+
+    cluster.heal();
+
+    eventually_within(MOVE_WITHIN, "exactly one replica runs", || {
+        let nodes = running_in(&ps_majority());
+        nodes.len() == 1 && nodes[0] != alone && runtime_runs_no_replica(&cluster, a)
+    });
+}

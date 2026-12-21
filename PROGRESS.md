@@ -562,3 +562,9 @@ delete earlier entries. Format:
 - Verified: `just check`, e2e `healing.rs` (2 passed), `runtime.rs` and `scheduler.rs` (8 passed) with the volume.
 - Ruling (docs/questions.md Q61): "the returning node's runtime lists it stopped" is checked as "lists no running replica of it" — the reconciler (D8.5) stops and then deletes a replica that moved away, so it is not listed at all — a regression that only stops without deleting would pass too.
 - Ruling (docs/questions.md Q61): `/var/lib/containerd` becomes a volume for every e2e node — the spec's returning node must find its old container — each e2e cluster keeps its pulled images on the Docker host's disk until `down --volumes`.
+
+## 2026-12-21 20:46 UTC — D9.6 — done
+- e2e: `Cluster::partition(alone)` (`docker network disconnect <project>_default <project>-node<n>-1`, remembered in a `RefCell<Vec<usize>>`) and `Cluster::heal()` (reconnects them with their machine name as alias); `Drop` heals before `down`. Test `healing.rs` `the_minority_side_of_a_partition_starts_nothing`: the majority side (`ps --via` one of its nodes) runs the replica elsewhere within 60 s; on the cut-off node `ps --local` shows the same `(container, replica, node)` rows as before the cut and its runtime still runs the replica; after healing, within 60 s one replica runs (on the majority side) and the cut-off node's runtime runs none.
+- No daemon change was needed. The test passed on its first run (it could not compile before `partition`).
+- Verified: `cargo fmt`, `clippy`, e2e `the_minority_side_of_a_partition_starts_nothing`.
+- Ruling (docs/questions.md Q61, as D9.5): "lists its old replica stopped" is checked as "runs no replica of it" — the reconciler deletes what it stops — see Q61. `ps --local` on A is compared by container, replica and node only — the status and message columns may change while A sees the others die — none.

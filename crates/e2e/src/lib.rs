@@ -2,6 +2,7 @@
 //! containers, set up from an admin container over SSH the way an admin sets
 //! up real machines. See `docker/compose.yaml`; `just e2e` runs the tests.
 
+use std::cell::RefCell;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -44,6 +45,8 @@ impl Output {
 pub struct Cluster {
     project: String,
     file: &'static str,
+    /// The machines [`Cluster::partition`] cut off, until [`Cluster::heal`].
+    cut_off: RefCell<Vec<usize>>,
 }
 
 impl Cluster {
@@ -70,6 +73,7 @@ impl Cluster {
         let cluster = Self {
             project: format!("orchester-e2e-{name}"),
             file,
+            cut_off: RefCell::new(Vec::new()),
         };
         // What an interrupted run may have left behind.
         cluster.compose(&["down", "--volumes"], None);
@@ -223,6 +227,53 @@ impl Cluster {
         );
     }
 
+    /// Cuts the machines `alone` off the cluster's network: each is
+    /// disconnected from the compose project's default network. The
+    /// admin's machine stays on it and reaches the other side; commands run
+    /// on a cut-off machine with [`Cluster::node`], which does not use the
+    /// network.
+    #[track_caller]
+    pub fn partition(&self, alone: &[usize]) {
+        for &n in alone {
+            let cut = self.docker(&["network", "disconnect", &self.network(), &self.container(n)]);
+            assert!(cut.success, "{}", cut.stderr);
+            self.cut_off.borrow_mut().push(n);
+        }
+    }
+
+    /// Reconnects every machine [`Cluster::partition`] cut off.
+    #[track_caller]
+    pub fn heal(&self) {
+        let cut_off = std::mem::take(&mut *self.cut_off.borrow_mut());
+        for n in cut_off {
+            let healed = self.reconnect(n);
+            assert!(healed.success, "{}", healed.stderr);
+        }
+    }
+
+    /// Connects the machine `nodeN` to the default network again, under
+    /// its own name.
+    fn reconnect(&self, n: usize) -> Output {
+        self.docker(&[
+            "network",
+            "connect",
+            "--alias",
+            &machine(n),
+            &self.network(),
+            &self.container(n),
+        ])
+    }
+
+    /// The compose project's default network.
+    fn network(&self) -> String {
+        format!("{}_default", self.project)
+    }
+
+    /// The Docker container of the machine `nodeN`.
+    fn container(&self, n: usize) -> String {
+        format!("{}-{}-1", self.project, machine(n))
+    }
+
     /// The network namespaces on the machine `nodeN` (`ip netns list`),
     /// by name.
     #[track_caller]
@@ -260,9 +311,18 @@ impl Cluster {
     }
 
     fn compose(&self, args: &[&str], stdin: Option<&str>) -> Output {
+        let mut command = vec!["compose", "--file", self.file, "--project-name"];
+        command.push(&self.project);
+        command.extend(args);
+        self.run_docker(&command, stdin)
+    }
+
+    fn docker(&self, args: &[&str]) -> Output {
+        self.run_docker(args, None)
+    }
+
+    fn run_docker(&self, args: &[&str], stdin: Option<&str>) -> Output {
         let mut child = Command::new("docker")
-            .args(["compose", "--file", self.file, "--project-name"])
-            .arg(&self.project)
             .args(args)
             .stdin(if stdin.is_some() {
                 Stdio::piped()
@@ -292,6 +352,12 @@ impl Cluster {
 
 impl Drop for Cluster {
     fn drop(&mut self) {
+        // Heal a partition first, so `down` finds every machine where
+        // compose put it.
+        let cut_off = std::mem::take(&mut *self.cut_off.borrow_mut());
+        for n in cut_off {
+            let _ = self.reconnect(n);
+        }
         if std::thread::panicking() {
             let logs = self.compose(&["logs"], None);
             eprintln!("--- machines of {} ---\n{}", self.project, logs.stdout);
