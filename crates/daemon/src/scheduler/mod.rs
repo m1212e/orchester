@@ -2,3 +2,4 @@
 //! runs.
 
 pub(crate) mod owner;
+pub(crate) mod score;

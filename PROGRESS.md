@@ -403,3 +403,9 @@ delete earlier entries. Format:
 - Ruling: an entry whose decoded container/replica differ from its key is dropped before `resolve` — a member could otherwise shadow another replica's key — none.
 - Ruling: membership of writers is checked with `Members::is_member` (join tokens, rotations), not the `nodes/` list — the spec says "a member" — a member that never wrote `nodes/` still counts.
 - Ruling: entries of one author with equal fencing and hash (impossible under one docs key) are ordered by their postcard bytes, so `resolve` is total — none.
+
+## 2026-12-22 03:05 UTC — D8.3 — done
+- New `daemon::scheduler::score`: `Candidate` and `choose` — drops candidates hosting a replica of the same container and those with less free memory than `resources.memory_mb`; scores `free_cpu_millicores / 1000 + free_memory_mb / 1024 − containers / 10` (`f64`); among the equal best, the first in `rendezvous_order(container path)`.
+- Tests: the four named `scheduler::score::tests`, red first with `--red` (`todo!` stub).
+- Verified: `scripts/done-when D8.3` passes.
+- Ruling: scores tie only when exactly equal as `f64` — the spec says "ties" — two nodes a rounding apart are not tied.

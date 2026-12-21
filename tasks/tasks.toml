@@ -680,7 +680,7 @@ done_when = [
     "cargo test -p daemon scheduler::score::tests::ties_are_broken_deterministically",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D8.4"
