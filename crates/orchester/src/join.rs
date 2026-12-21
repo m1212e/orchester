@@ -1,9 +1,9 @@
 use anyhow::Context;
 use clap::Args;
-use config::AppConfig;
 use daemon::join::{JoinToken, join_cluster};
 use db::Db;
 use iroh::{EndpointAddr, TransportAddr};
+use orchester_config::AppConfig;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};

@@ -98,3 +98,7 @@ delete earlier entries. Format:
 - Tests: `limit::tests::refuses_beyond_the_limit_and_frees_on_drop`, `control::tests::a_silent_client_is_dropped` (paused tokio clock), both red first.
 - Verified: `scripts/done-when R6 --red`, then `scripts/done-when R6` passes; full `just e2e` passes (14).
 - Ruling: the removal protocol's own unit tests build `RemovalNotices` with `ConnectionLimit::new(1)` — they send one notice each — none.
+
+## 2026-12-21 11:59 UTC — R7 — done
+- `crates/config` is now the package `orchester-config` (directory unchanged); its `[lib] doctest = false` workaround is gone. `db`, `daemon`, `orchester` and `testkit` depend on `orchester-config` and use `orchester_config::…`; inside `crates/config`, `config::` still means the crates.io `config` dependency.
+- Verified: `scripts/done-when R7` passes (`cargo metadata` names `orchester-config`, no `doctest` line, `cargo test --workspace --doc`, `just check`). R5's tests now run as `cargo test -p orchester-config tests::…` (both pass); the `-p config` entries in R5's `done_when` now name only the crates.io crate (Q23).

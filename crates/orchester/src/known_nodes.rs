@@ -1,5 +1,5 @@
 use anyhow::Context;
-use config::AppConfig;
+use orchester_config::AppConfig;
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};

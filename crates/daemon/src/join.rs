@@ -2,12 +2,12 @@
 //! new node uses to present it to a node of the cluster.
 
 use anyhow::Context;
-use config::AppConfig;
 use db::Db;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr};
 use iroh_docs::DocTicket;
+use orchester_config::AppConfig;
 use serde::{Deserialize, Serialize};
 use ssh_key::PublicKey;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

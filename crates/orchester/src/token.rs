@@ -1,7 +1,7 @@
 use clap::{Args, Subcommand};
-use config::AppConfig;
 use daemon::cluster_id::ClusterId;
 use daemon::join::{JoinClaims, JoinToken, MAX_TOKEN_VALIDITY};
+use orchester_config::AppConfig;
 use std::time::Duration;
 
 use crate::join::Peer;

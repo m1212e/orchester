@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow   = { workspace = true }
 tokio    = { workspace = true }
-config   = { path = "../config" }
+orchester-config = { path = "../config" }
 daemon   = { path = "../daemon", features = ["test-util"] }
 db       = { path = "../db" }
 types    = { path = "../types" }

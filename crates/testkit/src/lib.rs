@@ -11,7 +11,6 @@ mod runtime;
 pub use runtime::{Call, MockContainerRuntime};
 
 use anyhow::Context;
-use config::AppConfig;
 use daemon::cluster_id::ClusterId;
 use daemon::join::{JoinClaims, JoinToken, join_cluster};
 use daemon::node_info::NodeInfo;
@@ -19,6 +18,7 @@ use daemon::signed::test_root_key;
 use daemon::{control, node_identity};
 use db::Db;
 use iroh::{EndpointAddr, TransportAddr};
+use orchester_config::AppConfig;
 use std::future::Future;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;

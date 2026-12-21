@@ -642,16 +642,6 @@ dependencies = [
 
 [[package]]
 name = "config"
-version = "0.1.0"
-dependencies = [
- "config 0.15.24",
- "dirs",
- "serde",
- "tempfile",
-]
-
-[[package]]
-name = "config"
 version = "0.15.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b34d0237145f33580b89724f75d16950efd3e2c91b2d823917ecb69ec7f84f0"
@@ -944,7 +934,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
- "config 0.1.0",
  "data-encoding",
  "db",
  "ed25519-dalek 2.2.0",
@@ -953,6 +942,7 @@ dependencies = [
  "iroh-docs",
  "iroh-gossip",
  "n0-future",
+ "orchester-config",
  "postcard",
  "serde",
  "sha2 0.10.9",
@@ -1028,7 +1018,7 @@ name = "db"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "config 0.1.0",
+ "orchester-config",
  "redb 4.1.0",
  "ssh-key",
  "tempfile",
@@ -3524,13 +3514,13 @@ dependencies = [
  "anyhow",
  "clap",
  "compose",
- "config 0.1.0",
  "daemon",
  "db",
  "dirs",
  "humantime",
  "inquire",
  "iroh",
+ "orchester-config",
  "ratatui",
  "serde",
  "ssh-agent-client-rs",
@@ -3541,6 +3531,16 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "types",
+]
+
+[[package]]
+name = "orchester-config"
+version = "0.1.0"
+dependencies = [
+ "config",
+ "dirs",
+ "serde",
+ "tempfile",
 ]
 
 [[package]]
@@ -5346,11 +5346,11 @@ name = "testkit"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "config 0.1.0",
  "daemon",
  "db",
  "futures-core",
  "iroh",
+ "orchester-config",
  "ssh-key",
  "tempfile",
  "tokio",

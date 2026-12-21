@@ -121,13 +121,13 @@ struct ConfigArgs {
         env = "ORCHESTER_RUNTIME",
         help = "The container runtime of this node: containerd or podman [default: containerd]"
     )]
-    runtime: Option<config::Runtime>,
+    runtime: Option<orchester_config::Runtime>,
 }
 
 impl ConfigArgs {
     /// Overrides the loaded config with the settings given on the command
     /// line or in the environment.
-    fn apply(&self, config: &mut config::AppConfig) {
+    fn apply(&self, config: &mut orchester_config::AppConfig) {
         let text = |path: &PathBuf| path.to_string_lossy().into_owned();
 
         if let Some(data_dir) = &self.data_dir {
@@ -258,7 +258,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let mut config = config::AppConfig::load(cli.config.config.as_deref())?;
+    let mut config = orchester_config::AppConfig::load(cli.config.config.as_deref())?;
     cli.config.apply(&mut config);
 
     // Only commands that run on the node itself open its database.
@@ -407,7 +407,7 @@ mod tests {
             "--runtime",
             "podman",
         ]);
-        let mut config = config::AppConfig::default();
+        let mut config = orchester_config::AppConfig::default();
 
         cli.config.apply(&mut config);
 
@@ -416,7 +416,7 @@ mod tests {
         assert_eq!(config.client_dir, "/tmp/client");
         assert_eq!(config.cluster_file, None);
         assert!(!config.n0_services);
-        assert_eq!(config.runtime, config::Runtime::Podman);
+        assert_eq!(config.runtime, orchester_config::Runtime::Podman);
     }
 
     #[test]

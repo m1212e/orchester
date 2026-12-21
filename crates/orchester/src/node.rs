@@ -1,8 +1,8 @@
 use anyhow::Context;
 use clap::{Args, Subcommand};
-use config::AppConfig;
 use daemon::control;
 use daemon::removal::{NodeRemoval, RemovalClaims};
+use orchester_config::AppConfig;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 

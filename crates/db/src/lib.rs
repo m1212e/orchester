@@ -24,7 +24,7 @@ type TableInit = fn(&WriteTransaction) -> Result<(), redb::TableError>;
 const TABLE_INITS: &[TableInit] = &[value::init_table];
 
 impl Db {
-    pub fn open(config: &config::AppConfig) -> anyhow::Result<Self> {
+    pub fn open(config: &orchester_config::AppConfig) -> anyhow::Result<Self> {
         let path = config.redb_path();
         let dir = path.parent().expect("the database path has a parent");
 
@@ -126,8 +126,8 @@ pub(crate) mod test_support {
 
     /// A config whose data dir is a new directory inside `dir`, so `Db::open`
     /// creates it with the right mode.
-    pub fn config_in(dir: &tempfile::TempDir) -> config::AppConfig {
-        config::AppConfig {
+    pub fn config_in(dir: &tempfile::TempDir) -> orchester_config::AppConfig {
+        orchester_config::AppConfig {
             data_dir: dir.path().join("data").to_string_lossy().into_owned(),
             ..Default::default()
         }

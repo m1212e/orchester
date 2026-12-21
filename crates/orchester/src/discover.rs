@@ -1,5 +1,5 @@
 use clap::Args;
-use config::AppConfig;
+use orchester_config::AppConfig;
 
 use crate::known_nodes;
 use crate::remote::{Remote, RemoteArgs};

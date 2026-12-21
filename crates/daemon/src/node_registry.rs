@@ -498,7 +498,7 @@ mod tests {
 
     async fn test_node() -> TestNode {
         let dir = tempfile::tempdir().unwrap();
-        let config = config::AppConfig {
+        let config = orchester_config::AppConfig {
             data_dir: dir.path().join("data").to_string_lossy().into_owned(),
             ..Default::default()
         };

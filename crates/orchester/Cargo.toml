@@ -15,7 +15,7 @@ clap               = { workspace = true }
 anyhow             = { workspace = true }
 ssh-key            = { workspace = true }
 serde              = { workspace = true, features = ["derive"] }
-config             = { path = "../config" }
+orchester-config = { path = "../config" }
 db                 = { path = "../db" }
 daemon             = { path = "../daemon" }
 inquire            = "0.9.4"

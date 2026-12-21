@@ -128,7 +128,7 @@ done_when = [
     "cargo test --workspace --doc",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "S1"

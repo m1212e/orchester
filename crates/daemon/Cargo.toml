@@ -9,7 +9,7 @@ tracing   = { workspace = true }
 anyhow    = { workspace = true }
 serde     = { workspace = true, features = ["derive"] }
 postcard  = { workspace = true, features = ["alloc"] }
-config    = { path = "../config" }
+orchester-config = { path = "../config" }
 db        = { path = "../db" }
 types     = { path = "../types" }
 ssh-key   = { workspace = true, features = ["crypto"] }

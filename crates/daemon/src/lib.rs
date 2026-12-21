@@ -11,7 +11,6 @@ mod node_registry;
 pub mod removal;
 pub mod signed;
 
-use config::AppConfig;
 use db::Db;
 use iroh::{
     PublicKey,
@@ -22,6 +21,7 @@ use iroh_blobs::{ALPN as BLOBS_ALPN, BlobsProtocol, store::fs::FsStore};
 use iroh_docs::{ALPN as DOCS_ALPN, protocol::Docs};
 use iroh_gossip::{ALPN as GOSSIP_ALPN, net::Gossip};
 use n0_future::StreamExt;
+use orchester_config::AppConfig;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use cluster_id::ClusterId;

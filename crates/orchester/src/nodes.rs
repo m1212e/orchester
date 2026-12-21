@@ -1,6 +1,6 @@
 use clap::Args;
-use config::AppConfig;
 use daemon::control;
+use orchester_config::AppConfig;
 use types::NodeRegistryEntry;
 
 use crate::known_nodes;

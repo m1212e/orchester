@@ -1,8 +1,8 @@
-use config::AppConfig;
 use daemon::cluster_id::ClusterId;
 use daemon::node_info::NodeInfo;
 use daemon::{control, node_identity};
 use db::Db;
+use orchester_config::AppConfig;
 use std::time::Duration;
 
 const ATTEMPTS: u32 = 10;

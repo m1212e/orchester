@@ -1,6 +1,6 @@
 use clap::{Args, ValueEnum};
-use config::AppConfig;
 use db::Db;
+use orchester_config::AppConfig;
 
 #[derive(ValueEnum, Clone, Debug)]
 pub enum WgBackend {

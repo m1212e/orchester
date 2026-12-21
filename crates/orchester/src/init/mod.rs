@@ -1,9 +1,9 @@
 mod service;
 
 use clap::Args;
-use config::AppConfig;
 use db::Db;
 use inquire::{InquireError, Select};
+use orchester_config::AppConfig;
 use ssh_key::{Algorithm, AuthorizedKeys, HashAlg, PublicKey};
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
