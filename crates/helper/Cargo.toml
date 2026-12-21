@@ -1,0 +1,16 @@
+[package]
+name = "helper"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tokio    = { workspace = true }
+serde    = { workspace = true, features = ["derive"] }
+postcard = { workspace = true, features = ["alloc"] }
+anyhow   = { workspace = true }
+tracing  = { workspace = true }
+nix      = { version = "0.31", features = ["socket", "user"] }
+toml     = "1"
+
+[dev-dependencies]
+tempfile = "3.27.0"

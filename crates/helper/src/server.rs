@@ -1,0 +1,201 @@
+//! The helper's socket: who may connect, and how requests are read and
+//! answered.
+
+use crate::config::HelperConfig;
+use crate::protocol::{HelperRequest, HelperResponse, MAX_MESSAGE_BYTES};
+use anyhow::Context;
+use std::future::Future;
+use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+
+/// How long a client may take to send its request.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Answers the requests of the configured user.
+pub trait Handler: Clone + Send + Sync + 'static {
+    fn handle(&self, request: HelperRequest) -> impl Future<Output = HelperResponse> + Send;
+}
+
+/// Listens on `socket` until the task is dropped or accepting fails.
+///
+/// Creates the socket's directory (0755) and the socket (0660); as root,
+/// the socket belongs to root and the configured user's primary group.
+/// Connections from any uid but the configured one are closed unanswered.
+pub async fn serve(
+    socket: &Path,
+    config: HelperConfig,
+    handler: impl Handler,
+) -> anyhow::Result<()> {
+    let listener = listen(socket, &config)?;
+    tracing::info!(socket = %socket.display(), user = %config.user, "helper listening");
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let handler = handler.clone();
+        let uid = config.uid;
+        tokio::spawn(async move {
+            if let Err(e) = connection(stream, uid, &handler).await {
+                tracing::warn!(error = %e, "helper request failed");
+            }
+        });
+    }
+}
+
+fn listen(socket: &Path, config: &HelperConfig) -> anyhow::Result<UnixListener> {
+    if let Some(dir) = socket.parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("Failed to create {}", dir.display()))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
+    }
+    // A leftover socket from a helper that did not shut down cleanly.
+    match std::fs::remove_file(socket) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    let listener = UnixListener::bind(socket)
+        .with_context(|| format!("Failed to listen on {}", socket.display()))?;
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o660))?;
+    if crate::running_as_root() {
+        let group = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(config.uid))?
+            .with_context(|| format!("There is no user with uid {}", config.uid))?
+            .gid;
+        std::os::unix::fs::chown(socket, Some(0), Some(group.as_raw()))?;
+    }
+    Ok(listener)
+}
+
+async fn connection(
+    mut stream: UnixStream,
+    uid: u32,
+    handler: &impl Handler,
+) -> anyhow::Result<()> {
+    let peer = nix::sys::socket::getsockopt(&stream, nix::sys::socket::sockopt::PeerCredentials)?;
+    if peer.uid() != uid {
+        tracing::warn!(
+            uid = peer.uid(),
+            pid = peer.pid(),
+            "refused a helper connection from another user"
+        );
+        return Ok(());
+    }
+
+    let mut bytes = Vec::new();
+    tokio::time::timeout(
+        READ_TIMEOUT,
+        (&mut stream)
+            .take(MAX_MESSAGE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("helper request timed out"))??;
+    let response = if bytes.len() > MAX_MESSAGE_BYTES {
+        HelperResponse::Error {
+            message: "helper request larger than 1 MiB".into(),
+        }
+    } else {
+        match postcard::from_bytes(&bytes) {
+            Ok(request) => handler.handle(request).await,
+            // A request this helper does not know: an older helper.
+            Err(e) => HelperResponse::Error {
+                message: format!(
+                    "The helper does not understand this request ({e}); upgrade it with `sudo orchester helper install`"
+                ),
+            },
+        }
+    };
+    send(&mut stream, &response).await
+}
+
+/// Writes one framed response.
+pub(crate) async fn send(stream: &mut UnixStream, response: &HelperResponse) -> anyhow::Result<()> {
+    let bytes = postcard::to_allocvec(response)?;
+    stream
+        .write_all(&(bytes.len() as u32).to_be_bytes())
+        .await?;
+    stream.write_all(&bytes).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::request;
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::UnixStream;
+
+    #[derive(Clone)]
+    struct VersionOnly;
+
+    impl Handler for VersionOnly {
+        async fn handle(&self, request: HelperRequest) -> HelperResponse {
+            match request {
+                HelperRequest::Version => HelperResponse::Version {
+                    version: crate::VERSION.into(),
+                },
+            }
+        }
+    }
+
+    fn config(uid: u32) -> HelperConfig {
+        HelperConfig {
+            user: "test".into(),
+            uid,
+            root_key: String::new(),
+        }
+    }
+
+    fn my_uid() -> u32 {
+        nix::unistd::geteuid().as_raw()
+    }
+
+    /// Starts the helper on a socket in a fresh directory below `dir`.
+    async fn start(dir: &Path, uid: u32) -> std::path::PathBuf {
+        let socket = dir.join("run").join("helper.sock");
+        let path = socket.clone();
+        tokio::spawn(async move { serve(&path, config(uid), VersionOnly).await });
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        socket
+    }
+
+    #[tokio::test]
+    async fn answers_version_to_the_configured_uid() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = start(dir.path(), my_uid()).await;
+
+        let response = request(&socket, &HelperRequest::Version).await.unwrap();
+
+        assert_eq!(
+            response,
+            HelperResponse::Version {
+                version: env!("CARGO_PKG_VERSION").into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_peer_with_another_uid() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = start(dir.path(), my_uid() + 1).await;
+
+        let mut stream = UnixStream::connect(&socket).await.unwrap();
+        let mut bytes = Vec::new();
+        // The helper closes the connection without reading the request.
+        let read = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut bytes))
+            .await
+            .expect("the helper closes the connection");
+        assert!(
+            read.is_err() || bytes.is_empty(),
+            "got a response: {bytes:?}"
+        );
+        assert!(request(&socket, &HelperRequest::Version).await.is_err());
+    }
+}

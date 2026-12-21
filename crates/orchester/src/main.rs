@@ -3,6 +3,7 @@ mod daemon;
 mod deploy;
 mod deployments;
 mod discover;
+mod helper;
 mod id;
 mod init;
 mod iroh_client;
@@ -36,6 +37,7 @@ use crate::daemon::DaemonArgs;
 use crate::deploy::DeployArgs;
 use crate::deployments::DeploymentsArgs;
 use crate::discover::DiscoverArgs;
+use crate::helper::HelperArgs;
 use crate::init::InitArgs;
 use crate::join::JoinArgs;
 use crate::keys::KeysCommand;
@@ -69,6 +71,12 @@ impl Cli {
         match (self.verbose, &self.command) {
             (true, _) => "debug",
             (false, Commands::Daemon { .. }) => "info",
+            (
+                false,
+                Commands::Helper {
+                    helper_args: HelperArgs { command: None },
+                },
+            ) => "info",
             (false, _) => "warn",
         }
     }
@@ -268,6 +276,12 @@ enum Commands {
         #[command(subcommand)]
         command: ClusterCommand,
     },
+    /// the privileged helper that runs containers: `helper install`, `helper check`
+    /// (without a subcommand, as root: run the helper service).
+    Helper {
+        #[command(flatten)]
+        helper_args: HelperArgs,
+    },
     /// signed operations, as the CLI hands them to a node over SSH.
     #[command(hide = true)]
     Op {
@@ -327,6 +341,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Keys { command } => keys::handle(command, &config).await?,
         Commands::RootKey { command } => root_key_cmd::handle(command, &config).await?,
         Commands::Cluster { command } => cluster::handle(command)?,
+        Commands::Helper { helper_args } => helper::handle(helper_args).await?,
         Commands::Op { command } => op::handle(command, &config).await?,
     }
 

@@ -96,6 +96,13 @@ pub(crate) fn finish_setup(db: Db, config: &AppConfig) -> anyhow::Result<()> {
         cluster_id: ClusterId::load(&db)?,
     };
 
+    let root_key = db
+        .root_key()
+        .get()?
+        .map(|key| key.to_openssh())
+        .transpose()?
+        .unwrap_or_default();
+
     // The service starts the daemon, which needs the database.
     drop(db);
 
@@ -104,12 +111,15 @@ pub(crate) fn finish_setup(db: Db, config: &AppConfig) -> anyhow::Result<()> {
             "skipping systemd user service registration in a debug build; \
              start the daemon manually with `orchester daemon`"
         );
-    } else if let Err(e) = service::register_daemon_user_service() {
-        tracing::warn!(
-            error = %e,
-            "failed to register the orchester daemon as a systemd user service; \
-             you can start it manually with `orchester daemon`"
-        );
+    } else {
+        if let Err(e) = service::register_daemon_user_service() {
+            tracing::warn!(
+                error = %e,
+                "failed to register the orchester daemon as a systemd user service; \
+                 you can start it manually with `orchester daemon`"
+            );
+        }
+        crate::helper::install_for_this_user(root_key);
     }
 
     // What another machine needs to reach this node; a remote init or join

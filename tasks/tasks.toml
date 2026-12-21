@@ -589,7 +589,7 @@ done_when = [
     "cargo test -p helper protocol::tests::requests_survive_a_postcard_round_trip",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D7.2"

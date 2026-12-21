@@ -138,3 +138,9 @@ Format:
 - Options: (a) `render(&[NodeRegistryEntry])` and `render_status(&[NodeStatusEntry])` share one table with `NAME` and `STATUS` (`-` where unknown); `nodes` asks `NodeStatus` and falls back to `Nodes` (and `render`) when a node does not answer it; `NodeRegistry::names()` returns every author-checked `names/<id>` and `NodeStatus` joins it with the listed members; (b) change the old tests to `NodeStatusEntry`. I'd pick (a): no test changes, and the CLI still talks to an older daemon.
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q41 — D7.1 — Helper framing, the root key in `helper.toml`, and where install output goes
+- Context: D7.1 says one request and one response per connection "like the control socket" (read to EOF), but D7.3's `Logs` answers with many responses; `helper.toml` holds `root_key`, but `orchester helper install --user <name>` has no way to learn it (the cluster's database belongs to the daemon's user), and nothing reads it; `init`/`join` print what the admin's machine parses on stdout.
+- Options: (a) the request is read to EOF as on the control socket, each response is framed (4-byte big-endian length, then postcard), so `Logs` needs no second format; `root_key` is `#[serde(default)]`, filled in (OpenSSH format) when `init`/`join` install the helper in-process as root, empty from the CLI and the `sudo -n` path; the "Run `sudo orchester helper install …`" hint and systemctl's output go to stderr; `helper install` also runs `systemctl restart orchester-helper`, so a reinstall (the v1 upgrade path) runs the new binary; (b) unframed single responses and a second protocol for logs; a `--root-key` flag. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)
