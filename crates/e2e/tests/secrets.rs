@@ -113,3 +113,42 @@ fn secrets_delete_removes_it() {
         "{again}"
     );
 }
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn removing_a_node_with_rotation_starts_a_new_generation() {
+    let cluster = cluster("secrets-rotate", 3);
+    set(&cluster, "my-app/old", VALUE).expect_success();
+    assert_eq!(
+        listed(&cluster, None),
+        [["my-app/old".to_owned(), "1".to_owned()]]
+    );
+    let removed = cluster.node_id(3);
+
+    let output = cluster
+        .admin(&["node", "remove", &removed, "--rotate-secrets-key"])
+        .expect_success();
+
+    assert!(
+        output.contains(&format!("Removed node {removed}")),
+        "{output}"
+    );
+    assert!(
+        output.contains(
+            "These secrets are still readable by the removed node until you set them again: my-app/old"
+        ),
+        "{output}"
+    );
+    set(&cluster, "my-app/new", "fresh").expect_success();
+    assert_eq!(
+        listed(&cluster, None),
+        [
+            ["my-app/new".to_owned(), "2".to_owned()],
+            ["my-app/old".to_owned(), "1".to_owned()]
+        ]
+    );
+    // The remaining nodes hold the new generation.
+    for n in [1, 2] {
+        cluster.eventually_logs(n, "holding the secrets key generation=2");
+    }
+}

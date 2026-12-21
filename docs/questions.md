@@ -284,3 +284,9 @@ Format:
 - Options: (a) the scope and the spaces below it; cluster-wide secrets only without a scope; a hidden `op secrets-key --local` printing `<generation> <recipient>` (or `0 -`) like `op version`; the members come from `nodes`; the prompt asks once and an empty value is allowed; (b) list what a container in the scope could see (ancestors and cluster-wide too). I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q65 — D10.4 — Rotation without a secrets key, and where the hint is printed
+- Context: D10.4 does not say what `--rotate-secrets-key` does when the cluster has no secrets key, nor what happens when no node can be asked for the hint after a removal that already succeeded. `node remove` also runs as `--local --removal-file -` on a node for the admin's machine.
+- Options: (a) without a key the flag prints "The cluster has no secrets key yet; there is nothing to rotate." and succeeds; the hint without the flag is best effort; the SSH plumbing never rotates or hints, the admin's machine does it once after the removal; the new generation is wrapped to the members a node lists, without the removed id; (b) fail the command in those cases. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

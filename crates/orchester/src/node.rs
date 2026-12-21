@@ -56,17 +56,38 @@ pub struct RemoveArgs {
     pub removal_file: Option<PathBuf>,
     #[command(flatten)]
     pub root_key: RootKeyArgs,
+    #[arg(
+        long,
+        help = "After the removal, start a new generation of the secrets key that the removed node cannot read"
+    )]
+    pub rotate_secrets_key: bool,
 }
 
 pub async fn handle(command: &NodeCommand, config: &AppConfig) -> anyhow::Result<()> {
     match command {
-        NodeCommand::Remove { remove_args } if remove_args.target.local => {
-            remove_local(remove_args, config).await
+        NodeCommand::Remove { remove_args } => {
+            if remove_args.target.local {
+                remove_local(remove_args, config).await?;
+            } else if remove_args.target.iroh {
+                remove_over_iroh(remove_args, config).await?;
+            } else {
+                remove_remote(remove_args, config)?;
+            }
+            // The plumbing an admin's machine runs over SSH leaves the
+            // secrets key to the admin's machine.
+            if remove_args.removal_file.is_some() {
+                return Ok(());
+            }
+            let signer = remove_args.root_key.resolve(config)?;
+            crate::secrets::after_removal(
+                &remove_args.node_id,
+                remove_args.rotate_secrets_key,
+                &remove_args.target,
+                config,
+                &signer,
+            )
+            .await
         }
-        NodeCommand::Remove { remove_args } if remove_args.target.iroh => {
-            remove_over_iroh(remove_args, config).await
-        }
-        NodeCommand::Remove { remove_args } => remove_remote(remove_args, config),
         NodeCommand::Drain {
             node_id,
             cancel,

@@ -329,6 +329,109 @@ async fn list(
     Ok(())
 }
 
+/// What `node remove` does about the secrets key (D10.4), once the node
+/// `removed` is out: with `rotate`, signs the next generation wrapped to
+/// the remaining members and names the secrets still encrypted to older
+/// ones; without, says what the removed node can still read.
+pub(crate) async fn after_removal(
+    removed: &iroh::PublicKey,
+    rotate: bool,
+    target: &TargetArgs,
+    config: &AppConfig,
+    signer: &SigningKey,
+) -> anyhow::Result<()> {
+    let view = cluster_view(target, config, signer).await;
+    if !rotate {
+        // Only a hint: the removal itself is done.
+        if view.is_ok_and(|(key, _)| key.recipient.is_some()) {
+            println!(
+                "The removed node keeps the secrets it could read. Pass --rotate-secrets-key to stop it reading new ones."
+            );
+        }
+        return Ok(());
+    }
+    let (key, mut members) = view?;
+    if key.recipient.is_none() {
+        println!("The cluster has no secrets key yet; there is nothing to rotate.");
+        return Ok(());
+    }
+    members.retain(|member| member != removed.as_bytes());
+    let generation = key.generation + 1;
+    let (_, status) = ops::submit_as(target, config, signer, ObjectKey::SecretsKey, |seq, _| {
+        Ok(new_generation(generation, &members, seq)?.0)
+    })
+    .await?;
+    ops::expect_applied(&"The secrets key", status, "new secrets key")?;
+    println!("Started generation {generation} of the secrets key");
+    let secrets = all_secrets(target, config, signer).await?;
+    if let Some(text) = still_readable(&secrets, generation) {
+        println!("{text}");
+    }
+    Ok(())
+}
+
+/// The sentence naming the secrets encrypted to a generation before
+/// `newest`, if there are any.
+pub(crate) fn still_readable(secrets: &[(SecretPath, u32)], newest: u32) -> Option<String> {
+    let mut old: Vec<String> = secrets
+        .iter()
+        .filter(|(_, generation)| *generation < newest)
+        .map(|(path, _)| path.to_string())
+        .collect();
+    old.sort();
+    (!old.is_empty()).then(|| {
+        format!(
+            "These secrets are still readable by the removed node until you set them again: {}",
+            old.join(", ")
+        )
+    })
+}
+
+/// Every secret with its generation.
+async fn all_secrets(
+    target: &TargetArgs,
+    config: &AppConfig,
+    signer: &SigningKey,
+) -> anyhow::Result<Vec<(SecretPath, u32)>> {
+    let entries = |secrets: Vec<SecretEntry>| {
+        secrets
+            .into_iter()
+            .map(|secret| (secret.path, secret.generation))
+            .collect()
+    };
+    if target.local {
+        let socket = ControlSocket(config.control_socket_path());
+        return Ok(entries(socket.secrets(None).await?));
+    }
+    let (_, known) = known_nodes::load_in_use(config)?;
+    if target.iroh {
+        let client = iroh_client::connect_any(config, &known, None, signer).await?;
+        let secrets = client.secrets(None).await;
+        client.close().await;
+        return Ok(entries(secrets?));
+    }
+    let table = on_any_node(target, &known, None, |remote| remote.secrets_list(None))?;
+    parse_table(&table)
+}
+
+/// The rows of [`render`]'s table.
+pub(crate) fn parse_table(table: &str) -> anyhow::Result<Vec<(SecretPath, u32)>> {
+    table
+        .lines()
+        .skip(1)
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let mut columns = line.split_whitespace();
+            let parsed = (|| {
+                let path = columns.next()?.parse().ok()?;
+                let generation = columns.next()?.parse().ok()?;
+                Some((path, generation))
+            })();
+            parsed.with_context(|| format!("Not a row of `secrets list`: `{line}`"))
+        })
+        .collect()
+}
+
 /// `SECRET  GENERATION`, sorted by path.
 pub(crate) fn render(secrets: &[SecretEntry]) -> String {
     let mut rows: Vec<(String, u32)> = secrets
@@ -410,6 +513,20 @@ mod tests {
     }
 
     #[test]
+    fn the_secrets_of_older_generations_are_named() {
+        let path = |text: &str| -> SecretPath { text.parse().unwrap() };
+        let secrets = [(path("x"), 2), (path("my-app/b"), 1), (path("a"), 1)];
+
+        assert_eq!(
+            still_readable(&secrets, 2).as_deref(),
+            Some(
+                "These secrets are still readable by the removed node until you set them again: a, my-app/b"
+            )
+        );
+        assert_eq!(still_readable(&secrets, 1), None);
+    }
+
+    #[test]
     fn key_state_and_table_round_trip() {
         let none = KeyState {
             generation: 0,
@@ -433,6 +550,13 @@ mod tests {
         assert_eq!(
             render(&[entry("x", 2), entry("my-app/db_password", 1)]),
             "SECRET              GENERATION\nmy-app/db_password  1\nx                   2\n"
+        );
+        assert_eq!(
+            parse_table(&render(&[entry("x", 2), entry("my-app/db_password", 1)])).unwrap(),
+            vec![
+                ("my-app/db_password".parse().unwrap(), 1),
+                ("x".parse().unwrap(), 2)
+            ]
         );
         assert_eq!(
             strip_newline(Zeroizing::new("hunter2\r\n".to_owned())).as_str(),
