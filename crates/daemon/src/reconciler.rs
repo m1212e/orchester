@@ -226,8 +226,9 @@ struct Reconciler {
     node: Node,
     own_id: PublicKey,
     running: BTreeMap<Key, RunningReplica>,
-    /// Replicas that failed to start, and when to try again.
-    failed: BTreeMap<Key, (String, Instant)>,
+    /// Replicas that failed to start, why, when to try again, and the
+    /// fencing token they were placed under.
+    failed: BTreeMap<Key, (String, Instant, u64)>,
     last_report: Option<Instant>,
     /// The running replicas' overlay addresses (D6.4).
     addresses: AddressBook,
@@ -383,7 +384,11 @@ impl Reconciler {
                 }
                 Action::Start(desired) | Action::Restart(desired) => {
                     let key = (desired.container.clone(), desired.replica);
-                    if self.failed.get(&key).is_some_and(|(_, retry)| *retry > now) {
+                    if self
+                        .failed
+                        .get(&key)
+                        .is_some_and(|(_, retry, _)| *retry > now)
+                    {
                         continue;
                     }
                     if self.running.contains_key(&key) {
@@ -410,6 +415,24 @@ impl Reconciler {
         let key = (desired.container.clone(), desired.replica);
         let id = container_id(&desired.container, desired.replica);
         let mut spec = run_spec(desired);
+        // Secret placeholders resolve against the replica's space (D13.1);
+        // the values go only into the environment the runtime gets.
+        match self.environment(desired) {
+            Ok(env) => {
+                spec.env = env
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.as_str().to_owned()))
+                    .collect();
+            }
+            Err(message) => {
+                tracing::warn!(id = %id.0, error = %message, "could not start a replica");
+                self.failed.insert(
+                    key,
+                    (message, Instant::now() + RETRY_AFTER, desired.fencing),
+                );
+                return;
+            }
+        }
         tracing::info!(id = %id.0, fencing = desired.fencing, "starting a replica");
         let runtime = &self.node.runtime;
         let v6_prefix = self.node.v6_prefix;
@@ -462,10 +485,35 @@ impl Reconciler {
                 // What was made of it goes, so the next try starts afresh.
                 let _ = runtime.delete_container(&id).await;
                 self.release_network(&key).await;
-                self.failed
-                    .insert(key, (e.to_string(), Instant::now() + RETRY_AFTER));
+                self.failed.insert(
+                    key,
+                    (e.to_string(), Instant::now() + RETRY_AFTER, desired.fencing),
+                );
             }
         }
+    }
+
+    /// The replica's environment with its secret placeholders resolved,
+    /// or why it cannot start (the text never holds a value).
+    fn environment(
+        &self,
+        desired: &DesiredReplica,
+    ) -> Result<BTreeMap<String, zeroize::Zeroizing<String>>, String> {
+        let snapshot = self.node.state.snapshot();
+        let secrets = &self.node.secrets;
+        // A secret the snapshot holds that this node cannot decrypt (yet).
+        let undecryptable = std::cell::Cell::new(false);
+        crate::placeholders::resolve(&desired.spec.env, &desired.container.space, |path| {
+            let value = secrets.decrypt(snapshot.secrets.get(path)?).ok();
+            undecryptable.set(undecryptable.get() || value.is_none());
+            value
+        })
+        .map_err(|e| match e {
+            crate::placeholders::PlaceholderError::Unknown { name } if undecryptable.get() => {
+                format!("this node cannot decrypt secret {name} yet")
+            }
+            e => e.to_string(),
+        })
     }
 
     async fn stop(&mut self, container: &ContainerPath, replica: u32) {
@@ -536,14 +584,14 @@ impl Reconciler {
                 address: self.addresses.get(&(container.clone(), *replica)),
             });
         }
-        for ((container, replica), (message, _)) in &self.failed {
+        for ((container, replica), (message, _, fencing)) in &self.failed {
             if self.running.contains_key(&(container.clone(), *replica)) {
                 continue;
             }
             containers.push(ContainerReport {
                 container: container.clone(),
                 replica: *replica,
-                fencing: 0,
+                fencing: *fencing,
                 status: ContainerStatus::Failed,
                 message: Some(message.clone()),
                 address: None,

@@ -152,3 +152,101 @@ fn removing_a_node_with_rotation_starts_a_new_generation() {
         cluster.eventually_logs(n, "holding the secrets key generation=2");
     }
 }
+
+const IMAGE: &str = "registry:5000/orchester-test:1";
+
+/// Pulling and starting a container takes longer than a sync.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Writes `compose` to `path` on the admin's machine.
+fn write(cluster: &Cluster, path: &str, compose: &str) {
+    cluster
+        .exec(
+            "admin",
+            &[
+                "sh",
+                "-c",
+                &format!("mkdir -p \"$(dirname {path})\" && cat > {path}"),
+            ],
+            Some(compose),
+        )
+        .expect_success();
+}
+
+/// The rows of `orchester ps` for `container`, split into columns.
+fn ps_rows(cluster: &Cluster, container: &str) -> Vec<String> {
+    let listed = cluster.admin(&["ps"]);
+    if !listed.success {
+        return Vec::new();
+    }
+    listed
+        .stdout
+        .lines()
+        .filter(|line| line.split_whitespace().next() == Some(container))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn a_container_gets_its_secret_in_its_environment() {
+    let cluster = cluster("secrets-env", 2);
+    set(&cluster, "my-app/greeting", "hello").expect_success();
+    write(
+        &cluster,
+        "/tmp/my-app/compose.rhai",
+        &format!(
+            r#"let web = container(#{{ image: "{IMAGE}", env: #{{ GREETING: secret("greeting") }}, command: ["busybox", "sh", "-c", "echo $GREETING; exec busybox httpd -f -p 8080"] }});
+"#
+        ),
+    );
+
+    cluster.admin(&["deploy", "/tmp/my-app"]).expect_success();
+
+    e2e::eventually_within(PATIENCE, "ps shows my-app/web running", || {
+        ps_rows(&cluster, "my-app/web")
+            .iter()
+            .any(|row| row.contains("Running"))
+    });
+    e2e::eventually_within(PATIENCE, "logs show `hello`", || {
+        let logs = cluster.admin(&["logs", "my-app/web"]);
+        logs.success && logs.stdout.lines().any(|line| line == "hello")
+    });
+    // The value is only in the container: not in a daemon's log.
+    for n in [1, 2] {
+        assert!(
+            !cluster.daemon_log(n).contains("hello"),
+            "node{n} logged it"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn a_container_cannot_read_a_sibling_spaces_secret() {
+    let cluster = cluster("secrets-sibling", 1);
+    set(&cluster, "my-app/workers/key", VALUE).expect_success();
+    write(
+        &cluster,
+        "/tmp/my-app/api/compose.rhai",
+        &format!(
+            r#"let api = container(#{{ image: "{IMAGE}", env: #{{ KEY: secret("my-app/workers/key") }} }});
+"#
+        ),
+    );
+
+    cluster.admin(&["deploy", "/tmp/my-app"]).expect_success();
+
+    let mut rows = Vec::new();
+    e2e::eventually_within(PATIENCE, "ps shows my-app/api/api failed", || {
+        rows = ps_rows(&cluster, "my-app/api/api");
+        rows.iter().any(|row| row.contains("is not visible"))
+    });
+    let row = &rows[0];
+    assert!(row.contains("Failed"), "{row}");
+    assert!(
+        row.contains("secret my-app/workers/key is not visible from my-app/api"),
+        "{row}"
+    );
+    assert!(!row.contains(VALUE), "{row}");
+}

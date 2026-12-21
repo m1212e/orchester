@@ -130,7 +130,6 @@ impl SecretsKeys {
     }
 
     /// The value of a secret. Never logged, never in an error.
-    #[allow(dead_code)] // D13 resolves placeholders with it.
     pub(crate) fn decrypt(&self, info: &SecretInfo) -> anyhow::Result<Zeroizing<String>> {
         let held = self.lock();
         let identity = held.get(&info.generation).ok_or_else(|| {

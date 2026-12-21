@@ -290,3 +290,9 @@ Format:
 - Options: (a) without a key the flag prints "The cluster has no secrets key yet; there is nothing to rotate." and succeeds; the hint without the flag is best effort; the SSH plumbing never rotates or hints, the admin's machine does it once after the removal; the new generation is wrapped to the members a node lists, without the removed id; (b) fail the command in those cases. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q66 — D13.1 — Placeholder syntax at the edges, and a secret the node cannot decrypt yet
+- Context: D13.1 defines `${secret:<name>}` and the escape `$${`, but not what `${HOME}`, a lone `$`, an unclosed `${secret:x` or an invalid name are, nor what a node that holds the secret's ciphertext but not yet its key generation reports. `NotVisible { name }`'s text names the space, which the variant does not carry. A failed start was reported with fencing token 0, which `ps` drops (D8.6 counts only reports at the placement's token or newer), so no failure ever showed.
+- Options: (a) only `${secret:` starts a placeholder; other `$` text stays as typed; `${secret:` without a closing `}` or with an invalid secret path is `Malformed { at }` (byte offset of its `$`); `NotVisible` also carries `space`; a secret the node cannot decrypt reports "this node cannot decrypt secret {name} yet" and is retried every 10 s like any failed start; a failed start is reported under its placement's fencing token; (b) treat every `${…}` as a placeholder and fail on anything but `secret:`. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)
