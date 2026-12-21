@@ -906,7 +906,10 @@ only he can resolve, it tells him on GitHub, where he gets a notification:
 
 The session needs Rust (the version in `rust-toolchain.toml`; rustup installs
 it), `just`, `python3` (3.11+), `git`, `gh`, and OpenSSH's `ssh-keygen` and
-`ssh-agent`. Check first with `docker info`:
+`ssh-agent`. Commit as Felix's GitHub account, never under an AI or tool
+name: `git config user.name m1212e` and
+`git config user.email 14091540+m1212e@users.noreply.github.com`, and no
+`Co-Authored-By` or "Generated with" lines in commits or PRs. Check first with `docker info`:
 
 - Docker works (privileged containers allowed): run everything locally, including `just e2e` and `scripts/done-when <id> --red --e2e`.
 - No Docker: run `scripts/done-when <id> --skip-just` plus `just check` locally, and let CI's `e2e` job prove the e2e tests; say so in the PR. A spike whose proof needs Docker (S3, S4) or a task whose e2e tests fail in CI for a reason you cannot see locally after the three pushes of "When CI fails" is a question.
