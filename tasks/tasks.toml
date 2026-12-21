@@ -468,7 +468,7 @@ done_when = [
     "cargo test -p daemon gossip::envelope::tests::topic_ids_differ_between_clusters",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D2.3"

@@ -5,6 +5,9 @@ pub mod cluster_id;
 mod cluster_state;
 pub mod control;
 mod gate;
+// Used by the topics D2.3 joins.
+#[cfg_attr(not(test), allow(dead_code))]
+mod gossip;
 pub mod join;
 mod limit;
 mod node;

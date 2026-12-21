@@ -279,3 +279,10 @@ delete earlier entries. Format:
 - Flaky e2e test seen: `deploy_refuses_a_broken_compose_file_and_changes_nothing` — node1's first daemon start failed with "Database already open. Cannot acquire lock." (the service started while `init` still held the database), the stand-in service manager restarts it after 2 s, and `deployments` ran within those 2 s. Pre-existing, unrelated to D2.1.
 - Ruling: the dial test uses `iroh_blobs::ALPN`, which the test node serves, instead of the peer ALPN — `test_support`'s router does not serve `orchester/peer/0` — none.
 - Ruling: `keep_fresh` takes an `on_members` callback (a no-op until D2.3) — D2.3 joins the topics' new peers from it — none.
+
+## 2026-12-21 17:50 UTC — D2.2 — done
+- New `daemon::gossip` (`Topic { Health, Placement, Topology, Dns, Scheduler, Ops }` with `ALL`, `name()` and `id(cluster_id)` = `blake3::derive_key("orchester gossip topic v0", cluster_id ‖ name)`) and `gossip::envelope::GossipEnvelope { sender, sent_at_ms, payload, signature }` with `seal`, `open` ("bad signature", "too old" beyond 5 min, "from the future" beyond 1 min) and `to_bytes`/`from_bytes` (postcard, at most 64 KiB). The signature is the node key's Ed25519 signature over `blake3::derive_key("orchester gossip v0", postcard((topic name, sent_at_ms, payload)))`.
+- Tests: the four named `gossip::envelope::tests`, red first with `--red` (`open` stubbed by `todo!`, every topic id the same), plus `a_message_larger_than_64_kib_is_refused`.
+- Verified: `scripts/done-when D2.2` passes.
+- Ruling: the 64-byte signature is serialized as postcard bytes (a length prefix, then 64 bytes) — serde has no impls for arrays above 32 — one byte more per message.
+- Ruling: `gossip` is `allow(dead_code)` outside tests until D2.3 uses it — `just check` denies warnings — none.
