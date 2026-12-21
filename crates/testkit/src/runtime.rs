@@ -5,8 +5,10 @@ use types::{
     ContainerId, ContainerRuntime, ContainerSpec, ContainerStatus, LogStream, RuntimeError,
 };
 
-/// What a [`MockContainerRuntime`] was asked to do.
+/// What a [`MockContainerRuntime`] was asked to do. A test double, so the
+/// size of `Create` does not matter.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Call {
     PullImage(String),
     Create(ContainerSpec),
@@ -95,6 +97,8 @@ mod tests {
             pin: None,
             proxy: None,
             backend: None,
+            command: None,
+            power: None,
         }
     }
 

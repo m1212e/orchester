@@ -1,0 +1,18 @@
+[package]
+name = "state"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde         = { workspace = true, features = ["derive"] }
+postcard      = { workspace = true, features = ["alloc"] }
+anyhow        = { workspace = true }
+thiserror     = { workspace = true }
+blake3        = "1"
+ssh-key       = { workspace = true, features = ["crypto"] }
+types         = { path = "../types" }
+data-encoding = "2"
+
+[features]
+# Signing with a private key at hand, for the tests of other crates.
+test-util = []

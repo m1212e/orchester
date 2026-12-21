@@ -164,7 +164,7 @@ done_when = [
     "! test -e crates/types/src/cluster.rs",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D3.2"

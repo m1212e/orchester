@@ -28,6 +28,12 @@ pub struct ContainerSpec {
     pub proxy: Option<ProxyConfig>,
     #[serde(default)]
     pub backend: Option<ProxyBackend>,
+    /// Overrides the image's command.
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
+    /// When the node must stay awake for this container (§19).
+    #[serde(default)]
+    pub power: Option<AwakeWhen>,
 }
 
 fn one() -> u32 {
@@ -50,6 +56,9 @@ pub struct VolumeSpec {
     pub mode: VolumeMode,
     #[serde(default)]
     pub replicas: Option<u32>,
+    /// The directory on the node a static volume mounts (D16).
+    #[serde(default)]
+    pub host_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -75,6 +84,16 @@ pub struct ResourceHints {
     pub memory_mb: Option<u64>,
     #[serde(default)]
     pub cpu_millicores: Option<u32>,
+}
+
+/// When a container keeps its node awake (orchester.md §19).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AwakeWhen {
+    /// As long as the container runs.
+    Running,
+    /// While the container is busy: `busy_check` is a command run in the
+    /// container that exits 0 while it is.
+    Busy { busy_check: Option<Vec<String>> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -136,6 +155,7 @@ mod tests {
                 mount: "/var/lib/postgresql/data".to_owned(),
                 mode: VolumeMode::Dynamic,
                 replicas: Some(2),
+                host_path: Some("/srv/pgdata".to_owned()),
             }],
             env: BTreeMap::from([("POSTGRES_DB".to_owned(), "myapp".to_owned())]),
             ports: vec![Port {
@@ -158,6 +178,14 @@ mod tests {
                 }),
             }),
             backend: Some(ProxyBackend::Caddy),
+            command: Some(vec![
+                "postgres".to_owned(),
+                "-c".to_owned(),
+                "fsync=off".to_owned(),
+            ]),
+            power: Some(AwakeWhen::Busy {
+                busy_check: Some(vec!["pg_isready".to_owned()]),
+            }),
         }
     }
 

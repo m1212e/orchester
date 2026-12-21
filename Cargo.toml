@@ -5,6 +5,7 @@ members = [
     "crates/db",
     "crates/config",
     "crates/types",
+    "crates/state",
     "crates/compose",
     "crates/testkit",
     "crates/e2e",

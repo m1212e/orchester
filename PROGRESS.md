@@ -108,3 +108,12 @@ delete earlier entries. Format:
 - `biscuit-auth` 7.0.0's `Sign` trait and `BiscuitBuilder::build<RK: Sign>` let ssh-agent sign the authority block: the signer gets exactly the v0/v1 payload, the agent returns a plain 64-byte Ed25519 signature over it, and `Biscuit::from(token, PublicKey::from_bytes(ed25519 key, Algorithm::Ed25519))` verifies, authorizes and attenuates. 6.0.0 has no such API. FIDO (`sk-ssh-ed25519`) root keys cannot sign root blocks (shown with a FIDO-style signer; no authenticator here).
 - Verified: `scripts/done-when S1` passes; the spike's 5 tests pass. Before this last commit of the batch: full `just check` and full `just e2e` (14 passed) pass.
 - Next: D4.1 stays blocked until Felix reads the findings; D4 should use `biscuit-auth` 7.0.0, whose `KeyPair` is now `PrivateKey`.
+
+## 2026-12-21 12:10 UTC — D3.1 — done
+- New crate `crates/state`: `Hlc` (`next`, `now`), `OpHash` (hex `Display`/`FromStr`), `SignedOperation` (`signed_bytes`, `hash`, `signer`, `verify`, `to_bytes`/`from_bytes`, `encode`/`decode`), `sign_with` behind `test-util`, `Operation { Deploy, Undeploy, Redeploy }`, `OPERATION_NAMESPACE`, `SCHEMA_VERSION`, its own `SIGNATURE_HASH` (SHA-512).
+- `ContainerSpec` gains `command` and `power: Option<AwakeWhen>`, `VolumeSpec` gains `host_path` (Q20); `AwakeWhen::Running` / `AwakeWhen::Busy(#{ busy_check })` in Rhai. The stubs `types::SignedOperation` and `types::ClusterState` are gone.
+- Tests: the five `state` tests and `compose` `command_and_power_are_read_from_rhai`, red first (with stubbed bodies; the namespace test with a `verify` that skips the signature check), plus `an_unknown_schema_version_is_refused` and `encode_then_decode_round_trips`.
+- Verified: `scripts/done-when D3.1` passes.
+- Ruling: `verify` checks the signature first, then the schema version, then decodes — the spec asks to decode only after the signature checks; an unsigned schema version is never trusted — none.
+- Ruling: `testkit::Call` gets `#[allow(clippy::large_enum_variant)]` — `ContainerSpec` grew past clippy's limit, and boxing would change a test outside `done_when` — none (a test double).
+- Ruling: `AwakeWhen::Busy` takes a map with an optional `busy_check` (unknown fields refused) — matches the struct variant and the other constructors — none.

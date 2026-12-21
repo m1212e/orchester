@@ -3,11 +3,11 @@
 
 use rhai::serde::{from_dynamic, to_dynamic};
 use rhai::{Dynamic, Engine, EvalAltResult, Map, Module, module_resolvers::DummyModuleResolver};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use types::{
-    ContainerSpec, HealthCheck, LoadBalance, Pin, Port, ProxyBackend, ProxyConfig, ResourceHints,
-    VolumeMode, VolumeSpec,
+    AwakeWhen, ContainerSpec, HealthCheck, LoadBalance, Pin, Port, ProxyBackend, ProxyConfig,
+    ResourceHints, VolumeMode, VolumeSpec,
 };
 
 type Result<T> = std::result::Result<T, Box<EvalAltResult>>;
@@ -63,12 +63,30 @@ pub(crate) fn engine() -> Engine {
         module.set_native_fn("NodeId", |id: &str| to_dynamic(Pin::NodeId(id.to_owned())));
         Ok(())
     });
+    register_enum(&mut engine, "AwakeWhen", |module| {
+        unit(module, "Running", AwakeWhen::Running)?;
+        module.set_native_fn("Busy", |map: Map| {
+            let busy: Busy = from_dynamic(&map.into())?;
+            to_dynamic(AwakeWhen::Busy {
+                busy_check: busy.busy_check,
+            })
+        });
+        Ok(())
+    });
 
     // Nothing is resolved here: the node replaces the placeholder when it
     // starts the container.
     engine.register_fn("secret", |name: &str| format!("${{secret:{name}}}"));
 
     engine
+}
+
+/// The map `AwakeWhen::Busy` takes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Busy {
+    #[serde(default)]
+    busy_check: Option<Vec<String>>,
 }
 
 /// Reads a map as a `T` and gives it back as a map.
