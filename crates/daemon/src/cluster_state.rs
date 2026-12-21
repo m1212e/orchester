@@ -311,6 +311,27 @@ impl ClusterState {
         self.inner.snapshot.borrow().clone()
     }
 
+    /// The operations signed with the token of the delegated key `name` that
+    /// are applied now: what a revocation keeps (D4.4).
+    pub(crate) fn kept_operations(&self, name: &str) -> anyhow::Result<Vec<OpHash>> {
+        let snapshot = self.snapshot();
+        let key = snapshot
+            .keys
+            .get(name)
+            .with_context(|| format!("No key named {name}"))?;
+        let ops = self.inner.ops.lock().expect("ops lock is not poisoned");
+        Ok(ops
+            .iter()
+            .filter(|(hash, _)| snapshot.outcomes.get(hash) == Some(&Outcome::Applied))
+            .filter(|(_, op)| {
+                !op.token.is_empty()
+                    && state::auth::revocation_ids(&op.token, &self.inner.authority)
+                        .contains(&key.revocation_id)
+            })
+            .map(|(hash, _)| *hash)
+            .collect())
+    }
+
     /// For what acts on cluster state (owners, the reconciler, DNS, power).
     #[allow(dead_code)]
     pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<Snapshot>> {

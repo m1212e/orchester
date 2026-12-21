@@ -63,7 +63,7 @@ pub fn right_of(operation: &Operation) -> Option<&'static str> {
         Operation::Deploy { .. } | Operation::Undeploy { .. } | Operation::Redeploy { .. } => {
             Some("deploy")
         }
-        Operation::RegisterKey { .. } => None,
+        Operation::RegisterKey { .. } | Operation::RevokeKey { .. } => None,
     }
 }
 
@@ -83,7 +83,7 @@ pub fn touched_spaces(operation: &Operation) -> Vec<SpacePath> {
             spaces
         }
         Operation::Undeploy { root, .. } | Operation::Redeploy { root, .. } => vec![root.clone()],
-        Operation::RegisterKey { .. } => vec![],
+        Operation::RegisterKey { .. } | Operation::RevokeKey { .. } => vec![],
     }
 }
 
@@ -99,9 +99,10 @@ pub fn needs_host_access(operation: &Operation) -> bool {
                     .iter()
                     .any(|port| port.host.is_some() || port.expose)
         }),
-        Operation::Undeploy { .. } | Operation::Redeploy { .. } | Operation::RegisterKey { .. } => {
-            false
-        }
+        Operation::Undeploy { .. }
+        | Operation::Redeploy { .. }
+        | Operation::RegisterKey { .. }
+        | Operation::RevokeKey { .. } => false,
     }
 }
 
@@ -232,6 +233,14 @@ fn rule_of(check: &FailedCheck) -> String {
         FailedCheck::Block(check) => check.rule.clone(),
         FailedCheck::Authorizer(check) => check.rule.clone(),
     }
+}
+
+/// The revocation ids of a token rooted in the root key, one per block; none
+/// if it does not verify.
+pub fn revocation_ids(token: &[u8], authority: &Authority) -> Vec<Vec<u8>> {
+    parse(token, authority)
+        .map(|biscuit| biscuit.revocation_identifiers())
+        .unwrap_or_default()
 }
 
 /// Whether the operation's token has expired at the node's wall clock

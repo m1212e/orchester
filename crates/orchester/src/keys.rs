@@ -13,9 +13,10 @@ use types::{KeyEntry, ObjectKey, SpacePath, is_valid_segment};
 
 use crate::init;
 use crate::known_nodes;
+use crate::op::Revocation;
 use crate::ops;
 use crate::remote::{TargetArgs, on_any_node};
-use crate::root_key::{AgentSigner, SigningKey};
+use crate::root_key::{AgentSigner, RootPubkeyArgs, SigningKey};
 
 #[derive(Subcommand, Debug)]
 pub enum KeysCommand {
@@ -29,10 +30,14 @@ pub enum KeysCommand {
         #[command(flatten)]
         target: TargetArgs,
     },
-    /// stop a key from managing the cluster.
+    /// stop a key from managing the cluster: the operations it signed that apply now stay valid, every other one it signed or signs is refused.
     Revoke {
         #[arg(help = "The name of the key")]
         name: String,
+        #[command(flatten)]
+        target: TargetArgs,
+        #[command(flatten)]
+        root_key: RootPubkeyArgs,
     },
 }
 
@@ -87,7 +92,11 @@ pub async fn handle(command: &KeysCommand, config: &AppConfig) -> anyhow::Result
     match command {
         KeysCommand::Add { add_args } => add(add_args, config).await,
         KeysCommand::List { target } => list(target, config).await,
-        KeysCommand::Revoke { .. } => crate::not_implemented("keys revoke"),
+        KeysCommand::Revoke {
+            name,
+            target,
+            root_key,
+        } => revoke(name, target, root_key, config).await,
     }
 }
 
@@ -252,6 +261,49 @@ fn pick_keys(args: &AddArgs) -> anyhow::Result<(PublicKey, PublicKey)> {
     Ok((root, key))
 }
 
+async fn revoke(
+    name: &str,
+    target: &TargetArgs,
+    root_key: &RootPubkeyArgs,
+    config: &AppConfig,
+) -> anyhow::Result<()> {
+    if !is_valid_segment(name) {
+        anyhow::bail!("No key named {name}");
+    }
+    let revocation = if target.local {
+        Revocation::local(&config.control_socket_path(), name).await?
+    } else {
+        let (_, known) = known_nodes::load_in_use(config)?;
+        on_any_node(target, &known, None, |remote| remote.revocation(name))?
+    };
+    if revocation.revoked {
+        anyhow::bail!("Key {name} is revoked already");
+    }
+    let kept = revocation.keep.len();
+
+    let (_, status) = ops::submit(
+        target,
+        config,
+        &root_key.args(),
+        ObjectKey::Key(name.to_owned()),
+        |seq, live| {
+            if !live {
+                anyhow::bail!("No key named {name}");
+            }
+            Ok(Operation::RevokeKey {
+                name: name.to_owned(),
+                revocation_ids: vec![revocation.revocation_id.clone()],
+                keep: revocation.keep.iter().copied().collect(),
+                seq,
+            })
+        },
+    )
+    .await?;
+    ops::expect_applied(&format!("key {name}"), status, "revocation")?;
+    println!("Revoked key {name}; {kept} operation(s) it signed stay valid");
+    Ok(())
+}
+
 async fn list(target: &TargetArgs, config: &AppConfig) -> anyhow::Result<()> {
     if target.local {
         let keys = daemon::control::keys(&config.control_socket_path()).await?;
@@ -366,6 +418,7 @@ mod tests {
             spaces: spaces.iter().map(|s| s.parse().unwrap()).collect(),
             expires_at,
             revoked,
+            revocation_id: vec![1; 64],
         }
     }
 

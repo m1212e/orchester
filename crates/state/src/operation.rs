@@ -4,6 +4,7 @@ use anyhow::{Context, bail};
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use serde::{Deserialize, Serialize};
 use ssh_key::{HashAlg, PublicKey, SshSig};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 use types::{Container, SpacePath};
@@ -169,6 +170,15 @@ pub enum Operation {
         expires_at: Option<u64>,
         /// The revocation id of the token's root block.
         revocation_id: Vec<u8>,
+        seq: u64,
+    },
+    /// Revokes a delegated key's token (D4.4, Q6): every operation signed
+    /// with a token carrying one of `revocation_ids` is invalid unless its
+    /// hash is in `keep`. Root key only.
+    RevokeKey {
+        name: String,
+        revocation_ids: Vec<Vec<u8>>,
+        keep: BTreeSet<OpHash>,
         seq: u64,
     },
 }

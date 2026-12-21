@@ -91,3 +91,37 @@ fn keys_list_shows_an_added_key() {
     let listed = cluster.admin(&["keys", "list"]).expect_success();
     assert!(listed.starts_with("NAME"), "{listed}");
 }
+
+/// The root key's public key on the admin's machine.
+const ROOT_PUB: &str = "/root/.ssh/id_ed25519.pub";
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn a_revoked_key_can_no_longer_deploy() {
+    let cluster = Cluster::start("keys-revoke", 1);
+    cluster.init();
+    let other = add_other_key(&cluster);
+    add_ci_key(&cluster, other, "deploy", "my-app");
+    write_app(&cluster, "my-app");
+    let deploy = ["deploy", "/tmp/my-app", "--pubkey", other, "--token", TOKEN];
+    cluster.admin(&deploy).expect_success();
+
+    let revoked = cluster
+        .admin(&["keys", "revoke", "ci", "--pubkey", ROOT_PUB])
+        .expect_success();
+    assert!(
+        revoked.contains("Revoked key ci; 1 operation(s) it signed stay valid"),
+        "{revoked}"
+    );
+
+    let refused = cluster.admin(&deploy).expect_failure();
+    assert!(refused.contains("signed with a revoked key"), "{refused}");
+    let listed = cluster.admin(&["deployments"]).expect_success();
+    assert!(listed.contains("my-app"), "{listed}");
+    let keys = cluster.admin(&["keys", "list"]).expect_success();
+    assert!(
+        keys.lines()
+            .any(|line| line.starts_with("ci ") && line.trim_end().ends_with("yes")),
+        "{keys}"
+    );
+}

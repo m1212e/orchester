@@ -159,6 +159,12 @@ impl Remote {
         op::parse_version(&self.run(&command, None)?)
     }
 
+    /// Asks the remote node what a revocation of the key `name` names.
+    pub fn revocation(&self, name: &str) -> anyhow::Result<op::Revocation> {
+        let command = format!("{} op revocation --local '{name}'", self.bin);
+        op::Revocation::parse(&self.run(&command, None)?)
+    }
+
     /// Asks the remote node for the delegated keys, as text.
     pub fn keys(&self) -> anyhow::Result<String> {
         self.run(&format!("{} keys list --local", self.bin), None)

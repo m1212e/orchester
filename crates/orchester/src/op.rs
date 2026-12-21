@@ -33,6 +33,13 @@ pub enum OpCommand {
         #[arg(value_parser = parse_object, help = "The object, e.g. deployment:my-app")]
         object: ObjectKey,
     },
+    /// print what a revocation of a key names: `revocation <hex id>`, then
+    /// the applied operations signed with its token, one hash per line.
+    Revocation {
+        #[arg(long, required = true, help = "Ask the daemon on this machine")]
+        local: bool,
+        name: String,
+    },
 }
 
 pub async fn handle(command: &OpCommand, config: &AppConfig) -> anyhow::Result<()> {
@@ -50,8 +57,88 @@ pub async fn handle(command: &OpCommand, config: &AppConfig) -> anyhow::Result<(
             let (seq, live) = control::object_version(&socket, object.clone()).await?;
             println!("{}", format_version(seq, live));
         }
+        OpCommand::Revocation { name, .. } => {
+            let revocation = Revocation::local(&socket, name).await?;
+            print!("{}", revocation.format());
+        }
     }
     Ok(())
+}
+
+/// What `keys revoke` needs from a node: the key's revocation id, whether it
+/// is revoked already, and the operations its token signed that stay valid.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Revocation {
+    pub(crate) revocation_id: Vec<u8>,
+    pub(crate) revoked: bool,
+    pub(crate) keep: Vec<OpHash>,
+}
+
+impl Revocation {
+    pub(crate) async fn local(socket: &Path, name: &str) -> anyhow::Result<Self> {
+        let keys = control::keys(socket).await?;
+        let key = keys
+            .iter()
+            .find(|key| key.name == name)
+            .with_context(|| format!("No key named {name}"))?;
+        Ok(Self {
+            revocation_id: key.revocation_id.clone(),
+            revoked: key.revoked,
+            keep: control::kept_operations(socket, name).await?,
+        })
+    }
+
+    /// `revocation <hex> <live|revoked>`, then one hash per line.
+    pub(crate) fn format(&self) -> String {
+        let hex: String = self
+            .revocation_id
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let state = if self.revoked { "revoked" } else { "live" };
+        let mut text = format!("revocation {hex} {state}\n");
+        for hash in &self.keep {
+            text.push_str(&format!("{hash}\n"));
+        }
+        text
+    }
+
+    pub(crate) fn parse(text: &str) -> anyhow::Result<Self> {
+        let mut lines = text.lines();
+        let first = lines.next().unwrap_or_default();
+        let parsed = (|| {
+            let mut words = first.split(' ');
+            let (Some("revocation"), Some(hex), Some(state), None) =
+                (words.next(), words.next(), words.next(), words.next())
+            else {
+                return None;
+            };
+            let revoked = match state {
+                "live" => false,
+                "revoked" => true,
+                _ => return None,
+            };
+            if hex.len() % 2 != 0 {
+                return None;
+            }
+            let revocation_id = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+                .collect::<Option<Vec<u8>>>()?;
+            Some((revocation_id, revoked))
+        })();
+        let (revocation_id, revoked) =
+            parsed.with_context(|| format!("Not a revocation: `{first}`"))?;
+        let keep = lines
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| line.trim().parse())
+            .collect::<anyhow::Result<Vec<OpHash>>>()?;
+        Ok(Self {
+            revocation_id,
+            revoked,
+            keep,
+        })
+    }
 }
 
 fn read(path: &Path) -> anyhow::Result<String> {
@@ -153,6 +240,23 @@ mod tests {
         }
         assert!(parse_status("applied twice").is_err());
         assert!(parse_status("conflict nothex").is_err());
+    }
+
+    #[test]
+    fn revocations_round_trip() {
+        let revocation = Revocation {
+            revocation_id: vec![0, 1, 0xab, 0xff],
+            revoked: false,
+            keep: vec![OpHash([1; 32]), OpHash([2; 32])],
+        };
+        assert_eq!(Revocation::parse(&revocation.format()).unwrap(), revocation);
+        let none = Revocation {
+            revocation_id: vec![7; 64],
+            revoked: true,
+            keep: vec![],
+        };
+        assert_eq!(Revocation::parse(&none.format()).unwrap(), none);
+        assert!(Revocation::parse("applied\n").is_err());
     }
 
     #[test]

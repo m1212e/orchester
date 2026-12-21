@@ -40,6 +40,9 @@ pub struct KeyEntry {
     /// Unix milliseconds.
     pub expires_at: Option<u64>,
     pub revoked: bool,
+    /// The revocation id of the token's root block, which `keys revoke`
+    /// names.
+    pub revocation_id: Vec<u8>,
 }
 
 /// A live deployment.

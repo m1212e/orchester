@@ -35,6 +35,9 @@ pub enum ControlRequest {
     Deployments,
     /// Asks for the delegated keys (D4.3).
     Keys,
+    /// Asks for the applied operations signed with the token of the
+    /// delegated key `name` (D4.4).
+    KeptOperations { name: String },
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -71,5 +74,8 @@ pub enum ControlResponse {
     },
     Keys {
         keys: Vec<KeyEntry>,
+    },
+    KeptOperations {
+        hashes: Vec<[u8; 32]>,
     },
 }

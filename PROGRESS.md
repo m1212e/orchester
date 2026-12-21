@@ -196,3 +196,13 @@ delete earlier entries. Format:
 - Tests: `keys::tests::render_lists_keys_sorted_by_name`, e2e `keys_list_shows_an_added_key`, red first with `--red --e2e` (keys list stubbed).
 - Verified: the named tests and `just check` pass; the e2e test passes (`just e2e keys`); the full `just e2e` runs before the last commit of this batch.
 - Ruling: EXPIRES shows the RFC 3339 time to the second, `never` without expiry; REVOKED `yes`/`no` — the spec does not give the cell format — scripts that read the table may want another format.
+
+## 2026-12-21 13:50 UTC — D4.4 — done
+- `Operation::RevokeKey { name, revocation_ids, keep, seq }` (root key only, object `Key(name)`, always kept). `fold::Revocations`: a pre-pass over every validly signed root-key `RevokeKey`; `check` refuses an operation whose token carries a revoked id with "signed with a revoked key" unless kept, so retention never counts it as a candidate. `KeyInfo::revoked` is set by the applied `RevokeKey` and by any revocation naming the key's id. `state::auth::revocation_ids`.
+- `ControlRequest::KeptOperations { name }` / `ControlResponse::KeptOperations { hashes }` appended (`ClusterState::kept_operations`: applied operations whose token carries the key's revocation id); `KeyEntry` gets `revocation_id`. `orchester keys revoke <name> [--via|--local] [--pubkey]`, hidden `orchester op revocation --local <name>` for SSH. `keeps_tombstones_and_root_statements` also keeps a `RevokeKey`.
+- Tests: the four named state tests and e2e `a_revoked_key_can_no_longer_deploy`, red first with `--red --e2e` (revocations ignored, keys revoke stubbed), plus `op::tests::revocations_round_trip`.
+- Verified: the named tests and `just check` pass; the keys e2e tests pass (`just e2e key`).
+- Ruling: an id revoked by several `RevokeKey`s keeps an operation only if every one of them keeps it; a `RevokeKey` that lost its `seq` still revokes — the pre-pass counts every validly signed root revocation, as the spec says; the strictest reading of "the keep of the revocation that revoked it" — an admin who revokes twice must keep the same operations both times.
+- Ruling: a `RevokeKey` for a name without a key applies and changes nothing, and the CLI refuses an unknown or already revoked key before signing ("No key named {name}", "Key {name} is revoked already") — the ids it names are revoked either way — none.
+- Ruling: `KeyEntry` gets `revocation_id` and SSH uses `op revocation --local` (docs/questions.md Q29) — the CLI must learn the id from a node — none before a release.
+- Ruling: `keys revoke` takes the root-only `--pubkey` (`RootPubkeyArgs`), not `--token` — only the root key revokes — none.

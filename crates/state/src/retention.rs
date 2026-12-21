@@ -110,7 +110,7 @@ fn anchor_of(winners: &[&Candidate]) -> Option<OpHash> {
             Operation::Undeploy { .. } => return None,
             Operation::Redeploy { .. } => {}
             // Always kept anyway.
-            Operation::RegisterKey { .. } => return None,
+            Operation::RegisterKey { .. } | Operation::RevokeKey { .. } => return None,
         }
     }
     None
@@ -120,7 +120,7 @@ fn anchor_of(winners: &[&Candidate]) -> Option<OpHash> {
 fn always_kept(operation: &Operation) -> bool {
     match operation {
         Operation::Deploy { .. } | Operation::Undeploy { .. } | Operation::Redeploy { .. } => false,
-        Operation::RegisterKey { .. } => true,
+        Operation::RegisterKey { .. } | Operation::RevokeKey { .. } => true,
     }
 }
 
@@ -133,7 +133,9 @@ fn object(operation: &Operation) -> crate::fold::ObjectId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fold::tests::{Signer, deploy, redeploy, register_key, root, set, undeploy};
+    use crate::fold::tests::{
+        Signer, delegated, deploy, redeploy, register_key, revoke_key, root, set, undeploy,
+    };
     use crate::{Outcome, fold};
 
     const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -172,9 +174,18 @@ mod tests {
         let tombstone = signer.sign(undeploy("gone", 7), START + 7);
         // Every version of a key, however many and however old (D4).
         let k = Signer::new().key;
-        let keys: Vec<SignedOperation> = (1..=7)
+        let mut keys: Vec<SignedOperation> = (1..=7)
             .map(|seq| signer.sign(register_key("ci", &k, seq), START + seq))
             .collect();
+        keys.push(signer.sign(
+            Operation::RevokeKey {
+                name: "ci".to_owned(),
+                revocation_ids: vec![vec![1; 64]],
+                keep: BTreeSet::new(),
+                seq: 8,
+            },
+            START + 8,
+        ));
         // A year of cluster time later, on another object.
         let later = signer.sign(deploy("other", "x", 1), START + 365 * DAY_MS);
         let mut all: Vec<&SignedOperation> = vec![&first, &tombstone, &later];
@@ -201,6 +212,39 @@ mod tests {
             snapshot.outcomes[&first.hash()],
             Outcome::Conflict { current: Some(current) } if current == tombstone.hash()
         ));
+    }
+
+    #[test]
+    fn a_revoked_key_cannot_push_versions_out_of_the_window() {
+        let signer = Signer::new();
+        let (k, token, registered) = delegated(&signer);
+        let by_root: Vec<SignedOperation> = (1..=3)
+            .map(|seq| signer.sign(deploy("my-app", &format!("r{seq}"), seq), START + seq))
+            .collect();
+        let by_k: Vec<SignedOperation> = (100..=104)
+            .map(|seq| {
+                crate::sign_with(
+                    &k,
+                    &deploy("my-app", &format!("k{seq}"), seq),
+                    token.clone(),
+                    crate::auth::tests::clock(START + seq),
+                )
+            })
+            .collect();
+        let revoked = signer.sign(revoke_key("ci", &token, &signer, &[], 2), START + 200);
+        let mut all: Vec<&SignedOperation> = vec![&registered, &revoked];
+        all.extend(by_root.iter());
+        all.extend(by_k.iter());
+
+        let kept = retained(&set(&all), &signer.authority());
+
+        for op in &by_root {
+            assert!(kept.contains(&op.hash()), "a root deploy was pushed out");
+        }
+        let snapshot = fold(&set(&all), &signer.authority());
+        let deployment = &snapshot.deployments[&root("my-app")];
+        assert_eq!(deployment.seq, 3);
+        assert_eq!(deployment.containers[0].spec.image, "r3");
     }
 
     #[test]

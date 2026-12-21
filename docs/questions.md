@@ -67,3 +67,9 @@ Format:
 - Options: (a) `keys add` takes `--root-pubkey <file>` for the root key (default: the one agent key that is not `--pubkey`); `--allow`/`--space` are checked when the command runs ("Pass --allow: …"); `join`, `token generate` and `node remove` keep a root-only `--pubkey` (`RootPubkeyArgs`) until D4.8 gives them delegated signing; (b) change the tests. I'd pick (a): no test changes and the flags of the spec otherwise.
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q29 — D4.4 — Where `keys revoke` gets the key's revocation id
+- Context: `RevokeKey` carries `revocation_ids`, which the CLI must read from a node, but D4.3's `KeyEntry { name, key, rights, spaces, expires_at, revoked }` has no revocation id, and over SSH only the `keys list` table and the D4.4 `KeptOperations` hashes are specified.
+- Options: (a) append `revocation_id: Vec<u8>` to `KeyEntry` (nothing is released yet), and add a hidden plumbing command `orchester op revocation --local <name>` printing `revocation <hex> <live|revoked>` and then the kept hashes; (b) let the fold take the ids from the key object instead of the operation. I'd pick (a): the operation stays self-contained, as the pre-pass needs.
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

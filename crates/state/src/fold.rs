@@ -1,7 +1,7 @@
 //! The deterministic fold (orchester.md §7 points 2–4): every node that holds
 //! the same operations computes the same snapshot.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use types::{SpacePath, is_valid_segment};
 
 use crate::auth::authorize;
@@ -26,7 +26,9 @@ pub(crate) fn object_of(operation: &Operation) -> ObjectId {
         Operation::Deploy { root, .. }
         | Operation::Undeploy { root, .. }
         | Operation::Redeploy { root, .. } => ObjectId::Deployment(root.clone()),
-        Operation::RegisterKey { name, .. } => ObjectId::Key(name.clone()),
+        Operation::RegisterKey { name, .. } | Operation::RevokeKey { name, .. } => {
+            ObjectId::Key(name.clone())
+        }
     }
 }
 
@@ -36,7 +38,8 @@ pub(crate) fn seq_of(operation: &Operation) -> u64 {
         Operation::Deploy { seq, .. }
         | Operation::Undeploy { seq, .. }
         | Operation::Redeploy { seq, .. }
-        | Operation::RegisterKey { seq, .. } => *seq,
+        | Operation::RegisterKey { seq, .. }
+        | Operation::RevokeKey { seq, .. } => *seq,
     }
 }
 
@@ -66,12 +69,16 @@ pub(crate) fn check<'a>(
     key: &OpHash,
     signed: &'a SignedOperation,
     authority: &Authority,
+    revocations: &Revocations,
 ) -> Result<Candidate<'a>, String> {
     if *key != signed.hash() {
         return Err("stored under another hash".to_owned());
     }
     let (signer, operation) = signed.verify().map_err(|e| format!("{e:#}"))?;
     authorize(&signer, &signed.token, &operation, signed.clock, authority)?;
+    if revocations.revokes(key, &signed.token, authority) {
+        return Err("signed with a revoked key".to_owned());
+    }
     validate(&operation)?;
     Ok(Candidate {
         hash: *key,
@@ -142,6 +149,79 @@ fn validate(operation: &Operation) -> Result<(), String> {
             }
             Ok(())
         }
+        Operation::RevokeKey {
+            name,
+            revocation_ids,
+            ..
+        } => {
+            if !is_valid_segment(name) {
+                return Err(format!("key name {name} is not valid"));
+            }
+            if revocation_ids.is_empty() || revocation_ids.iter().any(Vec::is_empty) {
+                return Err(format!(
+                    "the revocation of key {name} names no revocation id"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The revocations in a set of operations (D4.4): for each revoked token
+/// revocation id, the keep lists of the `RevokeKey`s that name it. Collected
+/// before the main pass from every validly signed `RevokeKey` of the root
+/// key, whatever its `seq` or outcome, so the order of operations does not
+/// matter.
+#[derive(Debug, Default)]
+pub(crate) struct Revocations {
+    by_id: BTreeMap<Vec<u8>, Vec<BTreeSet<OpHash>>>,
+}
+
+impl Revocations {
+    pub(crate) fn of(ops: &BTreeMap<OpHash, SignedOperation>, authority: &Authority) -> Self {
+        let mut revocations = Self::default();
+        for (key, signed) in ops {
+            if !signed.token.is_empty() || *key != signed.hash() {
+                continue;
+            }
+            let Ok((
+                signer,
+                Operation::RevokeKey {
+                    revocation_ids,
+                    keep,
+                    ..
+                },
+            )) = signed.verify()
+            else {
+                continue;
+            };
+            if signer.key_data() != authority.root_key.key_data() {
+                continue;
+            }
+            for id in revocation_ids {
+                revocations.by_id.entry(id).or_default().push(keep.clone());
+            }
+        }
+        revocations
+    }
+
+    /// Whether `id` is revoked.
+    pub(crate) fn contains(&self, id: &[u8]) -> bool {
+        self.by_id.contains_key(id)
+    }
+
+    /// Whether the operation `hash`, signed with `token`, is invalid: its
+    /// token carries a revoked id and a revocation of that id does not keep
+    /// it.
+    fn revokes(&self, hash: &OpHash, token: &[u8], authority: &Authority) -> bool {
+        if token.is_empty() || self.by_id.is_empty() {
+            return false;
+        }
+        crate::auth::revocation_ids(token, authority)
+            .iter()
+            .filter_map(|id| self.by_id.get(id))
+            .flatten()
+            .any(|keep| !keep.contains(hash))
     }
 }
 
@@ -153,10 +233,11 @@ pub(crate) fn candidates<'a>(
     ops: &'a BTreeMap<OpHash, SignedOperation>,
     authority: &Authority,
 ) -> (Candidates<'a>, BTreeMap<OpHash, String>) {
+    let revocations = Revocations::of(ops, authority);
     let mut objects: Candidates = BTreeMap::new();
     let mut invalid = BTreeMap::new();
     for (key, signed) in ops {
-        match check(key, signed, authority) {
+        match check(key, signed, authority, &revocations) {
             Ok(candidate) => objects
                 .entry(object_of(&candidate.operation))
                 .or_default()
@@ -177,6 +258,7 @@ pub(crate) fn candidates<'a>(
 /// every node gets the same result whether or not it already deleted the
 /// others. Pure: logs nothing; callers report the outcomes.
 pub fn fold(ops: &BTreeMap<OpHash, SignedOperation>, authority: &Authority) -> Snapshot {
+    let revocations = Revocations::of(ops, authority);
     let (objects, invalid) = candidates(ops, authority);
     let retention = classify(ops, &objects, &invalid);
     let mut snapshot = Snapshot {
@@ -216,6 +298,11 @@ pub fn fold(ops: &BTreeMap<OpHash, SignedOperation>, authority: &Authority) -> S
                 .outcomes
                 .insert(hash, Outcome::Conflict { current });
         }
+    }
+    // A key is revoked once any revocation names its token, even one that
+    // lost its `seq`.
+    for key in snapshot.keys.values_mut() {
+        key.revoked |= revocations.contains(&key.revocation_id);
     }
     snapshot
 }
@@ -301,6 +388,14 @@ fn apply(snapshot: &mut Snapshot, candidate: &Candidate) -> Outcome {
                     revoked: false,
                 },
             );
+            Outcome::Applied
+        }
+        Operation::RevokeKey { name, .. } => {
+            if let Some(key) = snapshot.keys.get_mut(name) {
+                key.version = hash;
+                key.seq = seq;
+                key.revoked = true;
+            }
             Outcome::Applied
         }
     }
@@ -406,6 +501,34 @@ pub(crate) mod tests {
             revocation_id: vec![seq as u8 + 1; 64],
             seq,
         }
+    }
+
+    pub(crate) fn revoke_key(
+        name: &str,
+        token: &[u8],
+        root: &Signer,
+        keep: &[&SignedOperation],
+        seq: u64,
+    ) -> Operation {
+        Operation::RevokeKey {
+            name: name.to_owned(),
+            revocation_ids: vec![crate::auth::revocation_ids(token, &root.authority())[0].clone()],
+            keep: keep.iter().map(|op| op.hash()).collect(),
+            seq,
+        }
+    }
+
+    /// A key `ci` registered by `root`, its token for `deploy` in `my-app`
+    /// and the registration.
+    pub(crate) fn delegated(root: &Signer) -> (PrivateKey, Vec<u8>, SignedOperation) {
+        let k = Signer::new().key;
+        let token = crate::auth::tests::mint(
+            &root.key,
+            &k,
+            "right(\"deploy\");\nspace_prefix(\"my-app\");",
+        );
+        let registered = root.sign(register_key("ci", &k, 1), 1);
+        (k, token, registered)
     }
 
     pub(crate) fn set(ops: &[&SignedOperation]) -> BTreeMap<OpHash, SignedOperation> {
@@ -536,6 +659,89 @@ pub(crate) mod tests {
             Outcome::Invalid { reason } if reason.contains("only the root key")
         ));
         assert!(!snapshot.keys.contains_key("other"));
+    }
+
+    #[test]
+    fn a_revoked_key_cannot_sign_new_operations() {
+        use crate::auth::tests::clock;
+        let root_signer = Signer::new();
+        let (k, token, registered) = delegated(&root_signer);
+        let first = sign_with(&k, &deploy("my-app", "a", 1), token.clone(), clock(10));
+        let revoked = root_signer.sign(revoke_key("ci", &token, &root_signer, &[&first], 2), 20);
+        let later = sign_with(&k, &deploy("my-app", "b", 2), token, clock(30));
+
+        let snapshot = fold(
+            &set(&[&registered, &first, &revoked, &later]),
+            &root_signer.authority(),
+        );
+
+        assert_eq!(snapshot.outcomes[&first.hash()], Outcome::Applied);
+        assert_eq!(snapshot.outcomes[&revoked.hash()], Outcome::Applied);
+        assert_eq!(
+            snapshot.outcomes[&later.hash()],
+            Outcome::Invalid {
+                reason: "signed with a revoked key".to_owned()
+            }
+        );
+        assert_eq!(image(&snapshot, "my-app").as_deref(), Some("a"));
+        assert!(snapshot.keys["ci"].revoked);
+    }
+
+    #[test]
+    fn a_backdated_operation_of_a_revoked_key_is_invalid() {
+        use crate::auth::tests::clock;
+        let root_signer = Signer::new();
+        let (k, token, registered) = delegated(&root_signer);
+        let first = sign_with(&k, &deploy("my-app", "a", 1), token.clone(), clock(10));
+        let revoked = root_signer.sign(revoke_key("ci", &token, &root_signer, &[&first], 2), 20);
+        // Signed after the revocation, with a clock before it.
+        let backdated = sign_with(&k, &deploy("my-app", "b", 2), token, clock(15));
+
+        let snapshot = fold(
+            &set(&[&registered, &first, &revoked, &backdated]),
+            &root_signer.authority(),
+        );
+
+        assert_eq!(
+            snapshot.outcomes[&backdated.hash()],
+            Outcome::Invalid {
+                reason: "signed with a revoked key".to_owned()
+            }
+        );
+        assert_eq!(snapshot.outcomes[&first.hash()], Outcome::Applied);
+        assert_eq!(image(&snapshot, "my-app").as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn revocation_does_not_depend_on_order() {
+        use crate::auth::tests::clock;
+        let root_signer = Signer::new();
+        let (k, token, registered) = delegated(&root_signer);
+        let first = sign_with(&k, &deploy("my-app", "a", 1), token.clone(), clock(10));
+        let second = sign_with(&k, &redeploy("my-app", 2), token.clone(), clock(20));
+        let other = sign_with(&k, &deploy("my-app", "c", 3), token.clone(), clock(30));
+        let before = root_signer.sign(revoke_key("ci", &token, &root_signer, &[&first], 2), 5);
+        let after = root_signer.sign(revoke_key("ci", &token, &root_signer, &[&first], 2), 50);
+
+        // The set is keyed by hash, so only the clocks can order it.
+        let fold_with = |revocation: &SignedOperation| {
+            let ops = [&registered, &first, &second, &other, revocation];
+            fold(&set(&ops), &root_signer.authority())
+        };
+        let early = fold_with(&before);
+        let late = fold_with(&after);
+
+        assert_eq!(early.deployments, late.deployments);
+        for op in [&first, &second, &other] {
+            assert_eq!(early.outcomes[&op.hash()], late.outcomes[&op.hash()]);
+        }
+        assert_eq!(early.outcomes[&first.hash()], Outcome::Applied);
+        assert!(matches!(
+            early.outcomes[&second.hash()],
+            Outcome::Invalid { .. }
+        ));
+        assert!(early.keys["ci"].revoked && late.keys["ci"].revoked);
+        assert_eq!(image(&early, "my-app").as_deref(), Some("a"));
     }
 
     #[test]

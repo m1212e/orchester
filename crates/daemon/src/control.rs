@@ -52,6 +52,8 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     fn deployments(&self) -> Vec<DeploymentInfo>;
     /// The delegated keys, sorted by name.
     fn keys(&self) -> Vec<KeyEntry>;
+    /// The applied operations signed with the token of the key `name`.
+    fn kept_operations(&self, name: &str) -> anyhow::Result<Vec<OpHash>>;
 }
 
 impl Cluster for Node {
@@ -129,8 +131,13 @@ impl Cluster for Node {
                 spaces: key.spaces.clone(),
                 expires_at: key.expires_at,
                 revoked: key.revoked,
+                revocation_id: key.revocation_id.clone(),
             })
             .collect()
+    }
+
+    fn kept_operations(&self, name: &str) -> anyhow::Result<Vec<OpHash>> {
+        self.state.kept_operations(name)
     }
 }
 
@@ -259,6 +266,14 @@ async fn serve(
         ControlRequest::Keys => ControlResponse::Keys {
             keys: cluster.keys(),
         },
+        ControlRequest::KeptOperations { name } => match cluster.kept_operations(&name) {
+            Ok(hashes) => ControlResponse::KeptOperations {
+                hashes: hashes.into_iter().map(|hash| hash.0).collect(),
+            },
+            Err(e) => ControlResponse::Error {
+                message: e.to_string(),
+            },
+        },
     };
 
     stream.write_all(&postcard::to_stdvec(&response)?).await?;
@@ -368,6 +383,18 @@ pub async fn keys(path: &Path) -> anyhow::Result<Vec<KeyEntry>> {
             keys.sort_by(|a, b| a.name.cmp(&b.name));
             Ok(keys)
         }
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` for the applied operations signed
+/// with the token of the delegated key `name`.
+pub async fn kept_operations(path: &Path, name: &str) -> anyhow::Result<Vec<OpHash>> {
+    let request_ = ControlRequest::KeptOperations {
+        name: name.to_owned(),
+    };
+    match request(path, &request_).await? {
+        ControlResponse::KeptOperations { hashes } => Ok(hashes.into_iter().map(OpHash).collect()),
         response => unexpected(response),
     }
 }
@@ -486,6 +513,10 @@ mod tests {
 
         fn keys(&self) -> Vec<KeyEntry> {
             Vec::new()
+        }
+
+        fn kept_operations(&self, _name: &str) -> anyhow::Result<Vec<OpHash>> {
+            Ok(Vec::new())
         }
     }
 
