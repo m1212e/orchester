@@ -1,5 +1,6 @@
 //! The orchester daemon: the long-running process on each node.
 
+pub mod client;
 pub mod cluster_id;
 mod cluster_state;
 pub mod control;
@@ -29,6 +30,7 @@ use n0_future::StreamExt;
 use orchester_config::AppConfig;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use client::ClientProtocol;
 use cluster_id::ClusterId;
 use cluster_state::ClusterState;
 use control::ControlServer;
@@ -90,8 +92,9 @@ pub async fn run_until(
     let registry_key = secret_key.clone();
 
     // Joining is how a node becomes a member, and a removed node can only
-    // be told over an open protocol, so only those are open to everyone.
-    let gate = MembershipGate::new(&[join::ALPN, removal::ALPN]);
+    // be told over an open protocol, so only those are open to everyone;
+    // clients prove themselves with a session (D0.1).
+    let gate = MembershipGate::new(&[join::ALPN, removal::ALPN, client::ALPN]);
 
     let endpoint = endpoint_builder(config)
         .secret_key(secret_key)
@@ -142,15 +145,12 @@ pub async fn run_until(
         .iter()
         .find(|addr| addr.is_ipv4())
         .map_or(config.iroh_port, |addr| addr.port());
-    let _control = ControlServer::start(
-        &config.control_socket_path(),
-        NodeInfo {
-            node_id: endpoint.id(),
-            iroh_port,
-            cluster_id: Some(cluster_id),
-        },
-        node.clone(),
-    )?;
+    let info = NodeInfo {
+        node_id: endpoint.id(),
+        iroh_port,
+        cluster_id: Some(cluster_id),
+    };
+    let _control = ControlServer::start(&config.control_socket_path(), info.clone(), node.clone())?;
     node_registry
         .register(
             endpoint.id(),
@@ -178,6 +178,7 @@ pub async fn run_until(
                 limit: ConnectionLimit::new(MAX_OPEN_REQUESTS),
             },
         )
+        .accept(client::ALPN, ClientProtocol::new(info, node.clone()))
         .accept(ALPN, PeerProtocol)
         .accept(BLOBS_ALPN, BlobsProtocol::new(&blobs, None))
         .accept(GOSSIP_ALPN, gossip)

@@ -411,7 +411,7 @@ done_when = [
     "cargo test -p daemon client::tests::a_stranger_without_a_session_gets_nothing",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D0.2"

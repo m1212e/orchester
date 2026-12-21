@@ -96,3 +96,9 @@ Format:
 - Context: a node that joins after a rotation takes the *current* root key from its join token and stores it as the cluster's root key in `redb`; it never learns the original key, so it cannot follow the `root-rotations/` chain from it. Its root chain then holds no retired keys, so removals and kept operations signed by a retired key do not verify there, and its fold can differ from the other nodes'. Fixing it needs the joining node to learn the original root key (e.g. a new field in `JoinResponse` checked against the rotation chain), which changes the join protocol.
 - Options: (a) `JoinResponse::Accepted` gets the original root key, and the joining node accepts it only if the rotation chain from it ends at the key of its token; (b) the join token names the original key. Not decided: nothing on this branch changes it, so a node joined after a rotation does not count removals and operations of retired keys yet.
 - Answer: (Felix)
+
+## Q34 — D0.1 — What the node answers on the session stream
+- Context: D0.1 step 3 says the node reads the first bi stream as a `Session` and on failure writes `ControlResponse::Error` and closes with code 3; it does not say what it writes when the session verifies, but the client must learn whether its session was taken before it sends requests.
+- Options: (a) on success the node answers the session stream with `ControlResponse::NodeInfo` (its id, iroh port, cluster id), so the client also learns which node it reached; (b) an empty answer. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

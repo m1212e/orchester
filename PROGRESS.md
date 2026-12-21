@@ -245,3 +245,14 @@ delete earlier entries. Format:
 - Ruling: `join --token-file` (this machine joins) refuses `--token` with a clear error — the delegated token only signs a join token for another machine — none.
 - Ruling: an `EndorsedJoinRequest` is taken only if it uses up every byte, else the bytes are a `JoinRequest`, and `AnyRemoval` the same — the wire layouts of root requests and removals stay as they are — none.
 - Open: a node that joins after a root rotation does not know the retired keys (docs/questions.md Q33).
+
+## 2026-12-21 16:20 UTC — D0.1 — done
+- New `daemon::client`: `ALPN = b"orchester/client/0"`, `MAX_SESSION`, `SessionClaims`, `Session { claims, token, signature }` with `verify` (current root key, or a delegated key whose token is rooted in it, names it as `holder`, passes its own checks at the node's time and is not revoked; cluster, client id, expiry and the one-hour limit with the spec's messages), `Access`, `access` (every request that exists is `AnySession`), `check_access`, and `ClientProtocol` (session on the first stream within 10 s, at most 64 KiB; then one request per bi stream, at most 1 MiB; close with 3 `bad session` or 4 `session expired`; `ConnectionLimit` 32). `control::respond` is extracted from `serve`. `lib.rs` opens the ALPN in the gate and the router.
+- `state::auth::token_allows` (one root, one space, the D4.1 `run_once`) and `state::auth::check_session_token` (holder and the token's own checks only).
+- Tests: the six named `client::tests`, red first with `--red` (verification and access stubbed by `todo!`, the protocol serving without a session), plus `client::tests::a_client_with_a_session_is_served`.
+- Verified: `scripts/done-when D0.1` passes.
+- Ruling: a verified session is answered with `ControlResponse::NodeInfo` on the session stream (docs/questions.md Q34) — the client must learn that its session was taken — one more answer to parse.
+- Ruling: opening a session needs no right: the token is checked for `holder` and its own checks (expiry) at the node's time, then the revocation ids — the spec lists only "names it as holder and is not revoked"; rights are checked per request — none.
+- Ruling: `token_allows` takes one root key and shares `run_once` with the operation authorizer, which keeps its own loop over spaces and retired roots — sessions are checked against the current key only — none.
+- Ruling: a `Right` check with `space: None` reports "for all spaces" — the spec's message names a space — wording only.
+- Ruling: the session's root keys and revocations come from a `SessionAuthority` trait (implemented for `Node`) next to `Cluster` — the control socket's fakes need no session — none.

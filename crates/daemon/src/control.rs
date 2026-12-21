@@ -244,7 +244,18 @@ async fn serve(
         anyhow::bail!("control request larger than 1 MiB");
     }
 
-    let response = match postcard::from_bytes(&bytes)? {
+    let response = respond(postcard::from_bytes(&bytes)?, info, cluster).await;
+    stream.write_all(&postcard::to_stdvec(&response)?).await?;
+    Ok(())
+}
+
+/// Answers one request, from the control socket or over iroh (D0.1).
+pub(crate) async fn respond(
+    request: ControlRequest,
+    info: &NodeInfo,
+    cluster: &impl Cluster,
+) -> ControlResponse {
+    match request {
         ControlRequest::NodeInfo => ControlResponse::NodeInfo {
             node_id: *info.node_id.as_bytes(),
             iroh_port: info.iroh_port,
@@ -323,10 +334,7 @@ async fn serve(
         ControlRequest::RootSequence => ControlResponse::RootSequence {
             last: cluster.root_sequence(),
         },
-    };
-
-    stream.write_all(&postcard::to_stdvec(&response)?).await?;
-    Ok(())
+    }
 }
 
 async fn remove_node_of(
@@ -508,7 +516,7 @@ async fn request(path: &Path, request: &ControlRequest) -> anyhow::Result<Contro
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         Cluster, ControlServer, MAX_REQUEST_BYTES, deployments, node_info, nodes, object_version,
         operation_status, remove_node, request, submit_operation,
@@ -527,13 +535,13 @@ mod tests {
         OperationStatus,
     };
 
-    const CLUSTER: ClusterId = ClusterId::from_bytes([3; 16]);
-    static ROOT_KEY: LazyLock<PrivateKey> = LazyLock::new(root_key);
+    pub(crate) const CLUSTER: ClusterId = ClusterId::from_bytes([3; 16]);
+    pub(crate) static ROOT_KEY: LazyLock<PrivateKey> = LazyLock::new(root_key);
 
     /// A cluster that knows one other node and records removals and
     /// submitted operations.
     #[derive(Debug, Clone, Default)]
-    struct FakeCluster(Arc<Mutex<Vec<PublicKey>>>, Arc<Mutex<Vec<Vec<u8>>>>);
+    pub(crate) struct FakeCluster(Arc<Mutex<Vec<PublicKey>>>, Arc<Mutex<Vec<Vec<u8>>>>);
 
     impl Cluster for FakeCluster {
         fn verify_removal(&self, removal: &AnyRemoval) -> anyhow::Result<PublicKey> {
@@ -620,6 +628,20 @@ mod tests {
 
         fn root_sequence(&self) -> u64 {
             0
+        }
+    }
+
+    impl crate::client::SessionAuthority for FakeCluster {
+        fn root_chain(&self) -> crate::rotation::RootChain {
+            crate::rotation::RootChain {
+                current: ROOT_KEY.public_key().clone(),
+                retired: Vec::new(),
+                sequence: 0,
+            }
+        }
+
+        fn revoked(&self) -> std::collections::BTreeSet<Vec<u8>> {
+            Default::default()
         }
     }
 

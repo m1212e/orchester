@@ -332,6 +332,59 @@ pub fn check_statement_token(
     }
 }
 
+/// Whether `token`, rooted in `root`, lets `signer` use `right` for `space`
+/// (all spaces for `None`) at `time` (D0.1: requests over iroh). The same
+/// authorizer run as for operations, for one space.
+pub fn token_allows(
+    token: &[u8],
+    root: &PublicKey,
+    signer: &PublicKey,
+    right: &str,
+    space: Option<&SpacePath>,
+    time: Hlc,
+) -> Result<(), String> {
+    let biscuit = biscuit_root_key(root)
+        .and_then(|root| Biscuit::from(token, root).ok())
+        .ok_or("the delegation token is not signed by the root key")?;
+    let failed = run_once(&biscuit, signer, right, false, space, time.wall_ms / 1000)?;
+    match failed.first() {
+        None => Ok(()),
+        Some(check) => Err(format!("the delegation token does not allow this: {check}")),
+    }
+}
+
+/// Checks the token of a session (D0.1): rooted in `root`, held by
+/// `signer`, and its own checks (such as its expiry) pass at `seconds`. No
+/// right is needed to open a session. Returns the token's revocation ids.
+pub fn check_session_token(
+    token: &[u8],
+    root: &PublicKey,
+    signer: &PublicKey,
+    seconds: u64,
+) -> Result<Vec<Vec<u8>>, String> {
+    let error = |e: Token| format!("the delegation token cannot be checked: {e}");
+    let biscuit = biscuit_root_key(root)
+        .and_then(|root| Biscuit::from(token, root).ok())
+        .ok_or("the delegation token is not signed by the root key")?;
+    let mut authorizer = AuthorizerBuilder::new()
+        .set_limits(limits())
+        .fact(fact("signer", &[string(&key_text(signer))]))
+        .and_then(|b| b.fact(fact("time", &[Term::Date(seconds)])))
+        .and_then(|b| b.code("check if signer($k), holder($k);\nallow if true;\n"))
+        .and_then(|b| b.build(&biscuit))
+        .map_err(error)?;
+    match authorizer.authorize() {
+        Ok(_) => Ok(biscuit.revocation_identifiers()),
+        Err(Token::FailedLogic(
+            Logic::Unauthorized { checks, .. } | Logic::NoMatchingPolicy { checks },
+        )) => Err(format!(
+            "the delegation token does not allow this: {}",
+            checks.first().map(rule_of).unwrap_or_default()
+        )),
+        Err(e) => Err(error(e)),
+    }
+}
+
 /// Mints a delegation token with a private root key at hand, for the tests
 /// of other crates: `holder(<holder>)` plus `block` in the root block.
 #[cfg(any(test, feature = "test-util"))]
