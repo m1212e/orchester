@@ -29,6 +29,7 @@ sha2 = "0.10"
 curve25519-dalek = "5"
 tun-rs = { version = "2.8.21", default-features = false, features = ["async"] }
 bytes = "1"
+ipnet = { version = "2", features = ["serde"] }
 
 [features]
 # Test helpers for the `testkit` crate: signing with a key at hand.

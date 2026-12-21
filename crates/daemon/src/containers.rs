@@ -64,6 +64,8 @@ pub(crate) fn entries(
                     status: report.map(|report| report.status),
                     message,
                     address: report.and_then(|report| report.address),
+                    // The node's handle mirrors it (D6.9).
+                    address_v6: None,
                 });
             }
         }

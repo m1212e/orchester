@@ -202,10 +202,16 @@ impl Remote {
 
     /// Asks the remote node where the replicas in `space` run, as text;
     /// with the full node ids if `ids`.
-    pub fn ps(&self, space: Option<&types::SpacePath>, ids: bool) -> anyhow::Result<String> {
+    pub fn ps(
+        &self,
+        space: Option<&types::SpacePath>,
+        ids: bool,
+        wide: bool,
+    ) -> anyhow::Result<String> {
         let space = space.map_or_else(String::new, |space| format!(" {space}"));
         let ids = if ids { " --ids" } else { "" };
-        self.run(&format!("{} ps --local{ids}{space}", self.bin), None)
+        let wide = if wide { " --wide" } else { "" };
+        self.run(&format!("{} ps --local{ids}{wide}{space}", self.bin), None)
     }
 
     /// Asks the remote node for the last lines of a replica it runs, as

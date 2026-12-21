@@ -6,11 +6,12 @@
 //! framed as a 4-byte big-endian length and the postcard bytes, so a
 //! request can be answered with several responses (`Logs`, D7.3).
 
+use ipnet::Ipv6Net;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 pub use types::PeerPath;
 use types::{ContainerStatus, SpacePath};
@@ -90,6 +91,40 @@ pub enum HelperRequest {
         subnet: [u8; 3],
         path: PeerPath,
     },
+    /// `CreateTun` for both families (D6.9): `address_v6` is the node's
+    /// IPv6 address with the cluster's /48.
+    CreateTunDual {
+        address: Ipv4Addr,
+        prefix_len: u8,
+        address_v6: Ipv6Net,
+    },
+    /// `ContainerNetwork` for both families (D6.9).
+    ContainerNetworkDual {
+        id: HelperContainerId,
+        address: Ipv4Addr,
+        gateway: Ipv4Addr,
+        address_v6: Ipv6Addr,
+        gateway_v6: Ipv6Addr,
+    },
+    /// `ConfigureWireGuard` for both families (D6.9).
+    ConfigureWireGuardDual {
+        private_key: WgPrivateKey,
+        port: u16,
+        address: Ipv4Addr,
+        peers: Vec<WgPeerDual>,
+        address_v6: Ipv6Addr,
+    },
+    /// `SetPeerRoute` for both families (D6.9).
+    SetPeerRouteDual {
+        subnet: [u8; 3],
+        path: PeerPath,
+        subnet_v6: Ipv6Net,
+    },
+    /// `ApplyFirewall` for both families (D6.9).
+    ApplyFirewallDual {
+        allowed: BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>,
+        allowed_v6: BTreeMap<Ipv6Addr, BTreeSet<Ipv6Addr>>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +176,26 @@ pub struct WgPeer {
     pub endpoints: Vec<SocketAddr>,
     /// The first three octets of the peer's /24.
     pub subnet: [u8; 3],
+}
+
+/// A peer of `orchwg0` with its IPv6 /64 too (D6.9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WgPeerDual {
+    pub public_key: [u8; 32],
+    pub endpoints: Vec<SocketAddr>,
+    pub subnet: [u8; 3],
+    pub subnet_v6: Ipv6Net,
+}
+
+impl WgPeerDual {
+    /// The peer without its IPv6 subnet.
+    pub fn v4(&self) -> WgPeer {
+        WgPeer {
+            public_key: self.public_key,
+            endpoints: self.endpoints.clone(),
+            subnet: self.subnet,
+        }
+    }
 }
 
 /// A container the helper lists (D8.5).
@@ -287,6 +342,42 @@ mod tests {
             HelperRequest::SetPeerRoute {
                 subnet: [10, 213, 5],
                 path: PeerPath::WireGuard,
+            },
+            HelperRequest::CreateTunDual {
+                address: Ipv4Addr::new(10, 213, 4, 1),
+                prefix_len: 16,
+                address_v6: "fd12:3456:789a:4::1/48".parse().unwrap(),
+            },
+            HelperRequest::ContainerNetworkDual {
+                id: id(),
+                address: Ipv4Addr::new(10, 213, 4, 2),
+                gateway: Ipv4Addr::new(10, 213, 4, 1),
+                address_v6: "fd12:3456:789a:4::2".parse().unwrap(),
+                gateway_v6: "fd12:3456:789a:4::1".parse().unwrap(),
+            },
+            HelperRequest::ConfigureWireGuardDual {
+                private_key: WgPrivateKey([7; 32]),
+                port: 51820,
+                address: Ipv4Addr::new(10, 213, 4, 1),
+                peers: vec![WgPeerDual {
+                    public_key: [8; 32],
+                    endpoints: vec!["192.168.1.2:51820".parse().unwrap()],
+                    subnet: [10, 213, 5],
+                    subnet_v6: "fd12:3456:789a:5::/64".parse().unwrap(),
+                }],
+                address_v6: "fd12:3456:789a:4::1".parse().unwrap(),
+            },
+            HelperRequest::SetPeerRouteDual {
+                subnet: [10, 213, 5],
+                path: PeerPath::Iroh,
+                subnet_v6: "fd12:3456:789a:5::/64".parse().unwrap(),
+            },
+            HelperRequest::ApplyFirewallDual {
+                allowed: BTreeMap::new(),
+                allowed_v6: BTreeMap::from([(
+                    "fd12:3456:789a:4::2".parse().unwrap(),
+                    BTreeSet::from(["fd12:3456:789a:5::2".parse().unwrap()]),
+                )]),
             },
         ] {
             let bytes = postcard::to_allocvec(&request).unwrap();

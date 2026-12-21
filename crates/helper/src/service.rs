@@ -129,6 +129,58 @@ impl Service {
                 crate::wireguard::set_peer_route(subnet, path).await?;
                 HelperResponse::Done
             }
+            HelperRequest::CreateTunDual {
+                address,
+                prefix_len,
+                address_v6,
+            } => {
+                crate::net::create_tun_dual(self.uid, address, prefix_len, address_v6).await?;
+                HelperResponse::Done
+            }
+            HelperRequest::ContainerNetworkDual {
+                id,
+                address,
+                gateway,
+                address_v6,
+                gateway_v6,
+            } => HelperResponse::Netns {
+                path: crate::net::container_network_dual(
+                    &id, address, gateway, address_v6, gateway_v6,
+                )
+                .await?,
+            },
+            HelperRequest::ConfigureWireGuardDual {
+                private_key,
+                port,
+                address,
+                peers,
+                address_v6,
+            } => {
+                let config = crate::wireguard::device_config_dual(
+                    private_key.0,
+                    port,
+                    address,
+                    address_v6,
+                    &peers,
+                )?;
+                crate::wireguard::configure(config).await?;
+                HelperResponse::Done
+            }
+            HelperRequest::SetPeerRouteDual {
+                subnet,
+                path,
+                subnet_v6,
+            } => {
+                crate::wireguard::set_peer_route_dual(subnet, subnet_v6, path).await?;
+                HelperResponse::Done
+            }
+            HelperRequest::ApplyFirewallDual {
+                allowed,
+                allowed_v6,
+            } => {
+                crate::firewall::apply_dual(allowed, allowed_v6).await?;
+                HelperResponse::Done
+            }
         })
     }
 }

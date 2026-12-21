@@ -6,6 +6,7 @@ pub(crate) mod host;
 pub(crate) mod isolation;
 pub(crate) mod path;
 pub(crate) mod subnets;
+pub(crate) mod v6;
 pub(crate) mod wireguard;
 
 use std::net::Ipv4Addr;
@@ -29,6 +30,7 @@ const TUN_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 /// helper may start after the daemon).
 pub(crate) async fn keep_tun(
     host: Arc<dyn host::NetHost>,
+    v6_prefix: std::net::Ipv6Addr,
     mut subnet: tokio::sync::watch::Receiver<Option<[u8; 3]>>,
     tun: tokio::sync::watch::Sender<Option<Ipv4Addr>>,
 ) {
@@ -37,7 +39,9 @@ pub(crate) async fn keep_tun(
         let owned = *subnet.borrow_and_update();
         if let Some(owned) = owned {
             let address = node_address(owned);
-            match host.create_tun(address, OVERLAY_PREFIX.1).await {
+            let address_v6 = ipnet::Ipv6Net::new(v6::mirror(v6_prefix, address), 48)
+                .expect("48 is a valid prefix length");
+            match host.create_tun(address, OVERLAY_PREFIX.1, address_v6).await {
                 Ok(()) => {
                     tracing::info!(%address, "the overlay device orch0 is up");
                     tun.send_replace(Some(address));
@@ -211,6 +215,7 @@ pub(crate) async fn start_forwarder(
     endpoint: iroh::Endpoint,
     mut tun: tokio::sync::watch::Receiver<Option<Ipv4Addr>>,
     subnets: tokio::sync::watch::Receiver<std::collections::BTreeMap<iroh::PublicKey, [u8; 3]>>,
+    v6_prefix: std::net::Ipv6Addr,
     protocol: forward::NetProtocol,
 ) {
     if tun.wait_for(Option::is_some).await.is_err() {
@@ -223,7 +228,7 @@ pub(crate) async fn start_forwarder(
             return;
         }
     };
-    let forwarder = forward::Forwarder::new(endpoint, Arc::new(device), subnets);
+    let forwarder = forward::Forwarder::new(endpoint, Arc::new(device), subnets, v6_prefix);
     let _ = protocol.forwarder.set(forwarder.clone());
     tracing::info!("forwarding overlay packets over iroh");
     forwarder.run().await;
@@ -256,7 +261,8 @@ pub(crate) async fn keep_firewall(node: crate::node::Node) {
     loop {
         match firewall_rules(&node.registry).await {
             Ok(allowed) if applied.as_ref() != Some(&allowed) => {
-                match host.apply_firewall(allowed.clone()).await {
+                let allowed_v6 = isolation::allowed_sources_v6(node.v6_prefix, &allowed);
+                match host.apply_firewall(allowed.clone(), allowed_v6).await {
                     Ok(()) => {
                         tracing::debug!(containers = allowed.len(), "applied the isolation rules");
                         applied = Some(allowed);

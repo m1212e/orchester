@@ -3,7 +3,7 @@
 //! else.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use types::SpacePath;
 
 /// Whether containers in `a` and `b` may talk: the same space, or one is
@@ -37,6 +37,19 @@ pub(crate) fn allowed_sources(
                 .collect();
             (*address, sources)
         })
+        .collect()
+}
+
+/// The IPv6 counterpart of [`allowed_sources`]' result (D6.9): every
+/// address mirrored into the cluster's prefix `prefix`.
+pub(crate) fn allowed_sources_v6(
+    prefix: Ipv6Addr,
+    allowed: &BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>,
+) -> BTreeMap<Ipv6Addr, BTreeSet<Ipv6Addr>> {
+    let mirror = |v4: &Ipv4Addr| super::v6::mirror(prefix, *v4);
+    allowed
+        .iter()
+        .map(|(dst, sources)| (mirror(dst), sources.iter().map(mirror).collect()))
         .collect()
 }
 
@@ -90,6 +103,39 @@ mod tests {
             allowed[&ip(1, 3)],
             BTreeSet::from([ip(1, 2), ip(1, 3), ip(2, 3)]),
             "api is not reached from its sibling's worker"
+        );
+    }
+
+    #[test]
+    fn ipv6_rules_match_the_ipv4_ones() {
+        let prefix: Ipv6Addr = "fd12:3456:789a::".parse().unwrap();
+        let ip = |c: u8, d: u8| Ipv4Addr::new(10, 213, c, d);
+        let local = [(ip(1, 2), space("my-app")), (ip(1, 3), space("my-app/api"))];
+        let remote = [
+            (ip(2, 2), space("my-app/workers")),
+            (ip(2, 3), space("my-app")),
+        ];
+        let all: Vec<_> = local.iter().chain(&remote).cloned().collect();
+        let allowed = allowed_sources(&local, &all);
+
+        let v6 = allowed_sources_v6(prefix, &allowed);
+
+        let mirror = |v4: Ipv4Addr| super::super::v6::mirror(prefix, v4);
+        assert_eq!(v6.len(), allowed.len());
+        for (dst, sources) in &allowed {
+            assert_eq!(
+                v6[&mirror(*dst)],
+                sources.iter().map(|s| mirror(*s)).collect::<BTreeSet<_>>(),
+                "the IPv6 sources of {dst} mirror its IPv4 ones"
+            );
+        }
+        assert_eq!(
+            v6[&"fd12:3456:789a:1::3".parse::<Ipv6Addr>().unwrap()],
+            BTreeSet::from([
+                "fd12:3456:789a:1::2".parse().unwrap(),
+                "fd12:3456:789a:1::3".parse().unwrap(),
+                "fd12:3456:789a:2::3".parse().unwrap(),
+            ])
         );
     }
 }

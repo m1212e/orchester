@@ -79,7 +79,7 @@ async fn over_iroh(args: &LogsArgs, config: &AppConfig) -> anyhow::Result<Vec<St
 fn over_ssh(args: &LogsArgs, config: &AppConfig) -> anyhow::Result<()> {
     let (_, known) = known_nodes::load_in_use(config)?;
     let table = on_any_node(&args.target, &known, None, |remote| {
-        remote.ps(Some(&args.container.space), true)
+        remote.ps(Some(&args.container.space), true, false)
     })?;
     let node = node_of(&table, &args.container, args.replica)
         .ok_or_else(|| not_deployed(args))?

@@ -3,9 +3,10 @@
 //! backend only), and the per-peer routes that pick `orchwg0` or `orch0`.
 
 use crate::net::{OVERLAY_PREFIX, TUN};
-use crate::protocol::{PeerPath, WgPeer};
+use crate::protocol::{PeerPath, WgPeer, WgPeerDual};
+use ipnet::Ipv6Net;
 use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use wireguard_control::{Backend, Device, DeviceUpdate, InterfaceName, Key, PeerConfigBuilder};
 
 /// The WireGuard interface.
@@ -22,6 +23,8 @@ pub struct DeviceConfig {
     pub port: u16,
     /// The node's address on the interface, as a host route.
     pub address: Ipv4Addr,
+    /// Its IPv6 counterpart (D6.9).
+    pub address_v6: Option<Ipv6Addr>,
     pub peers: Vec<PeerConfig>,
 }
 
@@ -90,8 +93,36 @@ pub fn device_config(
         private_key,
         port,
         address,
+        address_v6: None,
         peers: configs,
     })
+}
+
+/// [`device_config`] for both families (D6.9): each peer also gets its
+/// /64 as allowed IPs, and the interface the node's IPv6 address.
+pub fn device_config_dual(
+    private_key: [u8; 32],
+    port: u16,
+    address: Ipv4Addr,
+    address_v6: Ipv6Addr,
+    peers: &[WgPeerDual],
+) -> anyhow::Result<DeviceConfig> {
+    crate::net::validate_mirror(address, address_v6)?;
+    let mut v6 = vec![address_v6];
+    for peer in peers {
+        crate::net::validate_subnet_v6(peer.subnet, peer.subnet_v6)?;
+        v6.push(peer.subnet_v6.addr());
+    }
+    crate::net::validate_same_prefix(&v6)?;
+    let v4: Vec<WgPeer> = peers.iter().map(WgPeerDual::v4).collect();
+    let mut config = device_config(private_key, port, address, &v4)?;
+    config.address_v6 = Some(address_v6);
+    for (config, peer) in config.peers.iter_mut().zip(peers) {
+        config
+            .allowed_ips
+            .push((IpAddr::V6(peer.subnet_v6.network()), 64));
+    }
+    Ok(config)
 }
 
 fn interface() -> InterfaceName {
@@ -116,6 +147,22 @@ pub async fn configure(config: DeviceConfig) -> anyhow::Result<()> {
     })?;
     crate::net::ip(&["-4", "addr", "flush", "dev", WG]).await?;
     crate::net::ip(&["addr", "add", &format!("{}/32", config.address), "dev", WG]).await?;
+    if let Some(address_v6) = config.address_v6
+        && crate::net::ipv6_available()
+    {
+        crate::net::enable_ipv6_on(WG)?;
+        crate::net::ip(&["-6", "addr", "flush", "dev", WG, "scope", "global"]).await?;
+        crate::net::ip(&[
+            "-6",
+            "addr",
+            "add",
+            &format!("{address_v6}/128"),
+            "dev",
+            WG,
+            "nodad",
+        ])
+        .await?;
+    }
     crate::net::ip(&["link", "set", WG, "up"]).await?;
     // Packets of a peer arrive here while the reply may go over orch0
     // (each node picks its path on its own): loose reverse path checks.
@@ -181,6 +228,32 @@ pub async fn set_peer_route(subnet: [u8; 3], path: PeerPath) -> anyhow::Result<(
         PeerPath::Iroh => TUN,
     };
     crate::net::ip(&["route", "replace", &format!("{network}/24"), "dev", device]).await
+}
+
+/// [`set_peer_route`], and the peer's /64 too (D6.9).
+pub async fn set_peer_route_dual(
+    subnet: [u8; 3],
+    subnet_v6: Ipv6Net,
+    path: PeerPath,
+) -> anyhow::Result<()> {
+    crate::net::validate_subnet_v6(subnet, subnet_v6)?;
+    set_peer_route(subnet, path).await?;
+    if !crate::net::ipv6_available() {
+        return Ok(());
+    }
+    let device = match path {
+        PeerPath::WireGuard => WG,
+        PeerPath::Iroh => TUN,
+    };
+    crate::net::ip(&[
+        "-6",
+        "route",
+        "replace",
+        &subnet_v6.to_string(),
+        "dev",
+        device,
+    ])
+    .await
 }
 
 /// Runs a netlink call off the async threads.
@@ -258,6 +331,48 @@ mod tests {
         let node_outside = device_config([1; 32], 51820, Ipv4Addr::new(10, 1, 4, 1), &[]);
         assert!(node_outside.is_err());
         assert!(set_peer_route_refuses_outside());
+    }
+
+    #[test]
+    fn dual_peers_get_their_ipv6_subnet_too() {
+        let config = device_config_dual(
+            [1; 32],
+            51820,
+            Ipv4Addr::new(10, 213, 4, 1),
+            "fd12:3456:789a:4::1".parse().unwrap(),
+            &[WgPeerDual {
+                public_key: [2; 32],
+                endpoints: Vec::new(),
+                subnet: [10, 213, 5],
+                subnet_v6: "fd12:3456:789a:5::/64".parse().unwrap(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            config.peers[0].allowed_ips,
+            vec![
+                (IpAddr::V4(Ipv4Addr::new(10, 213, 5, 0)), 24),
+                (IpAddr::V6("fd12:3456:789a:5::".parse().unwrap()), 64),
+            ]
+        );
+        assert_eq!(
+            config.address_v6,
+            Some("fd12:3456:789a:4::1".parse().unwrap())
+        );
+
+        let mismatched = device_config_dual(
+            [1; 32],
+            51820,
+            Ipv4Addr::new(10, 213, 4, 1),
+            "fd12:3456:789a:4::1".parse().unwrap(),
+            &[WgPeerDual {
+                public_key: [2; 32],
+                endpoints: Vec::new(),
+                subnet: [10, 213, 5],
+                subnet_v6: "fd12:3456:789a:6::/64".parse().unwrap(),
+            }],
+        );
+        assert!(mismatched.is_err(), "the /64 must mirror the /24");
     }
 
     fn set_peer_route_refuses_outside() -> bool {

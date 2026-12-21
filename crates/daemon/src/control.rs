@@ -258,14 +258,20 @@ impl Cluster for Node {
                 .and_then(|pin| crate::scheduler::owner::resolve_pin(&pin, &members, &names).err())
                 .unwrap_or_else(|| crate::containers::NOT_ENOUGH_NODES.to_owned())
         };
-        Ok(crate::containers::entries(
+        let mut entries = crate::containers::entries(
             &snapshot,
             &placements,
             &reports,
             &names,
             space,
             &unplaced_reason,
-        ))
+        );
+        for entry in &mut entries {
+            entry.address_v6 = entry
+                .address
+                .map(|address| crate::net::v6::mirror(self.v6_prefix, address));
+        }
+        Ok(entries)
     }
 
     async fn logs(

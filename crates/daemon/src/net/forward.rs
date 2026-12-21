@@ -1,5 +1,5 @@
-//! The iroh path (D6.3, Q12's fallback): IP packets that the kernel routes
-//! to `orch0` travel as QUIC datagrams to the node whose subnet holds their
+//! The iroh path (D6.3, Q12's fallback): IP packets (IPv4, and IPv6 since
+//! D6.9) that the kernel routes to `orch0` travel as QUIC datagrams to the node whose subnet holds their
 //! destination, which writes them to its own `orch0`.
 //!
 //! A datagram is one hop byte (0 here; D6.8 uses it) and the packet.
@@ -9,7 +9,7 @@ use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, PublicKey};
 use std::collections::{BTreeMap, HashMap};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -82,37 +82,64 @@ pub(crate) enum Route {
 }
 
 /// Where a packet for `dst` goes, by the members' subnets.
+#[cfg(test)]
 pub(crate) fn route(
     dst: Ipv4Addr,
     subnets: &BTreeMap<PublicKey, [u8; 3]>,
     own: PublicKey,
 ) -> Route {
-    match subnets.iter().find(|(_, subnet)| in_subnet(dst, **subnet)) {
+    // The prefix does not matter for IPv4.
+    route_to(IpAddr::V4(dst), subnets, own, Ipv6Addr::UNSPECIFIED)
+}
+
+/// [`route`] for IPv4 and IPv6 (D6.9): an IPv6 destination goes to the
+/// node whose /64 in the cluster's prefix `v6_prefix` holds it.
+pub(crate) fn route_to(
+    dst: IpAddr,
+    subnets: &BTreeMap<PublicKey, [u8; 3]>,
+    own: PublicKey,
+    v6_prefix: Ipv6Addr,
+) -> Route {
+    match subnets
+        .iter()
+        .find(|(_, subnet)| in_subnet(dst, **subnet, v6_prefix))
+    {
         Some((node, _)) if *node == own => Route::Local,
         Some((node, _)) => Route::Node(*node),
         None => Route::Drop,
     }
 }
 
-/// The source and destination of an IPv4 packet.
-fn ipv4_addresses(packet: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr)> {
-    if packet.len() < 20 || packet[0] >> 4 != 4 {
-        return None;
+/// The source and destination of an IPv4 or IPv6 packet.
+fn packet_addresses(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
+    match packet.first()? >> 4 {
+        4 if packet.len() >= 20 => {
+            let src = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
+            let dst = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+            Some((src.into(), dst.into()))
+        }
+        6 if packet.len() >= 40 => {
+            let src: [u8; 16] = packet[8..24].try_into().ok()?;
+            let dst: [u8; 16] = packet[24..40].try_into().ok()?;
+            Some((Ipv6Addr::from(src).into(), Ipv6Addr::from(dst).into()))
+        }
+        _ => None,
     }
-    let src = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
-    let dst = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
-    Some((src, dst))
 }
 
-/// Whether `address` lies in the /24 `subnet`.
-fn in_subnet(address: Ipv4Addr, subnet: [u8; 3]) -> bool {
-    address.octets()[..3] == subnet
+/// Whether `address` lies in the /24 `subnet`, or for IPv6 in its /64
+/// counterpart in the cluster's prefix.
+fn in_subnet(address: IpAddr, subnet: [u8; 3], v6_prefix: Ipv6Addr) -> bool {
+    match address {
+        IpAddr::V4(address) => address.octets()[..3] == subnet,
+        IpAddr::V6(address) => super::v6::node_subnet(v6_prefix, subnet).contains(&address),
+    }
 }
 
 /// What the forwarder dropped, by reason.
 #[derive(Debug, Default)]
 pub(crate) struct Dropped {
-    /// No member owns the destination, or it is not IPv4.
+    /// No member owns the destination, or it is not an IP packet.
     pub(crate) unroutable: AtomicU64,
     /// Larger than the connection's largest datagram.
     pub(crate) too_large: AtomicU64,
@@ -131,6 +158,8 @@ pub(crate) struct Forwarder {
 
 struct Inner {
     endpoint: Endpoint,
+    /// The cluster's IPv6 prefix (D6.9).
+    v6_prefix: Ipv6Addr,
     own: PublicKey,
     device: Arc<dyn PacketDevice>,
     subnets: watch::Receiver<BTreeMap<PublicKey, [u8; 3]>>,
@@ -162,9 +191,11 @@ impl Forwarder {
         endpoint: Endpoint,
         device: Arc<dyn PacketDevice>,
         subnets: watch::Receiver<BTreeMap<PublicKey, [u8; 3]>>,
+        v6_prefix: Ipv6Addr,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
+                v6_prefix,
                 own: endpoint.id(),
                 endpoint,
                 device,
@@ -217,8 +248,8 @@ impl Forwarder {
     /// Routes one packet the kernel sent into the device.
     fn send(&self, packet: Vec<u8>) {
         let inner = &self.inner;
-        let peer = match ipv4_addresses(&packet) {
-            Some((_, dst)) => route(dst, &inner.subnets.borrow(), inner.own),
+        let peer = match packet_addresses(&packet) {
+            Some((_, dst)) => route_to(dst, &inner.subnets.borrow(), inner.own, inner.v6_prefix),
             None => Route::Drop,
         };
         let Route::Node(peer) = peer else {
@@ -250,11 +281,12 @@ impl Forwarder {
             if hop != 0 {
                 return None;
             }
-            let (src, dst) = ipv4_addresses(packet)?;
+            let (src, dst) = packet_addresses(packet)?;
             let subnets = inner.subnets.borrow();
             let theirs = subnets.get(&from)?;
             let ours = subnets.get(&inner.own)?;
-            (in_subnet(src, *theirs) && in_subnet(dst, *ours)).then_some(packet)
+            (in_subnet(src, *theirs, inner.v6_prefix) && in_subnet(dst, *ours, inner.v6_prefix))
+                .then_some(packet)
         })();
         if accepted.is_none() {
             inner.dropped.refused.fetch_add(1, Ordering::Relaxed);
@@ -379,6 +411,20 @@ mod tests {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
     }
 
+    /// The cluster's IPv6 prefix in these tests.
+    const PREFIX: Ipv6Addr = Ipv6Addr::new(0xfd12, 0x3456, 0x789a, 0, 0, 0, 0, 0);
+
+    /// An IPv6 packet from `src` to `dst` carrying `payload`.
+    fn packet_v6(src: Ipv6Addr, dst: Ipv6Addr, payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0x60, 0, 0, 0];
+        packet.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        packet.extend_from_slice(&[17, 64]);
+        packet.extend_from_slice(&src.octets());
+        packet.extend_from_slice(&dst.octets());
+        packet.extend_from_slice(payload);
+        packet
+    }
+
     /// An IPv4 packet from `src` to `dst` carrying `payload`.
     fn packet(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut packet = vec![0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0];
@@ -487,7 +533,7 @@ mod tests {
         let mut nodes = Vec::new();
         for endpoint in endpoints {
             let (device, kernel) = fake_device();
-            let forwarder = Forwarder::new(endpoint.clone(), device, subnets.clone());
+            let forwarder = Forwarder::new(endpoint.clone(), device, subnets.clone(), PREFIX);
             let protocol = NetProtocol::default();
             protocol.forwarder.set(forwarder.clone()).unwrap();
             let router = Router::builder(endpoint).accept(ALPN, protocol).spawn();
@@ -553,6 +599,34 @@ mod tests {
         let mut datagram = vec![0];
         datagram.extend_from_slice(&elsewhere);
         assert_eq!(nodes[1].forwarder.accept(from, &datagram), None);
+        for node in nodes {
+            node.router.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_packet_crosses_two_nodes() {
+        let mirror = |c: u8, d: u8| super::super::v6::mirror(PREFIX, Ipv4Addr::new(10, 213, c, d));
+        let mut nodes = nodes(2).await;
+        let sent = packet_v6(mirror(1, 5), mirror(2, 7), b"hello over IPv6");
+
+        nodes[0].kernel.send.send(sent.clone()).await.unwrap();
+
+        assert_eq!(next(&mut nodes[1].kernel).await, Some(sent));
+        // The source is checked against the sender's /64, the destination
+        // against ours.
+        let from = nodes[0].router.endpoint().id();
+        let datagram = |packet: Vec<u8>| [vec![0], packet].concat();
+        let spoofed = datagram(packet_v6(mirror(2, 9), mirror(2, 7), b"spoofed"));
+        assert_eq!(nodes[1].forwarder.accept(from, &spoofed), None);
+        let elsewhere = datagram(packet_v6(mirror(1, 5), mirror(1, 7), b"elsewhere"));
+        assert_eq!(nodes[1].forwarder.accept(from, &elsewhere), None);
+        let foreign = datagram(packet_v6(
+            mirror(1, 5),
+            "fd99::2".parse().unwrap(),
+            b"another prefix",
+        ));
+        assert_eq!(nodes[1].forwarder.accept(from, &foreign), None);
         for node in nodes {
             node.router.shutdown().await.unwrap();
         }

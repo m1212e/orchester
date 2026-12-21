@@ -175,4 +175,6 @@ pub struct ContainerEntry {
     pub message: Option<String>,
     /// Its overlay address, as its node reports it (D6.4).
     pub address: Option<std::net::Ipv4Addr>,
+    /// The IPv6 counterpart of `address` (D6.9).
+    pub address_v6: Option<std::net::Ipv6Addr>,
 }

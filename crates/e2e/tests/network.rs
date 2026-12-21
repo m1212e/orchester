@@ -345,3 +345,66 @@ fn blocked_udp_falls_back_to_iroh() {
         reaches(&cluster, &on_node1, &on_node2.address)
     });
 }
+
+/// The running replicas with both addresses, as `ps --wide` shows them.
+fn addressed_wide(cluster: &Cluster) -> Vec<(Replica, String)> {
+    let listed = cluster.admin(&["ps", "--wide"]);
+    if !listed.success || !listed.stdout.starts_with("CONTAINER") {
+        return Vec::new();
+    }
+    listed
+        .stdout
+        .lines()
+        .skip(1)
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .filter(|row| {
+            row.len() == 6
+                && row[3] == "Running"
+                && row[4].starts_with("10.213.")
+                && row[5].starts_with("fd")
+        })
+        .map(|row| {
+            let replica = Replica {
+                container: row[0].to_owned(),
+                replica: row[1].to_owned(),
+                node: row[2].to_owned(),
+                address: row[4].to_owned(),
+            };
+            (replica, row[5].to_owned())
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn containers_reach_each_other_over_ipv6() {
+    let compose = format!("let web = container(#{{ image: \"{IMAGE}\", replicas: 2 }});\n");
+    let cluster = deployed("net-ipv6", 2, &[("/tmp/my-app/compose.rhai", &compose)]);
+
+    let mut replicas = Vec::new();
+    eventually_within(PATIENCE, "both replicas run with both addresses", || {
+        replicas = addressed_wide(&cluster);
+        replicas.len() == 2
+    });
+    replicas.sort_by(|a, b| a.0.replica.cmp(&b.0.replica));
+    let ((first, _), (second, second_v6)) = (&replicas[0], &replicas[1]);
+    assert_ne!(first.node, second.node, "the replicas run on two nodes");
+    assert!(
+        second_v6.ends_with(&format!(
+            "::{:x}",
+            second
+                .address
+                .rsplit('.')
+                .next()
+                .unwrap()
+                .parse::<u8>()
+                .unwrap()
+        )),
+        "{second_v6} mirrors {}",
+        second.address
+    );
+
+    eventually("replica 0 reaches replica 1 over IPv6", || {
+        reaches(&cluster, first, &format!("[{second_v6}]"))
+    });
+}

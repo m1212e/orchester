@@ -229,6 +229,7 @@ async fn run_until_on(
         subnets: subnets_rx,
         net_host,
         tun: tun_rx,
+        v6_prefix: net::v6::cluster_prefix(&cluster_id),
         net_paths: Arc::default(),
         net_relay: Arc::default(),
         forwarder: net_protocol.forwarder.clone(),
@@ -323,11 +324,17 @@ async fn run_until_on(
         subnets_tx,
     ));
     if let Some(host) = node.net_host.clone() {
-        tokio::spawn(net::keep_tun(host, node.subnet.clone(), tun_tx));
+        tokio::spawn(net::keep_tun(
+            host,
+            node.v6_prefix,
+            node.subnet.clone(),
+            tun_tx,
+        ));
         tokio::spawn(net::start_forwarder(
             endpoint.clone(),
             node.tun.clone(),
             node.subnets.clone(),
+            node.v6_prefix,
             net_protocol.clone(),
         ));
     }

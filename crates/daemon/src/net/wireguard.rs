@@ -4,7 +4,7 @@
 //! handshake proved the path (D6.7, `path::choose`).
 
 use super::host::{NetHost, WgPeerStatus};
-use helper::protocol::{PeerPath, WgPeer};
+use helper::protocol::{PeerPath, WgPeerDual};
 use iroh::PublicKey;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -112,7 +112,7 @@ pub(crate) async fn keep_wireguard(node: crate::node::Node, private_key: [u8; 32
     };
     let mut events = std::pin::pin!(events);
     let mut peers: BTreeMap<PublicKey, PeerState> = BTreeMap::new();
-    let mut applied: Option<(Ipv4Addr, Vec<WgPeer>)> = None;
+    let mut applied: Option<(Ipv4Addr, Vec<WgPeerDual>)> = None;
     let mut warned = false;
     loop {
         let address = *tun.borrow_and_update();
@@ -150,7 +150,7 @@ async fn round(
     private_key: [u8; 32],
     address: Ipv4Addr,
     peers: &mut BTreeMap<PublicKey, PeerState>,
-    applied: &mut Option<(Ipv4Addr, Vec<WgPeer>)>,
+    applied: &mut Option<(Ipv4Addr, Vec<WgPeerDual>)>,
 ) -> anyhow::Result<()> {
     let own = node.registry.own_id()?;
     let subnets = node.subnets.borrow().clone();
@@ -158,6 +158,7 @@ async fn round(
     let entries = node.registry.list_nodes().await?;
     let wanted = candidates(own, &subnets, &reports, &entries);
     let now = now_secs();
+    let subnet_v6 = |subnet| super::v6::node_subnet(node.v6_prefix, subnet);
 
     // Peers that left go back to the iroh path.
     let gone: Vec<PublicKey> = peers
@@ -168,14 +169,16 @@ async fn round(
     for id in gone {
         if let Some(state) = peers.remove(&id)
             && state.path == PeerPath::WireGuard
-            && let Err(e) = host.set_peer_route(state.subnet, PeerPath::Iroh).await
+            && let Err(e) = host
+                .set_peer_route(state.subnet, subnet_v6(state.subnet), PeerPath::Iroh)
+                .await
         {
             tracing::debug!(peer = %id, error = %e, "could not route a former peer's subnet back to orch0");
         }
         node.net_paths.lock().expect("paths lock").remove(&id);
     }
 
-    let config: Vec<WgPeer> = wanted
+    let config: Vec<WgPeerDual> = wanted
         .iter()
         .map(|(id, candidate)| {
             let state = peers.entry(*id).or_insert(PeerState {
@@ -197,23 +200,35 @@ async fn round(
                 let first = state.endpoint % endpoints.len();
                 endpoints.rotate_left(first);
             }
-            WgPeer {
+            WgPeerDual {
                 public_key: candidate.public_key,
                 endpoints,
                 subnet: candidate.subnet,
+                subnet_v6: subnet_v6(candidate.subnet),
             }
         })
         .collect();
     if applied.as_ref() != Some(&(address, config.clone())) {
-        host.configure_wireguard(private_key, super::WG_PORT, address, config.clone())
-            .await?;
+        let address_v6 = super::v6::mirror(node.v6_prefix, address);
+        host.configure_wireguard(
+            private_key,
+            super::WG_PORT,
+            address,
+            address_v6,
+            config.clone(),
+        )
+        .await?;
         *applied = Some((address, config));
         // A new peer starts on the iroh path until WireGuard proves itself.
         for (id, candidate) in &wanted {
             let known = node.net_paths.lock().expect("paths lock").contains_key(id);
             if !known {
-                host.set_peer_route(candidate.subnet, PeerPath::Iroh)
-                    .await?;
+                host.set_peer_route(
+                    candidate.subnet,
+                    subnet_v6(candidate.subnet),
+                    PeerPath::Iroh,
+                )
+                .await?;
                 node.net_paths
                     .lock()
                     .expect("paths lock")
@@ -233,7 +248,8 @@ async fn round(
             .and_then(|(_, handshake, ..)| *handshake);
         let path = super::path::choose(state.path, handshake, state.configured_at, now);
         if path != state.path {
-            host.set_peer_route(candidate.subnet, path).await?;
+            host.set_peer_route(candidate.subnet, subnet_v6(candidate.subnet), path)
+                .await?;
             tracing::info!(
                 peer = %id,
                 ?path,

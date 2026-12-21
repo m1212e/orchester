@@ -5,14 +5,39 @@ use crate::net::OVERLAY_PREFIX;
 use nftables::schema::Nftables;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// The table's name.
 pub const TABLE: &str = "orchester";
 
 /// The name of the set of addresses that may reach `dst`.
-fn set_name(dst: Ipv4Addr) -> String {
-    format!("allowed_{}", dst.to_string().replace('.', "_"))
+fn set_name(dst: IpAddr) -> String {
+    match dst {
+        IpAddr::V4(dst) => format!("allowed_{}", dst.to_string().replace('.', "_")),
+        // An IPv6 address in full, so names never collide.
+        IpAddr::V6(dst) => format!(
+            "allowed6_{}",
+            dst.segments().map(|s| format!("{s:04x}")).join("_")
+        ),
+    }
+}
+
+/// The IPv6 counterparts of the overlay's addresses lie in the ULA range.
+const ULA: (Ipv6Addr, u8) = (Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0), 8);
+
+/// Refuses IPv6 addresses outside the ULA range the overlay's lie in.
+pub fn validate_v6(allowed: &BTreeMap<Ipv6Addr, BTreeSet<Ipv6Addr>>) -> anyhow::Result<()> {
+    for (dst, sources) in allowed {
+        for address in std::iter::once(dst).chain(sources) {
+            anyhow::ensure!(
+                address.octets()[0] == 0xfd,
+                "The firewall address {address} is outside the overlay's IPv6 range {}/{}",
+                ULA.0,
+                ULA.1
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Refuses addresses outside the overlay.
@@ -35,6 +60,16 @@ pub fn validate(allowed: &BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>) -> anyhow::Res
 /// local container is dropped; in `prerouting` (priority raw), a packet a
 /// container sends with a source address that is not its own is dropped.
 pub fn ruleset(allowed: &BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>) -> Nftables<'static> {
+    ruleset_dual(allowed, &BTreeMap::new())
+}
+
+/// [`ruleset`] for both families (D6.9): the IPv6 counterparts get their
+/// own sets and accept rules, and anything else to a local container's
+/// IPv6 address is dropped too.
+pub fn ruleset_dual(
+    allowed: &BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>,
+    allowed_v6: &BTreeMap<Ipv6Addr, BTreeSet<Ipv6Addr>>,
+) -> Nftables<'static> {
     let table = json!({"family": "inet", "name": TABLE});
     let chain = |name: &str, hook: &str, prio: i32| {
         json!({"add": {"chain": {
@@ -44,6 +79,7 @@ pub fn ruleset(allowed: &BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>) -> Nftables<'st
     };
     let rule = |chain: &str, expr: Value| json!({"add": {"rule": {"family": "inet", "table": TABLE, "chain": chain, "expr": expr}}});
     let ip = |field: &str| json!({"payload": {"protocol": "ip", "field": field}});
+    let ip6 = |field: &str| json!({"payload": {"protocol": "ip6", "field": field}});
     let is =
         |left: Value, right: Value| json!({"match": {"op": "==", "left": left, "right": right}});
     let ifname = |key: &str| json!({"meta": {"key": key}});
@@ -74,9 +110,21 @@ pub fn ruleset(allowed: &BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>) -> Nftables<'st
             ]),
         ),
     ];
-    for (dst, sources) in allowed {
-        let name = set_name(*dst);
-        let mut set = json!({"family": "inet", "table": TABLE, "name": name, "type": "ipv4_addr"});
+    let v4 = allowed.iter().map(|(dst, sources)| {
+        let sources: Vec<IpAddr> = sources.iter().copied().map(IpAddr::V4).collect();
+        (IpAddr::V4(*dst), sources)
+    });
+    let v6 = allowed_v6.iter().map(|(dst, sources)| {
+        let sources: Vec<IpAddr> = sources.iter().copied().map(IpAddr::V6).collect();
+        (IpAddr::V6(*dst), sources)
+    });
+    for (dst, sources) in v4.chain(v6) {
+        let name = set_name(dst);
+        let (kind, field): (&str, &dyn Fn(&str) -> Value) = match dst {
+            IpAddr::V4(_) => ("ipv4_addr", &ip),
+            IpAddr::V6(_) => ("ipv6_addr", &ip6),
+        };
+        let mut set = json!({"family": "inet", "table": TABLE, "name": name, "type": kind});
         if !sources.is_empty() {
             set["elem"] = sources.iter().map(|s| json!(s.to_string())).collect();
         }
@@ -84,8 +132,8 @@ pub fn ruleset(allowed: &BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>) -> Nftables<'st
         objects.push(rule(
             "forward",
             json!([
-                is(ip("saddr"), json!(format!("@{name}"))),
-                is(ip("daddr"), json!(dst.to_string())),
+                is(field("saddr"), json!(format!("@{name}"))),
+                is(field("daddr"), json!(dst.to_string())),
                 {"accept": null}
             ]),
         ));
@@ -103,6 +151,17 @@ pub fn ruleset(allowed: &BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>) -> Nftables<'st
             {"drop": null}
         ]),
     ));
+    objects.push(rule(
+        "forward",
+        json!([
+            is(
+                ip6("daddr"),
+                json!({"prefix": {"addr": ULA.0.to_string(), "len": ULA.1}})
+            ),
+            is(ifname("oifname"), json!("oc*")),
+            {"drop": null}
+        ]),
+    ));
     serde_json::from_value(json!({"nftables": objects}))
         .expect("the ruleset matches nftables' schema")
 }
@@ -112,13 +171,22 @@ const NFT_PATHS: &[&str] = &["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft", "/bin
 
 /// Replaces the table with the rules for `allowed`, atomically.
 pub async fn apply(allowed: BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>) -> anyhow::Result<()> {
+    apply_dual(allowed, BTreeMap::new()).await
+}
+
+/// [`apply`] for both families (D6.9).
+pub async fn apply_dual(
+    allowed: BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>,
+    allowed_v6: BTreeMap<Ipv6Addr, BTreeSet<Ipv6Addr>>,
+) -> anyhow::Result<()> {
     validate(&allowed)?;
+    validate_v6(&allowed_v6)?;
     let nft = NFT_PATHS
         .iter()
         .find(|path| std::path::Path::new(path).exists())
         .ok_or_else(|| anyhow::anyhow!("nftables' `nft` is not installed"))?;
     tokio::task::spawn_blocking(move || {
-        let ruleset = ruleset(&allowed);
+        let ruleset = ruleset_dual(&allowed, &allowed_v6);
         nftables::helper::apply_ruleset_with_args(
             &ruleset,
             Some(*nft),
@@ -213,6 +281,52 @@ mod tests {
         assert_eq!(
             objects[1],
             json!({"delete": {"table": {"family": "inet", "name": "orchester"}}})
+        );
+    }
+
+    #[test]
+    fn ipv6_containers_get_their_own_sets_and_rules() {
+        let v4 = Ipv4Addr::new(10, 213, 1, 2);
+        let v6: Ipv6Addr = "fd12:3456:789a:1::2".parse().unwrap();
+        let other: Ipv6Addr = "fd12:3456:789a:2::2".parse().unwrap();
+        let ruleset = serde_json::to_value(ruleset_dual(
+            &BTreeMap::from([(v4, BTreeSet::from([v4]))]),
+            &BTreeMap::from([(v6, BTreeSet::from([v6, other]))]),
+        ))
+        .unwrap();
+        let forward = rules(&ruleset, "forward");
+        let accept_v6 = forward
+            .iter()
+            .find(|rule| rule[1]["match"]["right"] == v6.to_string())
+            .expect("an accept rule for the IPv6 address");
+        assert_eq!(accept_v6[0]["match"]["left"]["payload"]["protocol"], "ip6");
+        assert_eq!(
+            accept_v6[0]["match"]["right"],
+            "@allowed6_fd12_3456_789a_0001_0000_0000_0000_0002"
+        );
+        let set = ruleset["nftables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|object| object.get("add")?.get("set"))
+            .find(|set| set["type"] == "ipv6_addr")
+            .expect("an IPv6 set");
+        assert_eq!(set["elem"].as_array().unwrap().len(), 2);
+        // Both families end in a drop to local containers.
+        let drops: Vec<&Value> = forward
+            .iter()
+            .filter(|rule| rule.as_array().unwrap().last() == Some(&json!({"drop": null})))
+            .collect();
+        assert_eq!(drops.len(), 2);
+        assert_eq!(drops[1][0]["match"]["left"]["payload"]["protocol"], "ip6");
+
+        assert!(validate_v6(&BTreeMap::from([(v6, BTreeSet::from([other]))])).is_ok());
+        assert!(
+            validate_v6(&BTreeMap::from([(
+                v6,
+                BTreeSet::from(["2001:db8::1".parse().unwrap()])
+            )]))
+            .is_err()
         );
     }
 

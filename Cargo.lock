@@ -1077,6 +1077,7 @@ dependencies = [
  "db",
  "ed25519-dalek 2.2.0",
  "helper",
+ "ipnet",
  "iroh",
  "iroh-blobs",
  "iroh-docs",
@@ -2187,6 +2188,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "containerd-client",
+ "ipnet",
  "nftables",
  "nix 0.31.3",
  "oci-spec",

@@ -20,6 +20,9 @@ pub struct PsArgs {
     // The full node id in the NODE column, for `logs` over SSH (D8.9).
     #[arg(long, hide = true)]
     pub ids: bool,
+    /// Shows each replica's IPv6 address next to its IPv4 one.
+    #[arg(long)]
+    pub wide: bool,
     /// Signs the session with --iroh.
     #[command(flatten)]
     pub root_key: RootKeyArgs,
@@ -30,7 +33,7 @@ pub async fn handle(args: &PsArgs, config: &AppConfig) -> anyhow::Result<()> {
         let containers = ControlSocket(config.control_socket_path())
             .containers(args.space.clone())
             .await?;
-        print!("{}", render_with(&containers, args.ids));
+        print!("{}", render_table(&containers, args.ids, args.wide));
         return Ok(());
     }
     if args.target.iroh {
@@ -39,13 +42,13 @@ pub async fn handle(args: &PsArgs, config: &AppConfig) -> anyhow::Result<()> {
         let client = iroh_client::connect_any(config, &known, None, &signer).await?;
         let containers = client.containers(args.space.clone()).await;
         client.close().await;
-        print!("{}", render_with(&containers?, args.ids));
+        print!("{}", render_table(&containers?, args.ids, args.wide));
         return Ok(());
     }
 
     let (_, known) = known_nodes::load_in_use(config)?;
     let table = on_any_node(&args.target, &known, None, |remote| {
-        remote.ps(args.space.as_ref(), args.ids)
+        remote.ps(args.space.as_ref(), args.ids, args.wide)
     })?;
     print!("{table}");
     Ok(())
@@ -60,7 +63,14 @@ fn render(containers: &[ContainerEntry]) -> String {
 /// [`render`], with the full node id instead of the name if `ids`.
 /// The ADDRESS column (D6.4) comes last, and only once some replica has
 /// an address.
+#[cfg(test)]
 fn render_with(containers: &[ContainerEntry], ids: bool) -> String {
+    render_table(containers, ids, false)
+}
+
+/// [`render_with`]; with `wide` the ADDRESS column holds the IPv6 address
+/// too, after a space (D6.9).
+fn render_table(containers: &[ContainerEntry], ids: bool, wide: bool) -> String {
     let mut rows: Vec<&ContainerEntry> = containers.iter().collect();
     rows.sort_by(|a, b| (&a.container, a.replica).cmp(&(&b.container, b.replica)));
     let addresses = rows.iter().any(|entry| entry.address.is_some());
@@ -82,9 +92,12 @@ fn render_with(containers: &[ContainerEntry], ids: bool) -> String {
             node,
         ));
         if addresses {
-            let address = entry
+            let mut address = entry
                 .address
                 .map_or_else(|| "-".to_owned(), |address| address.to_string());
+            if wide && let Some(address_v6) = entry.address_v6 {
+                address = format!("{address} {address_v6}");
+            }
             table.push_str(&format!("{status:<width$}  {address}\n"));
         } else {
             table.push_str(&format!("{status}\n"));
@@ -149,6 +162,7 @@ mod tests {
             status,
             message: message.map(str::to_owned),
             address: None,
+            address_v6: None,
         }
     }
 
@@ -222,6 +236,35 @@ mod tests {
         assert_eq!(
             lines[2],
             ["a/web", "1", "node2", "Failed:", "pull", "failed", "-"]
+        );
+    }
+
+    #[test]
+    fn wide_shows_the_ipv6_address_after_the_ipv4_one() {
+        let mut running = entry(
+            "a/web",
+            0,
+            Some((1, "node1")),
+            Some(ContainerStatus::Running),
+            None,
+        );
+        running.address = Some("10.213.7.2".parse().unwrap());
+        running.address_v6 = Some("fd12:3456:789a:7::2".parse().unwrap());
+
+        let narrow = render(std::slice::from_ref(&running));
+        assert!(!narrow.contains("fd12"), "{narrow}");
+        let wide = render_table(&[running], false, true);
+        let row: Vec<&str> = wide.lines().nth(1).unwrap().split_whitespace().collect();
+        assert_eq!(
+            row,
+            [
+                "a/web",
+                "0",
+                "node1",
+                "Running",
+                "10.213.7.2",
+                "fd12:3456:789a:7::2"
+            ]
         );
     }
 

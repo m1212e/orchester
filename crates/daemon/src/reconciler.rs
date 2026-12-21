@@ -412,6 +412,7 @@ impl Reconciler {
         let mut spec = run_spec(desired);
         tracing::info!(id = %id.0, fencing = desired.fencing, "starting a replica");
         let runtime = &self.node.runtime;
+        let v6_prefix = self.node.v6_prefix;
         let addresses = &mut self.addresses;
         let started = async {
             runtime.pull_image(&spec.image).await?;
@@ -424,9 +425,16 @@ impl Reconciler {
                             "every address of this node's subnet is taken".to_owned(),
                         )
                     })?;
-                host.container_network(&helper_id(&key.0, key.1), address, *gateway)
-                    .await
-                    .map_err(|e| types::RuntimeError::Other(format!("{e:#}")))?;
+                let v6 = |v4| crate::net::v6::mirror(v6_prefix, v4);
+                host.container_network(
+                    &helper_id(&key.0, key.1),
+                    address,
+                    *gateway,
+                    v6(address),
+                    v6(*gateway),
+                )
+                .await
+                .map_err(|e| types::RuntimeError::Other(format!("{e:#}")))?;
                 spec.network = true;
                 spec.labels
                     .insert(ADDRESS_LABEL.to_owned(), address.to_string());

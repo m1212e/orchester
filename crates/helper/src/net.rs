@@ -6,7 +6,8 @@
 //! container's id.
 
 use crate::protocol::HelperContainerId;
-use std::net::Ipv4Addr;
+use ipnet::Ipv6Net;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
 /// The overlay prefix: containers' and nodes' addresses lie in it.
@@ -79,6 +80,58 @@ pub fn validate_tun(address: Ipv4Addr, prefix_len: u8) -> anyhow::Result<()> {
         OVERLAY_PREFIX.1
     );
     Ok(())
+}
+
+/// Whether `v6` is the IPv6 counterpart of `v4` (D6.9): a ULA whose
+/// subnet id is `00<third octet>` and whose interface id is the last octet.
+pub fn mirrors(v4: Ipv4Addr, v6: Ipv6Addr) -> bool {
+    let (v4, v6) = (v4.octets(), v6.octets());
+    v6[0] == 0xfd && v6[6..8] == [0, v4[2]] && v6[8..15] == [0; 7] && v6[15] == v4[3]
+}
+
+/// Refuses an IPv6 address that does not mirror its IPv4 one.
+pub fn validate_mirror(v4: Ipv4Addr, v6: Ipv6Addr) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        mirrors(v4, v6),
+        "The IPv6 address {v6} is not the counterpart of {v4} in the overlay"
+    );
+    Ok(())
+}
+
+/// Refuses an IPv6 /64 that is not the counterpart of the /24 `subnet`.
+pub fn validate_subnet_v6(subnet: [u8; 3], subnet_v6: Ipv6Net) -> anyhow::Result<()> {
+    let network = Ipv4Addr::new(subnet[0], subnet[1], subnet[2], 0);
+    anyhow::ensure!(
+        subnet_v6.prefix_len() == 64
+            && subnet_v6.addr() == subnet_v6.network()
+            && mirrors(network, subnet_v6.addr()),
+        "The IPv6 subnet {subnet_v6} is not the counterpart of {network}/24"
+    );
+    Ok(())
+}
+
+/// Refuses IPv6 values of one request that lie in different /48s.
+pub fn validate_same_prefix(addresses: &[Ipv6Addr]) -> anyhow::Result<()> {
+    let prefix = |address: &Ipv6Addr| address.octets()[..6].to_vec();
+    if let Some(first) = addresses.first() {
+        anyhow::ensure!(
+            addresses.iter().all(|a| prefix(a) == prefix(first)),
+            "The IPv6 addresses lie in different overlay prefixes"
+        );
+    }
+    Ok(())
+}
+
+/// Whether this host has IPv6 (not booted with `ipv6.disable=1`). Without
+/// it the helper sets up the IPv4 half of a `…Dual` request only.
+pub fn ipv6_available() -> bool {
+    std::path::Path::new("/proc/sys/net/ipv6").exists()
+}
+
+/// Turns IPv6 on for the interface `name` (a host may disable it by
+/// default).
+pub(crate) fn enable_ipv6_on(name: &str) -> anyhow::Result<()> {
+    enable_sysctl_value(&format!("/proc/sys/net/ipv6/conf/{name}/disable_ipv6"), "0")
 }
 
 /// Where `ip` may be: the helper runs no command by a name from `PATH`.
@@ -161,6 +214,49 @@ pub async fn create_tun(owner: u32, address: Ipv4Addr, prefix_len: u8) -> anyhow
     enable_sysctl("/proc/sys/net/ipv4/ip_forward")
 }
 
+/// [`create_tun`], and `orch0` also gets `address_v6` with the cluster's
+/// /48 routed to it, and IPv6 forwarding on (D6.9). Idempotent.
+pub async fn create_tun_dual(
+    owner: u32,
+    address: Ipv4Addr,
+    prefix_len: u8,
+    address_v6: Ipv6Net,
+) -> anyhow::Result<()> {
+    validate_tun(address, prefix_len)?;
+    validate_mirror(address, address_v6.addr())?;
+    anyhow::ensure!(
+        address_v6.prefix_len() == 48,
+        "The node's IPv6 address must have the overlay's prefix length 48, not {}",
+        address_v6.prefix_len()
+    );
+    create_tun(owner, address, prefix_len).await?;
+    if !ipv6_available() {
+        return Ok(());
+    }
+    enable_ipv6_on(TUN)?;
+    ip(&["-6", "addr", "flush", "dev", TUN, "scope", "global"]).await?;
+    ip(&[
+        "-6",
+        "addr",
+        "add",
+        &address_v6.to_string(),
+        "dev",
+        TUN,
+        "nodad",
+    ])
+    .await?;
+    ip(&[
+        "-6",
+        "route",
+        "replace",
+        &address_v6.trunc().to_string(),
+        "dev",
+        TUN,
+    ])
+    .await?;
+    enable_sysctl("/proc/sys/net/ipv6/conf/all/forwarding")
+}
+
 /// Gives the container `id` its network: a namespace, a veth pair whose
 /// inner end is `eth0` with `address/32` and a default route via
 /// `gateway`, and whose host end is up with a /32 route to `address`.
@@ -170,6 +266,40 @@ pub async fn container_network(
     id: &HelperContainerId,
     address: Ipv4Addr,
     gateway: Ipv4Addr,
+) -> anyhow::Result<PathBuf> {
+    make_container_network(id, address, gateway, None).await
+}
+
+/// [`container_network`] for both families (D6.9): `eth0` also gets
+/// `address_v6/128` and a default route via `gateway_v6`; the host end
+/// answers for `gateway_v6` and routes `address_v6` to the container.
+pub async fn container_network_dual(
+    id: &HelperContainerId,
+    address: Ipv4Addr,
+    gateway: Ipv4Addr,
+    address_v6: Ipv6Addr,
+    gateway_v6: Ipv6Addr,
+) -> anyhow::Result<PathBuf> {
+    validate_mirror(address, address_v6)?;
+    validate_mirror(gateway, gateway_v6)?;
+    validate_same_prefix(&[address_v6, gateway_v6])?;
+    let v6 = ipv6_available().then_some((address_v6, gateway_v6));
+    make_container_network(id, address, gateway, v6).await
+}
+
+/// Where `sysctl` may be.
+const SYSCTL_PATHS: &[&str] = &[
+    "/usr/sbin/sysctl",
+    "/sbin/sysctl",
+    "/usr/bin/sysctl",
+    "/bin/sysctl",
+];
+
+async fn make_container_network(
+    id: &HelperContainerId,
+    address: Ipv4Addr,
+    gateway: Ipv4Addr,
+    v6: Option<(Ipv6Addr, Ipv6Addr)>,
 ) -> anyhow::Result<PathBuf> {
     crate::containerd::validate_id(id)?;
     validate_container_network(address, gateway)?;
@@ -227,7 +357,74 @@ pub async fn container_network(
             "src",
             &gateway.to_string(),
         ])
-        .await
+        .await?;
+        if let Some((address_v6, gateway_v6)) = v6 {
+            // A namespace may start with IPv6 off; best effort, as
+            // the address below fails anyway if it stays off.
+            if let Some(sysctl) = SYSCTL_PATHS
+                .iter()
+                .find(|path| std::path::Path::new(path).exists())
+            {
+                let _ = ip(&[
+                    "netns",
+                    "exec",
+                    &netns,
+                    sysctl,
+                    "-qw",
+                    "net.ipv6.conf.eth0.disable_ipv6=0",
+                ])
+                .await;
+            }
+            ip(&[
+                "-n",
+                &netns,
+                "-6",
+                "addr",
+                "add",
+                &format!("{address_v6}/128"),
+                "dev",
+                "eth0",
+                "nodad",
+            ])
+            .await?;
+            ip(&[
+                "-n",
+                &netns,
+                "-6",
+                "route",
+                "add",
+                "default",
+                "via",
+                &gateway_v6.to_string(),
+                "dev",
+                "eth0",
+                "onlink",
+            ])
+            .await?;
+            enable_ipv6_on(&host)?;
+            // The host end answers neighbour solicitations for the
+            // gateway, as it answers ARP for the IPv4 one.
+            ip(&[
+                "-6",
+                "addr",
+                "add",
+                &format!("{gateway_v6}/128"),
+                "dev",
+                &host,
+                "nodad",
+            ])
+            .await?;
+            ip(&[
+                "-6",
+                "route",
+                "replace",
+                &format!("{address_v6}/128"),
+                "dev",
+                &host,
+            ])
+            .await?;
+        }
+        Ok(())
     };
     if let Err(e) = made.await {
         // Leave nothing half made behind.
@@ -304,5 +501,36 @@ mod tests {
         );
         assert!(in_overlay(inside));
         assert!(!in_overlay(outside));
+    }
+
+    #[test]
+    fn ipv6_values_must_mirror_their_ipv4_ones() {
+        let v4 = Ipv4Addr::new(10, 213, 4, 2);
+        validate_mirror(v4, "fd12:3456:789a:4::2".parse().unwrap()).unwrap();
+        assert!(validate_mirror(v4, "fd12:3456:789a:4::3".parse().unwrap()).is_err());
+        assert!(validate_mirror(v4, "fd12:3456:789a:5::2".parse().unwrap()).is_err());
+        assert!(validate_mirror(v4, "2001:db8:0:4::2".parse().unwrap()).is_err());
+        validate_subnet_v6([10, 213, 4], "fd12:3456:789a:4::/64".parse().unwrap()).unwrap();
+        assert!(
+            validate_subnet_v6([10, 213, 4], "fd12:3456:789a:4::/48".parse().unwrap()).is_err()
+        );
+        assert!(
+            validate_subnet_v6([10, 213, 4], "fd12:3456:789a:4::1/64".parse().unwrap()).is_err()
+        );
+        assert!(
+            validate_subnet_v6([10, 213, 4], "fd12:3456:789a:5::/64".parse().unwrap()).is_err()
+        );
+        validate_same_prefix(&[
+            "fd12:3456:789a:4::2".parse().unwrap(),
+            "fd12:3456:789a:5::1".parse().unwrap(),
+        ])
+        .unwrap();
+        assert!(
+            validate_same_prefix(&[
+                "fd12:3456:789a:4::2".parse().unwrap(),
+                "fd12:3456:789b:4::1".parse().unwrap(),
+            ])
+            .is_err()
+        );
     }
 }
