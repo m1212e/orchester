@@ -101,7 +101,8 @@ pub async fn run_until(
             anyhow::bail!("The podman runtime is not supported yet")
         }
     };
-    run_until_with(db, config, runtime, shutdown).await
+    let network: Arc<dyn net::host::NetHost> = Arc::new(net::host::HelperNet::new(helper::SOCKET));
+    run_until_on(db, config, runtime, Some(network), shutdown).await
 }
 
 /// Runs the daemon until `shutdown` completes or the node is removed from
@@ -110,6 +111,18 @@ pub async fn run_until_with(
     db: &Db,
     config: &AppConfig,
     runtime: Arc<dyn ContainerRuntime>,
+    shutdown: impl Future<Output = ()>,
+) -> anyhow::Result<()> {
+    run_until_on(db, config, runtime, None, shutdown).await
+}
+
+/// [`run_until_with`], with the host's network (D6.2); `None` runs without
+/// a container network.
+async fn run_until_on(
+    db: &Db,
+    config: &AppConfig,
+    runtime: Arc<dyn ContainerRuntime>,
+    net_host: Option<Arc<dyn net::host::NetHost>>,
     shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
     let cluster_id = ClusterId::load(db)?.ok_or_else(|| {
@@ -200,6 +213,7 @@ pub async fn run_until_with(
         health::LivenessConfig::default(),
     )));
     let (subnet_tx, subnet_rx) = tokio::sync::watch::channel(None);
+    let (tun_tx, tun_rx) = tokio::sync::watch::channel(None);
     let node = Node {
         registry: node_registry.clone(),
         state,
@@ -210,6 +224,8 @@ pub async fn run_until_with(
         placements: placement::PlacementStore::new(node_registry.clone()),
         usage: Arc::default(),
         subnet: subnet_rx,
+        net_host,
+        tun: tun_rx,
     };
     tokio::spawn(health::run(
         node.topics.clone(),
@@ -294,6 +310,9 @@ pub async fn run_until_with(
     // After the first sync, so a joining node claims against the subnets
     // the others claimed (D6.1).
     tokio::spawn(net::keep_claim(node_registry.clone(), wg_public, subnet_tx));
+    if let Some(host) = node.net_host.clone() {
+        tokio::spawn(net::keep_tun(host, node.subnet.clone(), tun_tx));
+    }
     tokio::spawn(content::keep_registry_complete(
         node_registry.clone(),
         endpoint.clone(),

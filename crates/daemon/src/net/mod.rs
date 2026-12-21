@@ -1,12 +1,50 @@
 //! The container network (D6, §17): subnet claims, the helper's devices,
 //! the iroh path and space isolation.
 
+pub(crate) mod host;
 pub(crate) mod subnets;
 
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 
 /// The overlay prefix every node claims its /24 in (Q13).
-pub(crate) const OVERLAY_PREFIX: (Ipv4Addr, u8) = (Ipv4Addr::new(10, 213, 0, 0), 16);
+pub(crate) const OVERLAY_PREFIX: (Ipv4Addr, u8) = helper::net::OVERLAY_PREFIX;
+
+/// The node's own address in its subnet: `.1`.
+pub(crate) fn node_address(subnet: [u8; 3]) -> Ipv4Addr {
+    Ipv4Addr::new(subnet[0], subnet[1], subnet[2], 1)
+}
+
+/// Sets up `orch0` with this node's address once it owns a subnet, and
+/// again when its subnet changes (D6.2). `tun` carries the node's address
+/// while `orch0` has it. Without a reachable helper it logs one warning
+/// and the node runs without a network.
+pub(crate) async fn keep_tun(
+    host: Arc<dyn host::NetHost>,
+    mut subnet: tokio::sync::watch::Receiver<Option<[u8; 3]>>,
+    tun: tokio::sync::watch::Sender<Option<Ipv4Addr>>,
+) {
+    loop {
+        let owned = *subnet.borrow_and_update();
+        if let Some(owned) = owned {
+            let address = node_address(owned);
+            match host.create_tun(address, OVERLAY_PREFIX.1).await {
+                Ok(()) => {
+                    tracing::info!(%address, "the overlay device orch0 is up");
+                    tun.send_replace(Some(address));
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not set up the overlay network; running without one");
+                    tun.send_replace(None);
+                    return;
+                }
+            }
+        }
+        if subnet.changed().await.is_err() {
+            return;
+        }
+    }
+}
 
 /// A node's network report under `net/<id>` (postcard, Q10): the /24 it
 /// claims and its WireGuard key and port.

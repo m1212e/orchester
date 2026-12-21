@@ -16,12 +16,16 @@ const MAX_LOG_LINE: usize = 64 * 1024;
 pub struct Service {
     /// containerd's socket.
     pub containerd: PathBuf,
+    /// The uid of the daemon's user, which owns the TUN device.
+    pub uid: u32,
 }
 
-impl Default for Service {
-    fn default() -> Self {
+impl Service {
+    /// The service for the user `config` names.
+    pub fn new(config: &crate::HelperConfig) -> Self {
         Self {
             containerd: PathBuf::from(containerd::SOCKET),
+            uid: config.uid,
         }
     }
 }
@@ -86,6 +90,24 @@ impl Service {
             HelperRequest::List => HelperResponse::Containers {
                 containers: containerd().await?.list().await?,
             },
+            HelperRequest::CreateTun {
+                address,
+                prefix_len,
+            } => {
+                crate::net::create_tun(self.uid, address, prefix_len).await?;
+                HelperResponse::Done
+            }
+            HelperRequest::ContainerNetwork {
+                id,
+                address,
+                gateway,
+            } => HelperResponse::Netns {
+                path: crate::net::container_network(&id, address, gateway).await?,
+            },
+            HelperRequest::DeleteContainerNetwork { id } => {
+                crate::net::delete_container_network(&id).await?;
+                HelperResponse::Done
+            }
         })
     }
 }

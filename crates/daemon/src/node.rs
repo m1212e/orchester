@@ -24,6 +24,10 @@ pub(crate) struct Node {
     pub(crate) usage: crate::health::SharedUsage,
     /// The overlay /24 this node owns, once it owns one (D6.1).
     pub(crate) subnet: tokio::sync::watch::Receiver<Option<[u8; 3]>>,
+    /// The helper's network requests; `None` runs without a network (D6.2).
+    pub(crate) net_host: Option<Arc<dyn crate::net::host::NetHost>>,
+    /// The node's overlay address while `orch0` has it (D6.2).
+    pub(crate) tun: tokio::sync::watch::Receiver<Option<std::net::Ipv4Addr>>,
 }
 
 impl std::fmt::Debug for Node {
@@ -37,6 +41,8 @@ impl std::fmt::Debug for Node {
             .field("placements", &self.placements)
             .field("usage", &self.usage)
             .field("subnet", &*self.subnet.borrow())
+            .field("net_host", &self.net_host)
+            .field("tun", &*self.tun.borrow())
             .finish_non_exhaustive()
     }
 }

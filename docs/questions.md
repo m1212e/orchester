@@ -204,3 +204,9 @@ Format:
 - Options: (a) `curve25519-dalek` 5 (already in the dependency tree through iroh) computes the public key (`MontgomeryPoint::mul_base_clamped`) from 32 random bytes stored as `wg_key` in `redb`, generated in D6.1 so the first report carries the real key; `i` is a `u64`, little endian; a node claims only once the registry lists it as a member, and checks again on every `net/` or `nodes/` change and every 30 s; claims outside `10.213.0.0/16` or of `.0` are ignored; (b) `x25519-dalek` or the WireGuard crate of D6.6, or a zero key until D6.6. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q52 — D6.2 — `ip` or rtnetlink, and the details of the devices
+- Context: D6.2 asks to rule between `rtnetlink` and `ip` commands. rtnetlink cannot create a TUN device (an ioctl on `/dev/net/tun`) or a named network namespace on its own, and configuring `eth0` inside a namespace needs a netlink socket opened in it (a thread that `setns`es). The spec also does not say what happens to an existing `orch0` of another owner, to an existing network of a container, which MTU `eth0` gets, or whether `CreateTun` is sent again when the node's subnet changes.
+- Options: (a) `ip` commands with fixed argument lists (`tokio::process::Command`, `ip` looked up only in `/usr/sbin`, `/sbin`, `/usr/bin`, `/bin`, never a shell); an `orch0` of another owner is deleted and made again; its addresses are replaced (a new claim); `ContainerNetwork` removes a container's old namespace and veth first; `eth0` gets MTU 1280 like `orch0`; the daemon sends `CreateTun` once it owns a subnet and again when it changes; daemons started with `run_until_with` (testkit) run without a network; (b) rtnetlink plus custom ioctls and `setns` threads. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

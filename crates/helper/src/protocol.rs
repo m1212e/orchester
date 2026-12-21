@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use types::{ContainerStatus, SpacePath};
 
 /// The largest request or response, in bytes.
@@ -46,16 +48,49 @@ pub enum HelperRequest {
     },
     /// Every container in orchester's namespaces (D8.5).
     List,
+    /// Creates (or reuses) the TUN device `orch0`, owned by the daemon's
+    /// user, with the node's overlay address (D6.2).
+    CreateTun {
+        /// The node's address, `.1` of its /24.
+        address: Ipv4Addr,
+        /// The overlay's prefix length (16).
+        prefix_len: u8,
+    },
+    /// Makes the container's network namespace and veth pair, answered
+    /// with `Netns` (D6.2).
+    ContainerNetwork {
+        id: HelperContainerId,
+        address: Ipv4Addr,
+        gateway: Ipv4Addr,
+    },
+    /// Removes what `ContainerNetwork` made (D6.2).
+    DeleteContainerNetwork {
+        id: HelperContainerId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HelperResponse {
-    Version { version: String },
-    Error { message: String },
+    Version {
+        version: String,
+    },
+    Error {
+        message: String,
+    },
     Done,
-    Status { status: ContainerStatus },
-    LogLine { line: String },
-    Containers { containers: Vec<HelperContainer> },
+    Status {
+        status: ContainerStatus,
+    },
+    LogLine {
+        line: String,
+    },
+    Containers {
+        containers: Vec<HelperContainer>,
+    },
+    /// The path of a container's network namespace (D6.2).
+    Netns {
+        path: PathBuf,
+    },
 }
 
 /// A container the helper lists (D8.5).
@@ -172,6 +207,16 @@ mod tests {
             HelperRequest::Status { id: id() },
             HelperRequest::Logs { id: id() },
             HelperRequest::List,
+            HelperRequest::CreateTun {
+                address: Ipv4Addr::new(10, 213, 4, 1),
+                prefix_len: 16,
+            },
+            HelperRequest::ContainerNetwork {
+                id: id(),
+                address: Ipv4Addr::new(10, 213, 4, 2),
+                gateway: Ipv4Addr::new(10, 213, 4, 1),
+            },
+            HelperRequest::DeleteContainerNetwork { id: id() },
         ] {
             let bytes = postcard::to_allocvec(&request).unwrap();
             assert_eq!(
@@ -197,6 +242,9 @@ mod tests {
                     status: ContainerStatus::Stopped,
                     labels: BTreeMap::from([("orchester.fencing".into(), "3".into())]),
                 }],
+            },
+            HelperResponse::Netns {
+                path: "/run/netns/orchester-0123456789abcdef".into(),
             },
         ] {
             let bytes = postcard::to_allocvec(&response).unwrap();
