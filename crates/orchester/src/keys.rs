@@ -201,10 +201,7 @@ async fn add(args: &AddArgs, config: &AppConfig) -> anyhow::Result<()> {
     let contents = crate::root_key::token_file(&token.to_base64()?, &root)?;
     write_private(&out, contents.as_bytes())?;
 
-    let root_signer = SigningKey {
-        key: root,
-        token: vec![],
-    };
+    let root_signer = SigningKey::agent(root);
     let name = args.name.clone();
     let (_, status) = ops::submit_as(
         &args.target,

@@ -51,6 +51,9 @@ pub struct AppConfig {
     pub n0_services: bool,
     /// The container runtime of this node.
     pub runtime: Runtime,
+    /// An OpenSSH private key file the CLI signs with instead of the SSH
+    /// agent (D0.3, for CI).
+    pub identity: Option<String>,
 }
 
 const CLUSTER_FILE_NAME: &str = "cluster.toml";
@@ -71,6 +74,7 @@ impl Default for AppConfig {
             cluster_file: None,
             n0_services: true,
             runtime: Runtime::default(),
+            identity: None,
         }
     }
 }

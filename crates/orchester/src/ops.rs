@@ -26,7 +26,7 @@ pub async fn submit(
     object: ObjectKey,
     build: impl Fn(u64, bool) -> anyhow::Result<Operation>,
 ) -> anyhow::Result<(OpHash, OperationStatus)> {
-    submit_as(target, config, &root_key.resolve()?, object, build).await
+    submit_as(target, config, &root_key.resolve(config)?, object, build).await
 }
 
 /// [`submit`] with a key already picked from the agent.

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use crate::init;
 use crate::op::RootState;
 use crate::remote::{Remote, TargetArgs, on_any_node};
-use crate::root_key::{self, RootPubkeyArgs};
+use crate::root_key::{self, RootPubkeyArgs, Signer};
 use crate::token;
 
 #[derive(Subcommand, Debug)]
@@ -105,8 +105,18 @@ async fn rotate(
             keep: state.keep.iter().map(|hash| hash.0).collect(),
         };
         anyhow::Ok(RootRotation {
-            by_old: root_key::sign_as(&old_key, &claims)?,
-            by_new: root_key::sign_as(&new_key, &claims)?,
+            by_old: root_key::sign_as(
+                &Signer::Agent {
+                    pubkey: old_key.clone(),
+                },
+                &claims,
+            )?,
+            by_new: root_key::sign_as(
+                &Signer::Agent {
+                    pubkey: new_key.clone(),
+                },
+                &claims,
+            )?,
         })
     };
 

@@ -264,3 +264,10 @@ delete earlier entries. Format:
 - Ruling: `IrohClient` lives in `daemon::client` and takes a signing closure; the CLI's `iroh_client.rs` resolves the cluster file's nodes and signs through the agent — `testkit` cannot import the `orchester` binary crate, as the spec foresaw — none.
 - Ruling: `nodes` and `deployments` take `--pubkey`/`--token` to sign their session; commands not switched to iroh refuse `--iroh` (docs/questions.md Q35) — a session needs a signer — two more flags on two commands.
 - Ruling: `client_over_iroh_lists_nodes` polls until both nodes are listed — the second node registers itself shortly after it starts — none.
+
+## 2026-12-21 17:10 UTC — D0.3 — done
+- Global `--identity <FILE>` / `ORCHESTER_IDENTITY` (`AppConfig::identity`). `root_key::Signer { Agent { pubkey }, File(Box<PrivateKey>) }`; `SigningKey { signer, token }`; `RootKeyArgs::resolve(config)` picks the identity file if one is given (with `--pubkey`, it must match), else the agent. `read_identity` refuses a file readable by group or others ("… is accessible by other users (mode …). Restrict it with `chmod 600 …`.") and an encrypted one ("The identity file is encrypted; CI keys must be unencrypted"). `sign_as`, `sign_statement`, `sign_operation` and `sign_session` sign through `Signer`, so `--token` works with `--identity` everywhere `RootKeyArgs` is taken.
+- Tests: `root_key::tests::signs_with_an_identity_file`, `refuses_an_identity_file_others_can_read`, e2e `a_ci_client_deploys_over_iroh_with_a_key_file` (new `crates/e2e/tests/client.rs`), red first with `--red --e2e` (identity ignored, mode not checked), plus `refuses_an_encrypted_identity_file`.
+- Verified: `scripts/done-when D0.3` passes, including `just check` and the full `just e2e` (25 passed).
+- Ruling: `keys add` and `root-key rotate` still sign with keys in the agent — they need two keys (root and the key added, old and new root), and `--identity` names one — CI cannot add keys or rotate the root key, which it should not.
+- Ruling: the e2e test passes `--cluster-file cluster.toml` — R5 ignores `./cluster.toml` without it — none.

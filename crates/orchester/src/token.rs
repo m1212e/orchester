@@ -64,7 +64,7 @@ fn generate(
     config: &AppConfig,
 ) -> anyhow::Result<()> {
     let (known, cluster_id) = known_cluster(config)?;
-    let token = sign(token_args, root_key, cluster_id, node)?.encode()?;
+    let token = sign(token_args, root_key, config, cluster_id, node)?.encode()?;
 
     let peers = known
         .nodes
@@ -101,10 +101,11 @@ pub fn known_cluster(config: &AppConfig) -> anyhow::Result<(KnownNodes, ClusterI
 pub fn sign(
     token: &TokenArgs,
     root_key: &RootKeyArgs,
+    config: &AppConfig,
     cluster_id: ClusterId,
     node: iroh::PublicKey,
 ) -> anyhow::Result<AnyJoinToken> {
-    let signer = root_key.resolve()?;
+    let signer = root_key.resolve(config)?;
     let claims = JoinClaims::new(cluster_id, node, token.expires);
     match root_key::sign_statement(&signer, &claims)? {
         Statement::Root(token) => Ok(AnyJoinToken::Root(token)),

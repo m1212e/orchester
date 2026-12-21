@@ -120,7 +120,13 @@ fn join_remote(args: &JoinArgs, target: &str, config: &AppConfig) -> anyhow::Res
         anyhow::bail!("{target} is already part of a cluster.");
     }
 
-    let token = token::sign(&args.token, &args.root_key, cluster_id, node.node_id)?;
+    let token = token::sign(
+        &args.token,
+        &args.root_key,
+        config,
+        cluster_id,
+        node.node_id,
+    )?;
     let info = remote.join(&token.encode()?, &peers)?;
     known_nodes::remember(config, &remote, &info)
 }

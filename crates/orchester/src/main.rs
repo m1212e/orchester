@@ -131,6 +131,14 @@ struct ConfigArgs {
         help = "The container runtime of this node: containerd or podman [default: containerd]"
     )]
     runtime: Option<orchester_config::Runtime>,
+    #[arg(
+        long,
+        global = true,
+        env = "ORCHESTER_IDENTITY",
+        value_name = "FILE",
+        help = "Sign with this OpenSSH private key file instead of the SSH agent (for CI)"
+    )]
+    identity: Option<PathBuf>,
 }
 
 impl ConfigArgs {
@@ -156,6 +164,9 @@ impl ConfigArgs {
         }
         if let Some(runtime) = self.runtime {
             config.runtime = runtime;
+        }
+        if let Some(identity) = &self.identity {
+            config.identity = Some(text(identity));
         }
     }
 }

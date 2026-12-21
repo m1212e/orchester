@@ -2,9 +2,11 @@ use anyhow::Context;
 use clap::Args;
 use daemon::client::{SESSION_NAMESPACE, Session, SessionClaims};
 use daemon::signed::{Claims, Endorsable, Endorsed, SIGNATURE_HASH, Signed, Statement};
+use orchester_config::AppConfig;
 use ssh_key::public::KeyData;
-use ssh_key::{PublicKey, SshSig};
+use ssh_key::{PrivateKey, PublicKey, SshSig};
 use state::{Hlc, OPERATION_NAMESPACE, Operation, SCHEMA_VERSION, SignedOperation};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::init;
@@ -27,24 +29,102 @@ pub struct RootKeyArgs {
     pub token: Option<PathBuf>,
 }
 
-/// The key that signs, resolved from [`RootKeyArgs`], and the token it
-/// attaches to operations (empty for the root key).
+/// What makes the signatures: a key in the SSH agent, or an OpenSSH private
+/// key file given with `--identity` (D0.3, for CI).
+#[derive(Debug, Clone)]
+pub enum Signer {
+    Agent { pubkey: PublicKey },
+    File(Box<PrivateKey>),
+}
+
+impl Signer {
+    /// The public key of the signing key.
+    pub fn public_key(&self) -> PublicKey {
+        match self {
+            Self::Agent { pubkey } => pubkey.clone(),
+            Self::File(key) => PublicKey::from(key.public_key().key_data().clone()),
+        }
+    }
+
+    /// An `sshsig` over `data` in `namespace`.
+    fn sshsig(&self, namespace: &str, data: &[u8]) -> anyhow::Result<SshSig> {
+        match self {
+            Self::Agent { pubkey } => agent_sshsig(pubkey, namespace, data),
+            Self::File(key) => Ok(SshSig::sign(key.as_ref(), namespace, SIGNATURE_HASH, data)?),
+        }
+    }
+}
+
+/// Reads an unencrypted OpenSSH private key file that only its owner can
+/// read.
+pub fn read_identity(path: &Path) -> anyhow::Result<PrivateKey> {
+    let metadata = std::fs::metadata(path)
+        .with_context(|| format!("Failed to read the identity file {}", path.display()))?;
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        anyhow::bail!(
+            "{} is accessible by other users (mode {mode:04o}). Restrict it with `chmod 600 {}`.",
+            path.display(),
+            path.display()
+        );
+    }
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("Failed to read the identity file {}", path.display()))?;
+    let key = PrivateKey::from_openssh(&text)
+        .with_context(|| format!("{} is not an OpenSSH private key", path.display()))?;
+    if key.is_encrypted() {
+        anyhow::bail!("The identity file is encrypted; CI keys must be unencrypted");
+    }
+    Ok(key)
+}
+
+/// The key that signs, resolved from [`RootKeyArgs`] and `--identity`, and
+/// the token it attaches to operations (empty for the root key).
 #[derive(Debug, Clone)]
 pub struct SigningKey {
-    pub key: PublicKey,
+    pub signer: Signer,
     pub token: Vec<u8>,
 }
 
+impl SigningKey {
+    /// A key in the SSH agent, without a token.
+    pub fn agent(key: PublicKey) -> Self {
+        Self {
+            signer: Signer::Agent { pubkey: key },
+            token: Vec::new(),
+        }
+    }
+}
+
 impl RootKeyArgs {
-    /// Picks the key from the agent and reads the token.
-    pub fn resolve(&self) -> anyhow::Result<SigningKey> {
+    /// Picks the key, from `--identity` (`config.identity`) or the agent,
+    /// and reads the token.
+    pub fn resolve(&self, config: &AppConfig) -> anyhow::Result<SigningKey> {
         let token = match &self.token {
             Some(path) => read_token(path)?,
             None => Vec::new(),
         };
         let label = if token.is_empty() { "root key" } else { "key" };
-        let key = init::key_from_agent(self.pubkey.as_deref(), label)?;
-        Ok(SigningKey { key, token })
+        let signer = match &config.identity {
+            Some(path) => {
+                let signer = Signer::File(Box::new(read_identity(Path::new(path))?));
+                let public = signer.public_key();
+                if let Some(pubkey) = &self.pubkey
+                    && init::read_pubkey(pubkey)?.key_data() != public.key_data()
+                {
+                    anyhow::bail!(
+                        "{} is not the public key of the identity file {path}",
+                        pubkey.display()
+                    );
+                }
+                eprintln!("Using {label} {} from {path}", init::describe_key(&public));
+                signer
+            }
+            None => Signer::Agent {
+                pubkey: init::key_from_agent(self.pubkey.as_deref(), label)?,
+            },
+        };
+        Ok(SigningKey { signer, token })
     }
 }
 
@@ -99,7 +179,7 @@ pub fn sign_statement<C: Endorsable>(
     signer: &SigningKey,
     claims: &C,
 ) -> anyhow::Result<Statement<C>> {
-    let statement = sign_as(&signer.key, claims)?;
+    let statement = sign_as(&signer.signer, claims)?;
     Ok(if signer.token.is_empty() {
         Statement::Root(statement)
     } else {
@@ -110,9 +190,9 @@ pub fn sign_statement<C: Endorsable>(
     })
 }
 
-/// Signs claims with `key`, held in the SSH agent.
-pub fn sign_as<C: Claims>(key: &PublicKey, claims: &C) -> anyhow::Result<Signed<C>> {
-    let signature = sshsig(key, C::NAMESPACE, &claims.to_bytes()?)?;
+/// Signs claims with `signer`.
+pub fn sign_as<C: Claims>(signer: &Signer, claims: &C) -> anyhow::Result<Signed<C>> {
+    let signature = signer.sshsig(C::NAMESPACE, &claims.to_bytes()?)?;
     Signed::new(claims, &signature)
 }
 
@@ -127,7 +207,7 @@ pub fn sign_operation(
     let payload = postcard::to_stdvec(operation)?;
     let token = signer.token.clone();
     let bytes = state::signed_bytes(SCHEMA_VERSION, &payload, &token, clock);
-    let signature = sshsig(&signer.key, OPERATION_NAMESPACE, &bytes)?;
+    let signature = signer.signer.sshsig(OPERATION_NAMESPACE, &bytes)?;
     Ok(SignedOperation {
         schema_version: SCHEMA_VERSION,
         payload,
@@ -140,11 +220,9 @@ pub fn sign_operation(
 /// Signs a session for the client protocol (D0.2) as the key
 /// [`RootKeyArgs`] picked, with its token.
 pub fn sign_session(signer: &SigningKey, claims: &SessionClaims) -> anyhow::Result<Session> {
-    let signature = sshsig(
-        &signer.key,
-        SESSION_NAMESPACE,
-        &Session::claim_bytes(claims)?,
-    )?;
+    let signature = signer
+        .signer
+        .sshsig(SESSION_NAMESPACE, &Session::claim_bytes(claims)?)?;
     Session::new(claims, signer.token.clone(), &signature)
 }
 
@@ -156,7 +234,7 @@ fn agent() -> anyhow::Result<ssh_agent_client_rs::Client> {
 }
 
 /// An `sshsig` by `key`, held in the SSH agent, over `data`.
-fn sshsig(key: &PublicKey, namespace: &str, data: &[u8]) -> anyhow::Result<SshSig> {
+fn agent_sshsig(key: &PublicKey, namespace: &str, data: &[u8]) -> anyhow::Result<SshSig> {
     let mut agent = agent()?;
     let signed_data = SshSig::signed_data(namespace, SIGNATURE_HASH, data)?;
     let signature = agent
@@ -238,5 +316,95 @@ impl RootPubkeyArgs {
             pubkey: self.pubkey.clone(),
             token: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daemon::signed::Claims;
+    use serde::{Deserialize, Serialize};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Hello(u8);
+
+    impl Claims for Hello {
+        const NAMESPACE: &'static str = "orchester-test-hello";
+    }
+
+    /// A new unencrypted key file with `mode` in a temporary directory.
+    fn key_file(mode: u32) -> (tempfile::TempDir, std::path::PathBuf, PrivateKey) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ci_key");
+        let key = PrivateKey::random(&mut ssh_key::rand_core::OsRng, ssh_key::Algorithm::Ed25519)
+            .unwrap();
+        std::fs::write(&path, key.to_openssh(ssh_key::LineEnding::LF).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        (dir, path, key)
+    }
+
+    fn config_with(identity: &Path) -> AppConfig {
+        AppConfig {
+            identity: Some(identity.to_string_lossy().into_owned()),
+            ..AppConfig::default()
+        }
+    }
+
+    #[test]
+    fn signs_with_an_identity_file() {
+        let (_dir, path, key) = key_file(0o600);
+
+        let signer = RootKeyArgs::default().resolve(&config_with(&path)).unwrap();
+        let signed = sign_as(&signer.signer, &Hello(1)).unwrap();
+
+        assert_eq!(
+            signer.signer.public_key().key_data(),
+            key.public_key().key_data()
+        );
+        assert_eq!(signed.verify(key.public_key()).unwrap(), Hello(1));
+        let operation = Operation::Redeploy {
+            root: "my-app".parse().unwrap(),
+            seq: 1,
+        };
+        let (by, payload) = sign_operation(&signer, &operation)
+            .unwrap()
+            .verify()
+            .unwrap();
+        assert_eq!(by.key_data(), key.public_key().key_data());
+        assert_eq!(payload, operation);
+    }
+
+    #[test]
+    fn refuses_an_identity_file_others_can_read() {
+        let (_dir, path, _) = key_file(0o644);
+
+        let error = RootKeyArgs::default()
+            .resolve(&config_with(&path))
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("accessible by other users"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn refuses_an_encrypted_identity_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ci_key");
+        let made = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "secret", "-f"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let error = read_identity(&path).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "The identity file is encrypted; CI keys must be unencrypted"
+        );
     }
 }

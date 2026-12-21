@@ -28,7 +28,7 @@ pub async fn handle(args: &DeploymentsArgs, config: &AppConfig) -> anyhow::Resul
     }
     if args.target.iroh {
         let (_, known) = known_nodes::load_in_use(config)?;
-        let signer = args.root_key.resolve()?;
+        let signer = args.root_key.resolve(config)?;
         let client = iroh_client::connect_any(config, &known, None, &signer).await?;
         let deployments = client.deployments().await;
         client.close().await;

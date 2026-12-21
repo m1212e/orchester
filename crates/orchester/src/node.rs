@@ -74,7 +74,7 @@ async fn remove_local(args: &RemoveArgs, config: &AppConfig) -> anyhow::Result<(
             let cluster_id = info
                 .cluster_id
                 .ok_or_else(|| anyhow::anyhow!("This node is not part of a cluster."))?;
-            sign_removal(&args.root_key, cluster_id, args.node_id)?
+            sign_removal(&args.root_key, config, cluster_id, args.node_id)?
         }
     };
 
@@ -106,7 +106,7 @@ fn remove_remote(args: &RemoveArgs, config: &AppConfig) -> anyhow::Result<()> {
     let (mut known, cluster_id) = token::known_cluster(config)?;
     let node_id = args.node_id.to_string();
 
-    let removal = sign_removal(&args.root_key, cluster_id, args.node_id)?.encode()?;
+    let removal = sign_removal(&args.root_key, config, cluster_id, args.node_id)?.encode()?;
 
     on_any_node(&args.target, &known, Some(&node_id), |remote| {
         remote.remove_node(&args.node_id, &removal)
@@ -122,7 +122,7 @@ fn remove_remote(args: &RemoveArgs, config: &AppConfig) -> anyhow::Result<()> {
 async fn remove_over_iroh(args: &RemoveArgs, config: &AppConfig) -> anyhow::Result<()> {
     let (mut known, cluster_id) = token::known_cluster(config)?;
     let node_id = args.node_id.to_string();
-    let signer = args.root_key.resolve()?;
+    let signer = args.root_key.resolve(config)?;
     let removal = sign_removal_as(&signer, cluster_id, args.node_id)?;
 
     let client = iroh_client::connect_any(config, &known, Some(&node_id), &signer).await?;
@@ -150,10 +150,11 @@ fn forget(known: &mut KnownNodes, node_id: &str, config: &AppConfig) -> anyhow::
 /// as a delegated key, as `RemovalClaimsV2` (D4.8).
 fn sign_removal(
     args: &RootKeyArgs,
+    config: &AppConfig,
     cluster_id: ClusterId,
     node_id: iroh::PublicKey,
 ) -> anyhow::Result<AnyRemoval> {
-    sign_removal_as(&args.resolve()?, cluster_id, node_id)
+    sign_removal_as(&args.resolve(config)?, cluster_id, node_id)
 }
 
 fn sign_removal_as(
@@ -163,7 +164,10 @@ fn sign_removal_as(
 ) -> anyhow::Result<AnyRemoval> {
     if signer.token.is_empty() {
         let claims = RemovalClaims::new(cluster_id, node_id);
-        return Ok(AnyRemoval::Root(root_key::sign_as(&signer.key, &claims)?));
+        return Ok(AnyRemoval::Root(root_key::sign_as(
+            &signer.signer,
+            &claims,
+        )?));
     }
     let claims = RemovalClaimsV2::new(cluster_id, node_id);
     match root_key::sign_statement(signer, &claims)? {
