@@ -118,11 +118,27 @@ impl NodeRegistry {
 
     /// Waits for the first sync after joining. Fails if it does not finish
     /// in time; the next start then tries again.
+    ///
+    /// The node trusts the peer it joined through only until then: once
+    /// synced, the registry must show that the peer is a member of the
+    /// cluster in its own right (founder, or admitted with a join token).
+    /// If not, the node keeps neither the registry nor its trust in the
+    /// peer.
     pub async fn finish_first_sync(&self, db: &Db, first_sync: FirstSync) -> anyhow::Result<()> {
+        let peers: Vec<PublicKey> = first_sync.peers.iter().map(|peer| peer.id).collect();
         self.doc.start_sync(first_sync.peers).await?;
         tokio::time::timeout(FIRST_SYNC_TIMEOUT, wait_for_sync(first_sync.events))
             .await
             .map_err(|_| anyhow::anyhow!("Timed out syncing with the cluster"))??;
+
+        for peer in peers {
+            if !self.is_recorded_member(peer).await? {
+                anyhow::bail!(
+                    "The node {peer} we joined through is not a member of cluster {}",
+                    self.cluster_id
+                );
+            }
+        }
 
         db.registry().set_id(self.doc.id().as_bytes())?;
         self.bootstrap
@@ -362,15 +378,28 @@ impl NodeRegistry {
 
 impl Members for NodeRegistry {
     async fn is_member(&self, node_id: PublicKey) -> anyhow::Result<bool> {
-        if self.is_removed(node_id).await? {
-            return Ok(false);
-        }
         let bootstrap = self
             .bootstrap
             .lock()
             .expect("bootstrap lock is not poisoned")
             .contains(&node_id);
-        if bootstrap || self.cluster_id.is_founder(node_id) {
+        if bootstrap && !self.is_removed(node_id).await? {
+            return Ok(true);
+        }
+        self.is_recorded_member(node_id).await
+    }
+}
+
+impl NodeRegistry {
+    /// Whether the registry shows the node as a member: it founded the
+    /// cluster or its join token is in the registry, and it was not removed.
+    /// Unlike [`Members::is_member`], the peer a new node joined through
+    /// does not count before the first sync.
+    async fn is_recorded_member(&self, node_id: PublicKey) -> anyhow::Result<bool> {
+        if self.is_removed(node_id).await? {
+            return Ok(false);
+        }
+        if self.cluster_id.is_founder(node_id) {
             return Ok(true);
         }
 
@@ -609,6 +638,101 @@ mod tests {
         assert!(imported.is_member(existing.id()).await.unwrap());
         assert!(imported.is_member(joining.id()).await.unwrap());
         assert_eq!(imported.list_nodes().await.unwrap().len(), 1);
+    }
+
+    /// Lets `node` join the cluster of `registry` as `orchester join` leaves
+    /// it: in the cluster, with the ticket `registry` shares.
+    async fn join_through(
+        node: &TestNode,
+        registry: &NodeRegistry,
+        key: &PrivateKey,
+        cluster_id: ClusterId,
+    ) -> (NodeRegistry, FirstSync) {
+        let ticket = registry.share().await.unwrap().to_string();
+        node.db
+            .enter_cluster(key.public_key(), cluster_id.as_bytes(), Some(&ticket))
+            .unwrap();
+        let (registry, first_sync) =
+            NodeRegistry::open(&node.db, &node.docs, &node.blobs, &node.key)
+                .await
+                .unwrap();
+        (registry, first_sync.expect("a joining node syncs first"))
+    }
+
+    #[tokio::test]
+    async fn first_sync_fails_if_the_peer_is_no_member() {
+        let key = root_key();
+        // X runs a registry of its own cluster, under the same root key.
+        let x = test_node().await;
+        x.found(&key);
+        let x_registry = x.registry().await;
+        x_registry
+            .register(x.id(), Vec::new(), Vec::new())
+            .await
+            .unwrap();
+
+        let joining = test_node().await;
+        let cluster_id = ClusterId::founded_by(stranger());
+        let (registry, first_sync) = join_through(&joining, &x_registry, &key, cluster_id).await;
+
+        let error = registry
+            .finish_first_sync(&joining.db, first_sync)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("is not a member"), "{error}");
+        assert_eq!(joining.db.registry().id().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn first_sync_succeeds_through_a_joined_member() {
+        let key = root_key();
+        let founder = test_node().await;
+        let cluster_id = founder.found(&key);
+        let founder_registry = founder.registry().await;
+        founder_registry
+            .register(founder.id(), Vec::new(), Vec::new())
+            .await
+            .unwrap();
+
+        let member = test_node().await;
+        founder_registry
+            .admit(member.id(), &token(&key, cluster_id, member.id()))
+            .await
+            .unwrap();
+        let (member_registry, first_sync) =
+            join_through(&member, &founder_registry, &key, cluster_id).await;
+        member_registry
+            .finish_first_sync(&member.db, first_sync)
+            .await
+            .unwrap();
+
+        let joining = test_node().await;
+        member_registry
+            .admit(joining.id(), &token(&key, cluster_id, joining.id()))
+            .await
+            .unwrap();
+        let (registry, first_sync) =
+            join_through(&joining, &member_registry, &key, cluster_id).await;
+        assert_eq!(
+            first_sync
+                .peers
+                .iter()
+                .map(|peer| peer.id)
+                .collect::<Vec<_>>(),
+            [member.id()]
+        );
+
+        registry
+            .finish_first_sync(&joining.db, first_sync)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            joining.db.registry().id().unwrap(),
+            Some(*founder_registry.doc.id().as_bytes())
+        );
+        assert!(registry.is_member(member.id()).await.unwrap());
     }
 
     #[tokio::test]

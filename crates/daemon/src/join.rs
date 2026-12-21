@@ -223,7 +223,10 @@ pub async fn join_cluster(
         .await?;
     let mut ticket = None;
     for peer in peers {
-        match request_join(&endpoint, peer.clone(), token).await {
+        match request_join(&endpoint, peer.clone(), token)
+            .await
+            .and_then(|ticket| ticket_for_peer(ticket, peer.id))
+        {
             Ok(result) => {
                 ticket = Some(result);
                 break;
@@ -270,6 +273,19 @@ pub async fn request_join(
             anyhow::bail!("The node refused to let us join: {reason}")
         }
     }
+}
+
+/// The registry ticket as the joining node stores it: naming only the peer
+/// that let it join, which it trusts until the first sync and then checks
+/// (see `NodeRegistry::finish_first_sync`). The other nodes in the ticket
+/// are only the peer's word.
+fn ticket_for_peer(mut ticket: DocTicket, peer: iroh::PublicKey) -> anyhow::Result<DocTicket> {
+    ticket.nodes.retain(|node| node.id == peer);
+    anyhow::ensure!(
+        !ticket.nodes.is_empty(),
+        "The node did not list itself in the registry ticket"
+    );
+    Ok(ticket)
 }
 
 fn unix_now() -> u64 {
@@ -391,6 +407,21 @@ mod tests {
                 .verify_member(key.public_key(), CLUSTER, node(1))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn the_stored_ticket_names_only_the_answering_peer() {
+        use iroh_docs::{Capability, NamespaceId};
+
+        let ticket = |nodes| DocTicket::new(Capability::Read(NamespaceId::from(&[7; 32])), nodes);
+        let both = ticket(vec![EndpointAddr::new(node(1)), EndpointAddr::new(node(2))]);
+
+        let stored = ticket_for_peer(both, node(2)).unwrap();
+        assert_eq!(stored.nodes, [EndpointAddr::new(node(2))]);
+
+        let without = ticket(vec![EndpointAddr::new(node(1))]);
+        let error = ticket_for_peer(without, node(2)).unwrap_err();
+        assert!(error.to_string().contains("did not list itself"), "{error}");
     }
 
     #[test]

@@ -25,3 +25,9 @@ Format:
 - Options: (a) keep the spec's text and update the e2e assertion to the new substring (equally strict); (b) word the error so both substrings match, deviating from the spec's exact text. I'd pick (a): the spec's quoted text is exact, and the assertion stays as strict as before.
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a), the e2e assertion now expects "Only Ed25519 keys (ssh-ed25519 or sk-ssh-ed25519) can be the root key".
 - Answer: (Felix)
+
+## Q22 — R3 — `first_sync_succeeds_through_a_joined_member` passes before the change
+- Context: R3 lists `node_registry::tests::first_sync_succeeds_through_a_joined_member` in `done_when`, but it guards behaviour that already works (a first sync through an admitted member succeeded before R3 too), so `scripts/done-when R3 --red` reports it as "passes already". Part II says such a test belongs in `keeps_passing`.
+- Options: (a) keep the test as written and treat it as a regression test; (b) make it fail first by asserting something new. I'd pick (a): the test asserts exactly what the spec says, and nothing new about the success path changes.
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a); the test exists and passes, `tasks.toml` is unchanged (agents may not move it to `keeps_passing`).
+- Answer: (Felix)

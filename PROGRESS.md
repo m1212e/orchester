@@ -69,3 +69,11 @@ delete earlier entries. Format:
 - The e2e test `a_removed_node_stops_and_the_other_nodes_drop_it` failed in 3 of 4 runs here: the removed node was told of its removal before its replica held the `removed-nodes/` entry, started again after the restart, and the cluster no longer syncs with it, so it never learned. `RemovalNotices` now records a verified removal of the node itself in its own registry (`NodeRegistry::remove`) before it stops (`registry: Option<NodeRegistry>`, `None` in the protocol's own tests), so the next start refuses.
 - Verified: the e2e test passed 4 of 4 runs; `just check` passes. Needed for R3, whose `done_when` runs `just e2e`.
 - Ruling: a separate `FIX:` commit on this branch outside the task list — R3's `done_when` cannot pass with the flaky test, and Part II's red-main rule fixes such failures in their own change — if wrong, revert this commit; the test turns flaky again.
+
+## 2026-12-21 11:46 UTC — R3 — done
+- `join_cluster` keeps only the answering peer in the stored registry ticket (`join::ticket_for_peer`; "The node did not list itself in the registry ticket" if it is missing).
+- `NodeRegistry::is_recorded_member` (removed → false, founder → true, else a valid join token in the registry); `is_member` = bootstrap (not removed) or recorded. `finish_first_sync` requires the peer it synced with to be a recorded member after the sync ("The node {id} we joined through is not a member of cluster {cluster_id}") and then keeps neither the registry id nor clears `bootstrap`.
+- Tests: `join::tests::the_stored_ticket_names_only_the_answering_peer`, `node_registry::tests::first_sync_fails_if_the_peer_is_no_member` (both red first), `node_registry::tests::first_sync_succeeds_through_a_joined_member` (passes before the change too, see Q22).
+- Verified: `scripts/done-when R3` passes, including `just check` and the full `just e2e`.
+- Ruling: `first_sync_succeeds_through_a_joined_member` stays as specified although it cannot fail first — it asserts exactly the spec, and only Felix moves tests to `keeps_passing` — if wrong, Felix moves it (docs/questions.md Q22).
+- Ruling: `finish_first_sync` checks every peer of the first sync, not only the first — after R3 there is exactly one, and checking all is never weaker — none.
