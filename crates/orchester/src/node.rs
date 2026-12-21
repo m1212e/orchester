@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::remote::{TargetArgs, on_any_node};
-use crate::root_key::{self, RootKeyArgs};
+use crate::root_key::{self, RootPubkeyArgs};
 use crate::token;
 
 #[derive(Subcommand, Debug)]
@@ -41,7 +41,7 @@ pub struct RemoveArgs {
     #[arg(long, hide = true, requires = "local")]
     pub removal_file: Option<PathBuf>,
     #[command(flatten)]
-    pub root_key: RootKeyArgs,
+    pub root_key: RootPubkeyArgs,
 }
 
 pub async fn handle(command: &NodeCommand, config: &AppConfig) -> anyhow::Result<()> {
@@ -68,7 +68,7 @@ async fn remove_local(args: &RemoveArgs, config: &AppConfig) -> anyhow::Result<(
                 .cluster_id
                 .ok_or_else(|| anyhow::anyhow!("This node is not part of a cluster."))?;
             root_key::sign(
-                &args.root_key,
+                &args.root_key.args(),
                 &RemovalClaims::new(cluster_id, args.node_id),
             )?
         }
@@ -103,7 +103,7 @@ fn remove_remote(args: &RemoveArgs, config: &AppConfig) -> anyhow::Result<()> {
     let node_id = args.node_id.to_string();
 
     let removal = root_key::sign(
-        &args.root_key,
+        &args.root_key.args(),
         &RemovalClaims::new(cluster_id, args.node_id),
     )?
     .encode()?;

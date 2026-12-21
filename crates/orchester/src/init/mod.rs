@@ -132,6 +132,12 @@ fn init_remote(init_args: &InitArgs, target: &str, config: &AppConfig) -> anyhow
 /// The root key the admin works with: the one in the given public key file,
 /// or one of the keys in the SSH agent.
 pub(crate) fn root_key_from_agent(pubkey: Option<&Path>) -> anyhow::Result<PublicKey> {
+    key_from_agent(pubkey, "root key")
+}
+
+/// A key to sign with, as [`root_key_from_agent`] picks it; `label` names
+/// it in the message saying which key is used.
+pub(crate) fn key_from_agent(pubkey: Option<&Path>, label: &str) -> anyhow::Result<PublicKey> {
     let key = match pubkey {
         Some(path) => ensure_ed25519(read_pubkey(path)?)?,
         None => {
@@ -144,11 +150,11 @@ pub(crate) fn root_key_from_agent(pubkey: Option<&Path>) -> anyhow::Result<Publi
         }
     };
 
-    eprintln!("Using root key {}", describe_key(&key));
+    eprintln!("Using {label} {}", describe_key(&key));
     Ok(key)
 }
 
-fn read_pubkey(path: &Path) -> anyhow::Result<PublicKey> {
+pub(crate) fn read_pubkey(path: &Path) -> anyhow::Result<PublicKey> {
     let (content, source) = if path == Path::new("-") {
         let mut content = String::new();
         std::io::stdin().read_to_string(&mut content)?;
@@ -165,7 +171,7 @@ fn read_pubkey(path: &Path) -> anyhow::Result<PublicKey> {
 }
 
 /// The public keys held by this machine's SSH agent.
-fn agent_keys() -> anyhow::Result<Vec<PublicKey>> {
+pub(crate) fn agent_keys() -> anyhow::Result<Vec<PublicKey>> {
     let output = Command::new("ssh-add")
         .arg("-L")
         .output()
@@ -244,7 +250,7 @@ fn pick_key(keys: Vec<PublicKey>) -> anyhow::Result<PublicKey> {
 
 /// One-line label for a key in the picker: algorithm, fingerprint and, if
 /// present, the key's comment.
-fn describe_key(key: &PublicKey) -> String {
+pub(crate) fn describe_key(key: &PublicKey) -> String {
     let algo = key.algorithm();
     let fingerprint = key.fingerprint(HashAlg::Sha256);
     match key.comment() {

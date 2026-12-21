@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::join::Peer;
 use crate::known_nodes::{self, KnownNodes};
-use crate::root_key::{self, RootKeyArgs};
+use crate::root_key::{self, RootPubkeyArgs};
 
 #[derive(Subcommand, Debug)]
 pub enum TokenCommand {
@@ -21,7 +21,7 @@ pub enum TokenCommand {
         #[command(flatten)]
         token: TokenArgs,
         #[command(flatten)]
-        root_key: RootKeyArgs,
+        root_key: RootPubkeyArgs,
     },
 }
 
@@ -59,7 +59,7 @@ pub fn handle(command: &TokenCommand, config: &AppConfig) -> anyhow::Result<()> 
 fn generate(
     node: iroh::PublicKey,
     token_args: &TokenArgs,
-    root_key: &RootKeyArgs,
+    root_key: &RootPubkeyArgs,
     config: &AppConfig,
 ) -> anyhow::Result<()> {
     let (known, cluster_id) = known_cluster(config)?;
@@ -98,11 +98,14 @@ pub fn known_cluster(config: &AppConfig) -> anyhow::Result<(KnownNodes, ClusterI
 /// in the SSH agent.
 pub fn sign(
     token: &TokenArgs,
-    root_key: &RootKeyArgs,
+    root_key: &RootPubkeyArgs,
     cluster_id: ClusterId,
     node: iroh::PublicKey,
 ) -> anyhow::Result<JoinToken> {
-    root_key::sign(root_key, &JoinClaims::new(cluster_id, node, token.expires))
+    root_key::sign(
+        &root_key.args(),
+        &JoinClaims::new(cluster_id, node, token.expires),
+    )
 }
 
 #[cfg(test)]

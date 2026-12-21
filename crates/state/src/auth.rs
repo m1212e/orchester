@@ -56,13 +56,14 @@ pub fn datalog_date(seconds: u64) -> String {
     Term::Date(seconds).to_string()
 }
 
-/// The right an operation needs.
-pub fn right_of(operation: &Operation) -> &'static str {
+/// The right an operation needs; `None` for what only the root key may do.
+pub fn right_of(operation: &Operation) -> Option<&'static str> {
     // No `_` arm: a new variant must name its right.
     match operation {
         Operation::Deploy { .. } | Operation::Undeploy { .. } | Operation::Redeploy { .. } => {
-            "deploy"
+            Some("deploy")
         }
+        Operation::RegisterKey { .. } => None,
     }
 }
 
@@ -82,6 +83,7 @@ pub fn touched_spaces(operation: &Operation) -> Vec<SpacePath> {
             spaces
         }
         Operation::Undeploy { root, .. } | Operation::Redeploy { root, .. } => vec![root.clone()],
+        Operation::RegisterKey { .. } => vec![],
     }
 }
 
@@ -97,7 +99,9 @@ pub fn needs_host_access(operation: &Operation) -> bool {
                     .iter()
                     .any(|port| port.host.is_some() || port.expose)
         }),
-        Operation::Undeploy { .. } | Operation::Redeploy { .. } => false,
+        Operation::Undeploy { .. } | Operation::Redeploy { .. } | Operation::RegisterKey { .. } => {
+            false
+        }
     }
 }
 
@@ -127,6 +131,9 @@ pub(crate) fn authorize(
             Err("not signed by the root key".to_owned())
         };
     }
+    if right_of(operation).is_none() {
+        return Err("only the root key may make this change".to_owned());
+    }
     let biscuit = parse(token, authority)?;
     let failed = run(&biscuit, signer, operation, clock.wall_ms / 1000)?;
     match failed.first() {
@@ -151,6 +158,9 @@ fn run(
     operation: &Operation,
     seconds: u64,
 ) -> Result<Vec<String>, String> {
+    let Some(right) = right_of(operation) else {
+        return Err("only the root key may make this change".to_owned());
+    };
     let spaces = touched_spaces(operation);
     let runs: Vec<Option<&SpacePath>> = if spaces.is_empty() {
         vec![None]
@@ -159,7 +169,7 @@ fn run(
     };
     let mut failed = Vec::new();
     for space in runs {
-        failed.extend(run_once(biscuit, signer, operation, space, seconds)?);
+        failed.extend(run_once(biscuit, signer, operation, right, space, seconds)?);
     }
     Ok(failed)
 }
@@ -168,13 +178,14 @@ fn run_once(
     biscuit: &Biscuit,
     signer: &PublicKey,
     operation: &Operation,
+    right: &str,
     space: Option<&SpacePath>,
     seconds: u64,
 ) -> Result<Vec<String>, String> {
     let error = |e: Token| format!("the delegation token cannot be checked: {e}");
     let mut builder = AuthorizerBuilder::new()
         .set_limits(limits())
-        .fact(fact("operation", &[string(right_of(operation))]))
+        .fact(fact("operation", &[string(right)]))
         .and_then(|b| b.fact(fact("signer", &[string(&key_text(signer))])))
         .and_then(|b| b.fact(fact("time", &[Term::Date(seconds)])))
         .map_err(error)?;

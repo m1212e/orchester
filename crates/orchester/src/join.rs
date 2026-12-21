@@ -12,7 +12,7 @@ use std::str::FromStr;
 use crate::init;
 use crate::known_nodes::{self, KnownNode};
 use crate::remote::{Remote, RemoteArgs};
-use crate::root_key::RootKeyArgs;
+use crate::root_key::RootPubkeyArgs;
 use crate::token::{self, TokenArgs};
 
 #[derive(Args, Debug)]
@@ -39,7 +39,7 @@ pub struct JoinArgs {
     #[command(flatten)]
     pub token: TokenArgs,
     #[command(flatten)]
-    pub root_key: RootKeyArgs,
+    pub root_key: RootPubkeyArgs,
     #[command(flatten)]
     pub remote: RemoteArgs,
 }

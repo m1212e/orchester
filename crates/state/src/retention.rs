@@ -109,15 +109,18 @@ fn anchor_of(winners: &[&Candidate]) -> Option<OpHash> {
             // The deployment is gone; nothing older counts any more.
             Operation::Undeploy { .. } => return None,
             Operation::Redeploy { .. } => {}
+            // Always kept anyway.
+            Operation::RegisterKey { .. } => return None,
         }
     }
     None
 }
 
-/// Operations kept whatever their age (D4's `RegisterKey`, `RevokeKey`, …).
+/// Operations kept whatever their age: every `RegisterKey` and `RevokeKey`.
 fn always_kept(operation: &Operation) -> bool {
     match operation {
         Operation::Deploy { .. } | Operation::Undeploy { .. } | Operation::Redeploy { .. } => false,
+        Operation::RegisterKey { .. } => true,
     }
 }
 
@@ -130,7 +133,7 @@ fn object(operation: &Operation) -> crate::fold::ObjectId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fold::tests::{Signer, deploy, redeploy, root, set, undeploy};
+    use crate::fold::tests::{Signer, deploy, redeploy, register_key, root, set, undeploy};
     use crate::{Outcome, fold};
 
     const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -167,10 +170,16 @@ mod tests {
             .map(|seq| signer.sign(redeploy("gone", seq), START + seq))
             .collect();
         let tombstone = signer.sign(undeploy("gone", 7), START + 7);
+        // Every version of a key, however many and however old (D4).
+        let k = Signer::new().key;
+        let keys: Vec<SignedOperation> = (1..=7)
+            .map(|seq| signer.sign(register_key("ci", &k, seq), START + seq))
+            .collect();
         // A year of cluster time later, on another object.
         let later = signer.sign(deploy("other", "x", 1), START + 365 * DAY_MS);
         let mut all: Vec<&SignedOperation> = vec![&first, &tombstone, &later];
         all.extend(redeploys.iter());
+        all.extend(keys.iter());
 
         let kept = retained(&set(&all), &signer.authority());
 
@@ -178,6 +187,7 @@ mod tests {
         // operations never expire.
         let mut expected: Vec<&SignedOperation> = redeploys[1..].iter().collect();
         expected.extend([&tombstone, &later]);
+        expected.extend(keys.iter());
         assert_eq!(kept, hashes(&expected));
         assert!(
             !kept.contains(&first.hash()),

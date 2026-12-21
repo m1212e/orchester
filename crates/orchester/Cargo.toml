@@ -29,6 +29,7 @@ types = { version = "0.1.0", path = "../types" }
 compose = { version = "0.1.0", path = "../compose" }
 state = { path = "../state" }
 postcard = { workspace = true, features = ["alloc"] }
+biscuit-auth = "=7.0.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"

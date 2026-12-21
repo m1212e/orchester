@@ -9,6 +9,8 @@ use crate::{Container, SpacePath};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ObjectKey {
     Deployment(SpacePath),
+    /// A delegated key, by name (D4.2).
+    Key(String),
 }
 
 /// What became of a submitted operation.

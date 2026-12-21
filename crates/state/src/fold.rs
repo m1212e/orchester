@@ -7,7 +7,8 @@ use types::{SpacePath, is_valid_segment};
 use crate::auth::authorize;
 use crate::retention::classify;
 use crate::{
-    Authority, Deployment, OpHash, Operation, Outcome, SignedOperation, Snapshot, Tombstone,
+    Authority, Deployment, KeyInfo, OpHash, Operation, Outcome, SignedOperation, Snapshot,
+    Tombstone,
 };
 
 /// What an operation changes. Objects are folded independently of each
@@ -15,6 +16,7 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ObjectId {
     Deployment(SpacePath),
+    Key(String),
 }
 
 /// The object an operation changes. No `_` arm: a new variant must name its
@@ -24,6 +26,7 @@ pub(crate) fn object_of(operation: &Operation) -> ObjectId {
         Operation::Deploy { root, .. }
         | Operation::Undeploy { root, .. }
         | Operation::Redeploy { root, .. } => ObjectId::Deployment(root.clone()),
+        Operation::RegisterKey { name, .. } => ObjectId::Key(name.clone()),
     }
 }
 
@@ -32,7 +35,8 @@ pub(crate) fn seq_of(operation: &Operation) -> u64 {
     match operation {
         Operation::Deploy { seq, .. }
         | Operation::Undeploy { seq, .. }
-        | Operation::Redeploy { seq, .. } => *seq,
+        | Operation::Redeploy { seq, .. }
+        | Operation::RegisterKey { seq, .. } => *seq,
     }
 }
 
@@ -111,6 +115,33 @@ fn validate(operation: &Operation) -> Result<(), String> {
             Ok(())
         }
         Operation::Undeploy { .. } | Operation::Redeploy { .. } => Ok(()),
+        Operation::RegisterKey {
+            name,
+            key,
+            rights,
+            revocation_id,
+            ..
+        } => {
+            if !is_valid_segment(name) {
+                return Err(format!("key name {name} is not valid"));
+            }
+            if ssh_key::PublicKey::from_openssh(key).is_err() {
+                return Err(format!("key {name} is not an OpenSSH public key"));
+            }
+            if rights.is_empty() {
+                return Err(format!("key {name} has no rights"));
+            }
+            if let Some(right) = rights
+                .iter()
+                .find(|right| !crate::auth::RIGHTS.contains(&right.as_str()))
+            {
+                return Err(format!("unknown right {right}"));
+            }
+            if revocation_id.is_empty() {
+                return Err(format!("key {name} has no revocation id"));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -197,6 +228,7 @@ fn current_version(snapshot: &Snapshot, object: &ObjectId) -> Option<OpHash> {
             .get(root)
             .map(|deployment| deployment.version)
             .or_else(|| snapshot.deleted_deployments.get(root).map(|t| t.version)),
+        ObjectId::Key(name) => snapshot.keys.get(name).map(|key| key.version),
     }
 }
 
@@ -245,6 +277,30 @@ fn apply(snapshot: &mut Snapshot, candidate: &Candidate) -> Outcome {
             snapshot
                 .deleted_deployments
                 .insert(root.clone(), Tombstone { seq, version: hash });
+            Outcome::Applied
+        }
+        Operation::RegisterKey {
+            name,
+            key,
+            rights,
+            spaces,
+            expires_at,
+            revocation_id,
+            ..
+        } => {
+            snapshot.keys.insert(
+                name.clone(),
+                KeyInfo {
+                    version: hash,
+                    seq,
+                    key: key.clone(),
+                    rights: rights.clone(),
+                    spaces: spaces.clone(),
+                    expires_at: *expires_at,
+                    revocation_id: revocation_id.clone(),
+                    revoked: false,
+                },
+            );
             Outcome::Applied
         }
     }
@@ -336,6 +392,18 @@ pub(crate) mod tests {
     pub(crate) fn redeploy(name: &str, seq: u64) -> Operation {
         Operation::Redeploy {
             root: root(name),
+            seq,
+        }
+    }
+
+    pub(crate) fn register_key(name: &str, key: &PrivateKey, seq: u64) -> Operation {
+        Operation::RegisterKey {
+            name: name.to_owned(),
+            key: crate::auth::key_text(key.public_key()),
+            rights: vec!["deploy".to_owned()],
+            spaces: vec![root("my-app")],
+            expires_at: None,
+            revocation_id: vec![seq as u8 + 1; 64],
             seq,
         }
     }
@@ -443,6 +511,31 @@ pub(crate) mod tests {
             }
         );
         assert!(!snapshot.deployments.contains_key(&root("b")));
+    }
+
+    #[test]
+    fn register_key_needs_the_root_key() {
+        use crate::auth::tests::{clock, mint};
+        let root_signer = Signer::new();
+        let k = Signer::new().key;
+        let token = mint(
+            &root_signer.key,
+            &k,
+            "right(\"deploy\");\nall_spaces(true);",
+        );
+        let by_root = root_signer.sign(register_key("ci", &k, 1), 1);
+        let by_k = sign_with(&k, &register_key("other", &k, 1), token, clock(2));
+
+        let snapshot = fold(&set(&[&by_root, &by_k]), &root_signer.authority());
+
+        assert_eq!(snapshot.outcomes[&by_root.hash()], Outcome::Applied);
+        let ci = &snapshot.keys["ci"];
+        assert_eq!((ci.seq, ci.version, ci.revoked), (1, by_root.hash(), false));
+        assert!(matches!(
+            &snapshot.outcomes[&by_k.hash()],
+            Outcome::Invalid { reason } if reason.contains("only the root key")
+        ));
+        assert!(!snapshot.keys.contains_key("other"));
     }
 
     #[test]

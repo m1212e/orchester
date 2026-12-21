@@ -301,7 +301,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Logs { logs_args } => logs::handle(logs_args)?,
         Commands::Pin { command } => pin::handle(command)?,
         Commands::Secrets { command } => secrets::handle(command)?,
-        Commands::Keys { command } => keys::handle(command)?,
+        Commands::Keys { command } => keys::handle(command, &config).await?,
         Commands::Cluster { command } => cluster::handle(command)?,
         Commands::Op { command } => op::handle(command, &config).await?,
     }

@@ -10,7 +10,7 @@ use types::{ObjectKey, OperationStatus, SpacePath};
 
 use crate::known_nodes;
 use crate::remote::{Remote, TargetArgs, on_any_node};
-use crate::root_key::{self, RootKeyArgs};
+use crate::root_key::{self, RootKeyArgs, SigningKey};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -22,6 +22,17 @@ pub async fn submit(
     target: &TargetArgs,
     config: &AppConfig,
     root_key: &RootKeyArgs,
+    object: ObjectKey,
+    build: impl Fn(u64, bool) -> anyhow::Result<Operation>,
+) -> anyhow::Result<(OpHash, OperationStatus)> {
+    submit_as(target, config, &root_key.resolve()?, object, build).await
+}
+
+/// [`submit`] with a key already picked from the agent.
+pub async fn submit_as(
+    target: &TargetArgs,
+    config: &AppConfig,
+    root_key: &SigningKey,
     object: ObjectKey,
     build: impl Fn(u64, bool) -> anyhow::Result<Operation>,
 ) -> anyhow::Result<(OpHash, OperationStatus)> {
@@ -58,8 +69,8 @@ pub async fn submit(
     }
 }
 
-fn sign(root_key: &RootKeyArgs, operation: &Operation) -> anyhow::Result<SignedOperation> {
-    root_key::sign_operation(root_key, operation, Vec::new())
+fn sign(root_key: &SigningKey, operation: &Operation) -> anyhow::Result<SignedOperation> {
+    root_key::sign_operation(root_key, operation)
 }
 
 /// The outcome once the node knows it; an error after the deadline.
@@ -80,7 +91,7 @@ fn settled(
 /// Fails unless the operation on `root` was applied. `refused` names the
 /// change in "The cluster refused the {refused}".
 pub fn expect_applied(
-    root: &SpacePath,
+    root: &dyn std::fmt::Display,
     status: OperationStatus,
     refused: &str,
 ) -> anyhow::Result<()> {

@@ -155,6 +155,22 @@ pub enum Operation {
     Undeploy { root: SpacePath, seq: u64 },
     /// Restarts every container of the deployment `root`.
     Redeploy { root: SpacePath, seq: u64 },
+    /// Records a delegated key and what its token grants (D4.2). Root key
+    /// only.
+    RegisterKey {
+        name: String,
+        /// OpenSSH public key.
+        key: String,
+        rights: Vec<String>,
+        /// The space prefixes it may act in; empty means all spaces
+        /// (`--space '*'`).
+        spaces: Vec<SpacePath>,
+        /// Unix milliseconds.
+        expires_at: Option<u64>,
+        /// The revocation id of the token's root block.
+        revocation_id: Vec<u8>,
+        seq: u64,
+    },
 }
 
 #[cfg(test)]

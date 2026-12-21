@@ -15,6 +15,25 @@ pub struct Snapshot {
     pub outcomes: BTreeMap<OpHash, Outcome>,
     /// How many operations of the set retention drops (D3.7).
     pub pruned: usize,
+    /// The delegated keys, by name (D4.2).
+    pub keys: BTreeMap<String, KeyInfo>,
+}
+
+/// A delegated key as its newest `RegisterKey` records it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeyInfo {
+    /// The operation that last changed it.
+    pub version: OpHash,
+    pub seq: u64,
+    /// OpenSSH public key.
+    pub key: String,
+    pub rights: Vec<String>,
+    /// Empty means all spaces.
+    pub spaces: Vec<SpacePath>,
+    /// Unix milliseconds.
+    pub expires_at: Option<u64>,
+    pub revocation_id: Vec<u8>,
+    pub revoked: bool,
 }
 
 /// A live deployment.

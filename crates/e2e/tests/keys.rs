@@ -1,0 +1,70 @@
+//! End-to-end tests of delegated keys: tokens minted by the root key in the
+//! admin's SSH agent, used by another key in the same agent.
+
+use e2e::Cluster;
+
+/// Adds a second key to the SSH agent on the admin's machine, which is not
+/// the root key of any cluster, and returns the path of its public key.
+fn add_other_key(cluster: &Cluster) -> &'static str {
+    let other = "/root/.ssh/other";
+    for command in [
+        &["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", other][..],
+        &["ssh-add", "-q", other],
+    ] {
+        cluster.exec("admin", command, None).expect_success();
+    }
+    "/root/.ssh/other.pub"
+}
+
+/// Writes `/tmp/<name>/compose.rhai` on the admin's machine.
+fn write_app(cluster: &Cluster, name: &str) {
+    cluster
+        .exec(
+            "admin",
+            &[
+                "sh",
+                "-c",
+                &format!("mkdir -p /tmp/{name} && cat > /tmp/{name}/compose.rhai"),
+            ],
+            Some("let web = container(#{ image: \"nginx:1\" });\n"),
+        )
+        .expect_success();
+}
+
+const TOKEN: &str = "/root/ci.biscuit";
+
+/// `keys add ci` for the other key with the given rights and spaces.
+fn add_ci_key(cluster: &Cluster, other: &str, allow: &str, space: &str) -> String {
+    cluster
+        .admin(&[
+            "keys", "add", "ci", "--pubkey", other, "--allow", allow, "--space", space, "--out",
+            TOKEN,
+        ])
+        .expect_success()
+}
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn a_delegated_key_deploys_within_its_space_only() {
+    let cluster = Cluster::start("keys-deploy", 1);
+    cluster.init();
+    let other = add_other_key(&cluster);
+
+    let added = add_ci_key(&cluster, other, "deploy", "my-app");
+    assert!(
+        added.contains(&format!("Added key ci; its token is in {TOKEN}")),
+        "{added}"
+    );
+
+    write_app(&cluster, "my-app");
+    write_app(&cluster, "other");
+    let deployed = cluster
+        .admin(&["deploy", "/tmp/my-app", "--pubkey", other, "--token", TOKEN])
+        .expect_success();
+    assert!(deployed.contains("Deployed my-app"), "{deployed}");
+
+    let refused = cluster
+        .admin(&["deploy", "/tmp/other", "--pubkey", other, "--token", TOKEN])
+        .expect_failure();
+    assert!(refused.contains("does not allow"), "{refused}");
+}

@@ -93,6 +93,10 @@ impl Cluster for Node {
                     (0, false)
                 }
             }
+            ObjectKey::Key(name) => match snapshot.keys.get(name) {
+                Some(key) => (key.seq, !key.revoked),
+                None => (0, false),
+            },
         }
     }
 
@@ -430,7 +434,7 @@ mod tests {
         fn object_version(&self, object: &ObjectKey) -> (u64, bool) {
             match object {
                 ObjectKey::Deployment(root) if root.as_str() == "my-app" => (3, true),
-                ObjectKey::Deployment(_) => (0, false),
+                ObjectKey::Deployment(_) | ObjectKey::Key(_) => (0, false),
             }
         }
 

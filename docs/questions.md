@@ -61,3 +61,9 @@ Format:
 - Options: (a) keep the default fact, iteration and step limits (deterministic) and raise `max_time` to 1 s, as a guard that should never fire; (b) the plain defaults. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q28 — D4.2 — `keys add` flags: `--pubkey` twice, required flags, and the root key
+- Context: D4.2 gives `keys add` its own `--pubkey` (the key to add) plus `RootKeyArgs`, whose flag is also `--pubkey` (clap refuses two). The default of `--pubkey` is "the agent's single key that is not the root key", but the CLI does not know the root key (the cluster file records none). `--allow` and `--space` are "required", but `main.rs`'s `parses_the_commands_that_are_not_implemented_yet` (outside `done_when`) parses `keys add ci`. Adding `--token` to `RootKeyArgs` would also give `join` a `--token` flag, which `join_takes_no_token_on_the_command_line` forbids.
+- Options: (a) `keys add` takes `--root-pubkey <file>` for the root key (default: the one agent key that is not `--pubkey`); `--allow`/`--space` are checked when the command runs ("Pass --allow: …"); `join`, `token generate` and `node remove` keep a root-only `--pubkey` (`RootPubkeyArgs`) until D4.8 gives them delegated signing; (b) change the tests. I'd pick (a): no test changes and the flags of the spec otherwise.
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

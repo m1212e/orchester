@@ -98,13 +98,15 @@ pub(crate) fn parse_status(line: &str) -> anyhow::Result<OperationStatus> {
 pub(crate) fn format_object(object: &ObjectKey) -> String {
     match object {
         ObjectKey::Deployment(root) => format!("deployment:{root}"),
+        ObjectKey::Key(name) => format!("key:{name}"),
     }
 }
 
 pub(crate) fn parse_object(text: &str) -> anyhow::Result<ObjectKey> {
     match text.split_once(':') {
         Some(("deployment", root)) => Ok(ObjectKey::Deployment(root.parse()?)),
-        _ => anyhow::bail!("Not an object: `{text}`. Expected deployment:<root>."),
+        Some(("key", name)) if types::is_valid_segment(name) => Ok(ObjectKey::Key(name.to_owned())),
+        _ => anyhow::bail!("Not an object: `{text}`. Expected deployment:<root> or key:<name>."),
     }
 }
 
