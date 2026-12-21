@@ -38,6 +38,9 @@ pub enum ControlRequest {
     /// Asks for the applied operations signed with the token of the
     /// delegated key `name` (D4.4).
     KeptOperations { name: String },
+    /// Stores a root key rotation (a postcard `RootRotation`) and follows it
+    /// (D4.6).
+    RotateRoot { rotation: Vec<u8> },
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -77,5 +80,8 @@ pub enum ControlResponse {
     },
     KeptOperations {
         hashes: Vec<[u8; 32]>,
+    },
+    RootRotated {
+        sequence: u64,
     },
 }

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use types::{SpacePath, is_valid_segment};
 
-use crate::auth::authorize;
+use crate::auth::{authorize, retired_refusal};
 use crate::retention::classify;
 use crate::{
     Authority, Deployment, KeyInfo, OpHash, Operation, Outcome, SignedOperation, Snapshot,
@@ -75,6 +75,7 @@ pub(crate) fn check<'a>(
         return Err("stored under another hash".to_owned());
     }
     let (signer, operation) = signed.verify().map_err(|e| format!("{e:#}"))?;
+    retired_refusal(&signer, &signed.token, key, authority)?;
     authorize(&signer, &signed.token, &operation, signed.clock, authority)?;
     if revocations.revokes(key, &signed.token, authority) {
         return Err("signed with a revoked key".to_owned());
@@ -195,7 +196,13 @@ impl Revocations {
             else {
                 continue;
             };
-            if signer.key_data() != authority.root_key.key_data() {
+            // The current root key, or a retired one whose rotation keeps
+            // this revocation.
+            let current = signer.key_data() == authority.root_key.key_data();
+            let kept = authority.retired.iter().any(|(retired, keep)| {
+                retired.key_data() == signer.key_data() && keep.contains(key)
+            });
+            if !current && !kept {
                 continue;
             }
             for id in revocation_ids {
@@ -425,9 +432,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn authority(&self) -> Authority {
-            Authority {
-                root_key: self.key.public_key().clone(),
-            }
+            Authority::of(self.key.public_key().clone())
         }
 
         pub(crate) fn sign(&self, operation: Operation, wall_ms: u64) -> SignedOperation {
@@ -742,6 +747,49 @@ pub(crate) mod tests {
         ));
         assert!(early.keys["ci"].revoked && late.keys["ci"].revoked);
         assert_eq!(image(&early, "my-app").as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn operations_of_a_retired_root_key_count_only_if_kept() {
+        use crate::auth::tests::{clock, mint};
+        let old = Signer::new();
+        let new = Signer::new();
+        let kept = old.sign(deploy("kept", "a", 1), 1);
+        let dropped = old.sign(deploy("dropped", "b", 1), 2);
+        let after = old.sign(deploy("after", "c", 1), 100);
+        let by_new = new.sign(deploy("new", "d", 1), 101);
+        // A token the old root key minted, used after the rotation.
+        let k = Signer::new().key;
+        let token = mint(
+            &old.key,
+            &k,
+            "right(\"deploy\");\nspace_prefix(\"my-app\");",
+        );
+        let delegated = sign_with(&k, &deploy("my-app", "e", 1), token, clock(102));
+        let authority = Authority {
+            root_key: new.key.public_key().clone(),
+            retired: vec![(
+                old.key.public_key().clone(),
+                std::collections::BTreeSet::from([kept.hash()]),
+            )],
+        };
+
+        let ops = set(&[&kept, &dropped, &after, &by_new, &delegated]);
+        let snapshot = fold(&ops, &authority);
+
+        let retired = Outcome::Invalid {
+            reason: "signed with a retired root key".to_owned(),
+        };
+        assert_eq!(snapshot.outcomes[&kept.hash()], Outcome::Applied);
+        assert_eq!(snapshot.outcomes[&by_new.hash()], Outcome::Applied);
+        for op in [&dropped, &after, &delegated] {
+            assert_eq!(snapshot.outcomes[&op.hash()], retired);
+        }
+        let live: Vec<&str> = snapshot.deployments.keys().map(SpacePath::as_str).collect();
+        assert_eq!(live, ["kept", "new"]);
+        // Without the rotation, every one of them counts.
+        let before = fold(&ops, &old.authority());
+        assert_eq!(before.outcomes[&dropped.hash()], Outcome::Applied);
     }
 
     #[test]

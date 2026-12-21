@@ -213,3 +213,12 @@ delete earlier entries. Format:
 - Verified: `scripts/done-when D4.5` passes.
 - Ruling: from each key, the valid rotation with the *lowest* sequence above the last one counts, ties broken by the smaller encoding (docs/questions.md Q30) — with "highest", a retired key could take the cluster back, and the spec's own test for that case would fail — a legitimate second rotation must be signed by the then current key, which it is anyway.
 - Ruling: `RootChain` also records the last sequence followed — D4.7 needs the next sequence — none.
+
+## 2026-12-21 14:35 UTC — D4.6 — done
+- `NodeRegistry` keeps the original root key and a cached `RootChain` (`Arc<RwLock<_>>`), computed at `open` and refreshed by `refresh_chain` (after `add_rotation`, and by a new `watch_rotations` task on `rotation_events`, which also refolds the state). `root_key()` is the current key; `root_chain()`. Membership: founder, listed in the newest rotation, or a join token of the current key. `admit` and `verify_removal` (new removals) use the current key; `verify_stored_removal` (stored removals, `RemovalNotices`, `remove`) accepts any key of the chain.
+- `state::Authority { root_key, retired: Vec<(PublicKey, BTreeSet<OpHash>)> }` (`Authority::of`); `auth::retired_refusal`: an operation of a retired root key, or with a token a retired key minted, is `Invalid("signed with a retired root key")` unless kept, so retention never counts it. A retired key's kept `RevokeKey` still revokes. `ClusterState` builds its authority from the registry at every fold (`refold`).
+- `ControlRequest::RotateRoot { rotation }` / `ControlResponse::RootRotated { sequence }` appended; `control::rotate_root`; the node refuses a rotation not signed by the current key or whose sequence is not above the last one.
+- Tests: the four named tests (new `crates/testkit/tests/rotation.rs`), red first (rotations not followed, retired keys not refused), plus `node_registry::tests::stored_rotations_are_read_back`.
+- Verified: `scripts/done-when D4.6` passes.
+- Ruling: the retired-key check runs before the authorizer, the revocation check after it — the hash is needed for the keep list, and a kept operation must still be authorized — none.
+- Ruling: `remove` (recording a removal) accepts a removal of any root key of the chain, while `verify_removal`, which the control socket's `RemoveNode` runs first, accepts only the current key — "removals count if signed by the current key or any retired key", but D4.7 expects a new removal by the old key to fail — none.

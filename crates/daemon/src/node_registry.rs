@@ -10,14 +10,14 @@ use n0_future::{Stream, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use crate::cluster_id::ClusterId;
 use crate::gate::Members;
 use crate::join::JoinToken;
 use crate::removal::NodeRemoval;
-use crate::rotation::RootRotation;
+use crate::rotation::{RootChain, RootRotation, current_root};
 use types::NodeRegistryEntry;
 
 /// The addresses each node reports for itself, written under the node's own
@@ -30,7 +30,6 @@ const REMOVED_PREFIX: &[u8] = b"removed-nodes/";
 
 /// Root key rotations, under `root-rotations/<sequence>` (D4.5). Any member
 /// writes them; each counts on its two signatures.
-#[allow(dead_code)]
 const ROTATIONS_PREFIX: &[u8] = b"root-rotations/";
 
 /// The ticket of the state document, written by the founder (D3.3).
@@ -52,7 +51,11 @@ pub struct NodeRegistry {
     blobs: BlobsStore,
     doc: Doc,
     author: AuthorId,
-    root_key: ssh_key::PublicKey,
+    /// The root key the node was set up with, kept in `redb`.
+    original_root: ssh_key::PublicKey,
+    /// The root keys after the stored rotations (D4.6), refreshed when a
+    /// rotation arrives.
+    chain: Arc<RwLock<RootChain>>,
     cluster_id: ClusterId,
     /// The nodes that let this node join. They count as members until the
     /// first sync brought the registry, which then lists them.
@@ -118,10 +121,12 @@ impl NodeRegistry {
             blobs: blobs.clone(),
             doc,
             author: author.id(),
-            root_key,
+            chain: Arc::new(RwLock::new(current_root(&root_key, cluster_id, &[]))),
+            original_root: root_key,
             cluster_id,
             bootstrap: Arc::new(Mutex::new(bootstrap)),
         };
+        registry.refresh_chain().await?;
         Ok((registry, first_sync))
     }
 
@@ -187,8 +192,38 @@ impl NodeRegistry {
         &self.blobs
     }
 
-    pub(crate) fn root_key(&self) -> &ssh_key::PublicKey {
-        &self.root_key
+    /// The current root key.
+    pub(crate) fn root_key(&self) -> ssh_key::PublicKey {
+        self.root_chain().current
+    }
+
+    /// The current root key and the retired ones.
+    pub(crate) fn root_chain(&self) -> RootChain {
+        self.chain
+            .read()
+            .expect("chain lock is not poisoned")
+            .clone()
+    }
+
+    /// Follows the stored rotations from the original root key again.
+    /// Returns whether the current root key changed.
+    pub(crate) async fn refresh_chain(&self) -> anyhow::Result<bool> {
+        let chain = current_root(
+            &self.original_root,
+            self.cluster_id,
+            &self.rotations().await?,
+        );
+        let mut held = self.chain.write().expect("chain lock is not poisoned");
+        let changed = held.current != chain.current;
+        if changed {
+            tracing::info!(
+                root_key = %chain.current.fingerprint(ssh_key::HashAlg::Sha256),
+                sequence = chain.sequence,
+                "following a root key rotation"
+            );
+        }
+        *held = chain;
+        Ok(changed)
     }
 
     /// This node's id: its docs author is its node key.
@@ -242,8 +277,6 @@ impl NodeRegistry {
         Ok(())
     }
 
-    // Used from D4.6 on, when nodes follow the rotations.
-    #[allow(dead_code)]
     /// Every root rotation stored in the registry, by any author, valid or
     /// not: [`crate::rotation::current_root`] checks them.
     pub(crate) async fn rotations(&self) -> anyhow::Result<Vec<RootRotation>> {
@@ -266,16 +299,53 @@ impl NodeRegistry {
         Ok(rotations)
     }
 
-    #[allow(dead_code)]
-    /// Stores a root rotation for the whole cluster.
-    pub(crate) async fn add_rotation(&self, rotation: &RootRotation) -> anyhow::Result<()> {
-        let sequence = rotation.by_old.unverified_claims()?.sequence;
+    /// Stores a root rotation for the whole cluster, if the current root key
+    /// signed it and its sequence is new, and follows it. Returns its
+    /// sequence.
+    pub(crate) async fn add_rotation(&self, rotation: &RootRotation) -> anyhow::Result<u64> {
+        let chain = self.root_chain();
+        let claims = rotation.verify(&chain.current, self.cluster_id)?;
+        if claims.sequence <= chain.sequence {
+            anyhow::bail!(
+                "The rotation's sequence {} is not above the last one, {}",
+                claims.sequence,
+                chain.sequence
+            );
+        }
         let mut key = ROTATIONS_PREFIX.to_vec();
-        key.extend_from_slice(sequence.to_string().as_bytes());
+        key.extend_from_slice(claims.sequence.to_string().as_bytes());
         self.doc
             .set_bytes(self.author, key, rotation.to_bytes()?)
             .await?;
-        Ok(())
+        self.refresh_chain().await?;
+        Ok(claims.sequence)
+    }
+
+    /// Announces each root rotation that arrives, once its content is here.
+    pub(crate) async fn rotation_events(&self) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
+        let events = self.doc.subscribe().await?;
+        let mut pending = HashSet::new();
+        Ok(events.filter_map(move |event| {
+            let (entry, ready) = match event.ok()? {
+                LiveEvent::InsertLocal { entry } => (entry, true),
+                LiveEvent::InsertRemote {
+                    entry,
+                    content_status,
+                    ..
+                } => (entry, content_status == ContentStatus::Complete),
+                LiveEvent::ContentReady { hash } => return pending.remove(&hash).then_some(()),
+                _ => return None,
+            };
+            if !entry.key().starts_with(ROTATIONS_PREFIX) {
+                return None;
+            }
+            if ready {
+                Some(())
+            } else {
+                pending.insert(entry.content_hash());
+                None
+            }
+        }))
     }
 
     /// Records the addresses and capabilities a node reports for itself.
@@ -299,7 +369,7 @@ impl NodeRegistry {
 
     /// Makes a node a member, if its join token lets it join now.
     pub async fn admit(&self, node_id: PublicKey, token: &JoinToken) -> anyhow::Result<()> {
-        token.verify_join(&self.root_key, self.cluster_id, node_id)?;
+        token.verify_join(&self.root_key(), self.cluster_id, node_id)?;
         if self.is_removed(node_id).await? {
             anyhow::bail!(
                 "This node was removed from the cluster. Set it up again so it gets a new node id."
@@ -316,15 +386,30 @@ impl NodeRegistry {
         Ok(())
     }
 
-    /// Checks that the root key signed a removal for this cluster and returns
-    /// the node it removes.
+    /// Checks that the current root key signed a removal for this cluster
+    /// and returns the node it removes: what a new removal needs.
     pub fn verify_removal(&self, removal: &NodeRemoval) -> anyhow::Result<PublicKey> {
-        removal.verify_for(&self.root_key, self.cluster_id)
+        removal.verify_for(&self.root_key(), self.cluster_id)
     }
 
-    /// Removes a node from the cluster. Returns false if it is not a member.
+    /// Checks that the current root key or a retired one signed a removal
+    /// for this cluster: a removal is forever, so one signed before a
+    /// rotation still counts.
+    pub(crate) fn verify_stored_removal(&self, removal: &NodeRemoval) -> anyhow::Result<PublicKey> {
+        let chain = self.root_chain();
+        let mut error = None;
+        for key in chain.all_keys() {
+            match removal.verify_for(&key, self.cluster_id) {
+                Ok(node_id) => return Ok(node_id),
+                Err(e) => error = error.or(Some(e)),
+            }
+        }
+        Err(error.expect("the chain holds the current key"))
+    }
+
+    /// Records a node's removal. Returns false if it is not a member.
     pub async fn remove(&self, removal: &NodeRemoval) -> anyhow::Result<bool> {
-        let node_id = self.verify_removal(removal)?;
+        let node_id = self.verify_stored_removal(removal)?;
         if !self.is_member(node_id).await? {
             return Ok(false);
         }
@@ -348,7 +433,7 @@ impl NodeRegistry {
     pub async fn removal_of(&self, node_id: PublicKey) -> anyhow::Result<Option<NodeRemoval>> {
         self.find_valid(REMOVED_PREFIX, node_id, |bytes| {
             let removal = NodeRemoval::from_bytes(bytes)?;
-            let removed = self.verify_removal(&removal)?;
+            let removed = self.verify_stored_removal(&removal)?;
             anyhow::ensure!(removed == node_id, "the removal is for another node");
             Ok(removal)
         })
@@ -500,7 +585,8 @@ impl Members for NodeRegistry {
 
 impl NodeRegistry {
     /// Whether the registry shows the node as a member: it founded the
-    /// cluster or its join token is in the registry, and it was not removed.
+    /// cluster, the newest root rotation lists it, or its join token signed
+    /// by the current root key is in the registry; and it was not removed.
     /// Unlike [`Members::is_member`], the peer a new node joined through
     /// does not count before the first sync.
     async fn is_recorded_member(&self, node_id: PublicKey) -> anyhow::Result<bool> {
@@ -510,11 +596,18 @@ impl NodeRegistry {
         if self.cluster_id.is_founder(node_id) {
             return Ok(true);
         }
+        let chain = self.root_chain();
+        if chain
+            .members()
+            .is_some_and(|members| members.contains(node_id.as_bytes()))
+        {
+            return Ok(true);
+        }
 
         let token = self
             .find_valid(MEMBERS_PREFIX, node_id, |bytes| {
                 JoinToken::from_bytes(bytes)?.verify_member(
-                    &self.root_key,
+                    &chain.current,
                     self.cluster_id,
                     node_id,
                 )
@@ -620,17 +713,107 @@ mod tests {
         );
     }
 
+    /// A rotation from `old` to `new` listing `members`.
+    fn rotate(
+        old: &PrivateKey,
+        new: &PrivateKey,
+        cluster_id: ClusterId,
+        sequence: u64,
+        members: &[PublicKey],
+    ) -> RootRotation {
+        let claims = crate::rotation::RootRotationClaims {
+            cluster_id,
+            sequence,
+            new_key: new.public_key().to_openssh().unwrap(),
+            members: members.iter().map(|id| *id.as_bytes()).collect(),
+            keep: vec![],
+        };
+        crate::rotation::tests::rotation(old, new, &claims)
+    }
+
+    #[tokio::test]
+    async fn after_a_rotation_listed_nodes_stay_members_and_old_tokens_do_not_count() {
+        let old = root_key();
+        let new = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&old);
+        let registry = node.registry().await;
+        let m = stranger();
+        let s = stranger();
+        registry
+            .admit(m, &token(&old, cluster_id, m))
+            .await
+            .unwrap();
+        registry
+            .admit(s, &token(&old, cluster_id, s))
+            .await
+            .unwrap();
+        assert!(registry.is_member(s).await.unwrap());
+
+        let sequence = registry
+            .add_rotation(&rotate(&old, &new, cluster_id, 1, &[node.id(), m]))
+            .await
+            .unwrap();
+
+        assert_eq!(sequence, 1);
+        assert_eq!(registry.root_key().key_data(), new.public_key().key_data());
+        assert!(registry.is_member(node.id()).await.unwrap());
+        assert!(registry.is_member(m).await.unwrap());
+        assert!(!registry.is_member(s).await.unwrap());
+        // A node that opens the registry again follows the stored rotation.
+        let reopened = node.registry().await;
+        assert!(!reopened.is_member(s).await.unwrap());
+        assert!(reopened.is_member(m).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn admit_refuses_a_token_of_the_retired_key() {
+        let old = root_key();
+        let new = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&old);
+        let registry = node.registry().await;
+        registry
+            .add_rotation(&rotate(&old, &new, cluster_id, 1, &[node.id()]))
+            .await
+            .unwrap();
+        let joining = stranger();
+
+        assert!(
+            registry
+                .admit(joining, &token(&old, cluster_id, joining))
+                .await
+                .is_err()
+        );
+        assert!(!registry.is_member(joining).await.unwrap());
+        registry
+            .admit(joining, &token(&new, cluster_id, joining))
+            .await
+            .unwrap();
+        assert!(registry.is_member(joining).await.unwrap());
+        // A removal signed before the rotation still counts; a new one by
+        // the retired key is refused.
+        let gone = stranger();
+        registry
+            .admit(gone, &token(&new, cluster_id, gone))
+            .await
+            .unwrap();
+        let old_removal = removal(&old, cluster_id, gone);
+        assert!(registry.verify_removal(&old_removal).is_err());
+        assert!(registry.remove(&old_removal).await.unwrap());
+        assert!(registry.is_removed(gone).await.unwrap());
+    }
+
     #[tokio::test]
     async fn stored_rotations_are_read_back() {
-        use crate::rotation::tests::{claims, rotation};
         let node = test_node().await;
         let original = root_key();
-        node.found(&original);
+        let cluster_id = node.found(&original);
         let registry = node.registry().await;
         let k2 = root_key();
-        let rotated = rotation(&original, &k2, &claims(1, &k2, vec![], vec![]));
+        let rotated = rotate(&original, &k2, cluster_id, 1, &[]);
 
-        registry.add_rotation(&rotated).await.unwrap();
+        assert_eq!(registry.add_rotation(&rotated).await.unwrap(), 1);
 
         assert_eq!(registry.rotations().await.unwrap(), vec![rotated]);
     }

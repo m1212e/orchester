@@ -19,6 +19,7 @@ use crate::cluster_id::ClusterId;
 use crate::node::Node;
 use crate::node_info::NodeInfo;
 use crate::removal::NodeRemoval;
+use crate::rotation::RootRotation;
 
 /// A deploy carries every container spec, so requests may be large; anything
 /// larger than an operation may be is not from our CLI.
@@ -54,6 +55,12 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     fn keys(&self) -> Vec<KeyEntry>;
     /// The applied operations signed with the token of the key `name`.
     fn kept_operations(&self, name: &str) -> anyhow::Result<Vec<OpHash>>;
+    /// Stores a root rotation signed by the current root key and follows
+    /// it; returns its sequence.
+    fn rotate_root(
+        &self,
+        rotation: &RootRotation,
+    ) -> impl Future<Output = anyhow::Result<u64>> + Send;
 }
 
 impl Cluster for Node {
@@ -138,6 +145,12 @@ impl Cluster for Node {
 
     fn kept_operations(&self, name: &str) -> anyhow::Result<Vec<OpHash>> {
         self.state.kept_operations(name)
+    }
+
+    async fn rotate_root(&self, rotation: &RootRotation) -> anyhow::Result<u64> {
+        let sequence = self.registry.add_rotation(rotation).await?;
+        self.state.refold();
+        Ok(sequence)
     }
 }
 
@@ -274,6 +287,18 @@ async fn serve(
                 message: e.to_string(),
             },
         },
+        ControlRequest::RotateRoot { rotation } => {
+            let rotated = match RootRotation::from_bytes(&rotation) {
+                Ok(rotation) => cluster.rotate_root(&rotation).await,
+                Err(e) => Err(e),
+            };
+            match rotated {
+                Ok(sequence) => ControlResponse::RootRotated { sequence },
+                Err(e) => ControlResponse::Error {
+                    message: format!("{e:#}"),
+                },
+            }
+        }
     };
 
     stream.write_all(&postcard::to_stdvec(&response)?).await?;
@@ -399,6 +424,18 @@ pub async fn kept_operations(path: &Path, name: &str) -> anyhow::Result<Vec<OpHa
     }
 }
 
+/// Hands a root rotation to the daemon listening on `path`, which stores it
+/// if the current root key signed it; returns its sequence.
+pub async fn rotate_root(path: &Path, rotation: &RootRotation) -> anyhow::Result<u64> {
+    let request_ = ControlRequest::RotateRoot {
+        rotation: rotation.to_bytes()?,
+    };
+    match request(path, &request_).await? {
+        ControlResponse::RootRotated { sequence } => Ok(sequence),
+        response => unexpected(response),
+    }
+}
+
 fn unexpected<T>(response: ControlResponse) -> anyhow::Result<T> {
     match response {
         ControlResponse::Error { message } => Err(anyhow::anyhow!(message)),
@@ -517,6 +554,13 @@ mod tests {
 
         fn kept_operations(&self, _name: &str) -> anyhow::Result<Vec<OpHash>> {
             Ok(Vec::new())
+        }
+
+        async fn rotate_root(
+            &self,
+            _rotation: &crate::rotation::RootRotation,
+        ) -> anyhow::Result<u64> {
+            anyhow::bail!("not in this test")
         }
     }
 

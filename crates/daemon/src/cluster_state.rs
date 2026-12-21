@@ -38,7 +38,6 @@ pub(crate) struct ClusterState {
 #[derive(Debug)]
 struct Inner {
     registry: NodeRegistry,
-    authority: Authority,
     /// The state document, once this node has it.
     doc: OnceLock<Doc>,
     snapshot: watch::Sender<Arc<Snapshot>>,
@@ -59,9 +58,6 @@ impl ClusterState {
         Self {
             inner: Arc::new(Inner {
                 registry: registry.clone(),
-                authority: Authority {
-                    root_key: registry.root_key().clone(),
-                },
                 doc: OnceLock::new(),
                 snapshot,
                 ops: Mutex::new(BTreeMap::new()),
@@ -239,7 +235,7 @@ impl ClusterState {
     async fn prune(&self, doc: &Doc) -> anyhow::Result<()> {
         let dropped: Vec<OpHash> = {
             let ops = self.inner.ops.lock().expect("ops lock is not poisoned");
-            let retained = state::retained(&ops, &self.inner.authority);
+            let retained = state::retained(&ops, &self.authority());
             let mine = self.inner.mine.lock().expect("mine lock is not poisoned");
             mine.iter()
                 .filter(|hash| !retained.contains(hash))
@@ -278,7 +274,7 @@ impl ClusterState {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        if state::auth::token_expired_at(operation, &self.inner.authority, now_ms) {
+        if state::auth::token_expired_at(operation, &self.authority(), now_ms) {
             anyhow::bail!("The delegation token has expired");
         }
         let bytes = operation.to_bytes();
@@ -325,7 +321,7 @@ impl ClusterState {
             .filter(|(hash, _)| snapshot.outcomes.get(hash) == Some(&Outcome::Applied))
             .filter(|(_, op)| {
                 !op.token.is_empty()
-                    && state::auth::revocation_ids(&op.token, &self.inner.authority)
+                    && state::auth::revocation_ids(&op.token, &self.authority())
                         .contains(&key.revocation_id)
             })
             .map(|(hash, _)| *hash)
@@ -338,6 +334,25 @@ impl ClusterState {
         self.inner.snapshot.subscribe()
     }
 
+    /// What the fold trusts: the registry's current root key and the
+    /// retired ones with their keep lists (D4.6).
+    fn authority(&self) -> Authority {
+        let chain = self.inner.registry.root_chain();
+        Authority {
+            root_key: chain.current,
+            retired: chain
+                .retired
+                .into_iter()
+                .map(|(key, keep, _)| (key, keep))
+                .collect(),
+        }
+    }
+
+    /// Folds again, after the root key changed.
+    pub(crate) fn refold(&self) {
+        self.fold();
+    }
+
     fn author(&self) -> anyhow::Result<AuthorId> {
         Ok(author_of(self.inner.registry.own_id()?))
     }
@@ -346,7 +361,7 @@ impl ClusterState {
     fn fold(&self) {
         let snapshot = {
             let ops = self.inner.ops.lock().expect("ops lock is not poisoned");
-            state::fold(&ops, &self.inner.authority)
+            state::fold(&ops, &self.authority())
         };
         self.report(&snapshot);
         self.inner.snapshot.send_replace(Arc::new(snapshot));

@@ -11,12 +11,38 @@ use ssh_key::public::KeyData;
 use std::time::Duration;
 use types::SpacePath;
 
-use crate::{Hlc, Operation, SignedOperation};
+use crate::{Hlc, OpHash, Operation, SignedOperation};
+use std::collections::BTreeSet;
 
-/// What a node trusts when it folds operations.
+/// What a node trusts when it folds operations: the current root key, and
+/// the root keys rotations retired, each with the operations it signed that
+/// stay valid (D4.6).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Authority {
     pub root_key: PublicKey,
+    pub retired: Vec<(PublicKey, BTreeSet<OpHash>)>,
+}
+
+impl Authority {
+    /// Only `root_key`, no rotation.
+    pub fn of(root_key: PublicKey) -> Self {
+        Self {
+            root_key,
+            retired: Vec::new(),
+        }
+    }
+
+    /// The keep list of `key` if it is a retired root key (and not the
+    /// current one).
+    fn retired_keep(&self, key: &PublicKey) -> Option<&BTreeSet<OpHash>> {
+        if key.key_data() == self.root_key.key_data() {
+            return None;
+        }
+        self.retired
+            .iter()
+            .find(|(retired, _)| retired.key_data() == key.key_data())
+            .map(|(_, keep)| keep)
+    }
 }
 
 /// The rights a delegation token can grant (Q7).
@@ -126,7 +152,11 @@ pub(crate) fn authorize(
     authority: &Authority,
 ) -> Result<(), String> {
     if token.is_empty() {
-        return if signer.key_data() == authority.root_key.key_data() {
+        // A retired root key's operations count only if kept: see
+        // [`retired_refusal`].
+        return if signer.key_data() == authority.root_key.key_data()
+            || authority.retired_keep(signer).is_some()
+        {
             Ok(())
         } else {
             Err("not signed by the root key".to_owned())
@@ -135,7 +165,7 @@ pub(crate) fn authorize(
     if right_of(operation).is_none() {
         return Err("only the root key may make this change".to_owned());
     }
-    let biscuit = parse(token, authority)?;
+    let (biscuit, _) = parse(token, authority)?;
     let failed = run(&biscuit, signer, operation, clock.wall_ms / 1000)?;
     match failed.first() {
         None => Ok(()),
@@ -143,10 +173,46 @@ pub(crate) fn authorize(
     }
 }
 
-fn parse(token: &[u8], authority: &Authority) -> Result<Biscuit, String> {
+/// The token, verified with the current root key or a retired one, and the
+/// retired key's keep list if a retired key minted it.
+fn parse<'a>(
+    token: &[u8],
+    authority: &'a Authority,
+) -> Result<(Biscuit, Option<&'a BTreeSet<OpHash>>), String> {
     const NOT_ROOT: &str = "the delegation token is not signed by the root key";
-    let root = biscuit_root_key(&authority.root_key).ok_or(NOT_ROOT)?;
-    Biscuit::from(token, root).map_err(|_| NOT_ROOT.to_owned())
+    let roots = std::iter::once((&authority.root_key, None)).chain(
+        authority
+            .retired
+            .iter()
+            .map(|(key, keep)| (key, Some(keep))),
+    );
+    for (key, keep) in roots {
+        if let Some(root) = biscuit_root_key(key)
+            && let Ok(biscuit) = Biscuit::from(token, root)
+        {
+            return Ok((biscuit, keep));
+        }
+    }
+    Err(NOT_ROOT.to_owned())
+}
+
+/// Refuses an operation of a retired root key, or with a token a retired
+/// root key minted, unless that key's rotation keeps it (D4.6).
+pub(crate) fn retired_refusal(
+    signer: &PublicKey,
+    token: &[u8],
+    hash: &OpHash,
+    authority: &Authority,
+) -> Result<(), String> {
+    let keep = if token.is_empty() {
+        authority.retired_keep(signer)
+    } else {
+        parse(token, authority).ok().and_then(|(_, keep)| keep)
+    };
+    match keep {
+        Some(keep) if !keep.contains(hash) => Err("signed with a retired root key".to_owned()),
+        _ => Ok(()),
+    }
 }
 
 /// Runs the authorizer once per touched space (once without a `space` fact
@@ -239,7 +305,7 @@ fn rule_of(check: &FailedCheck) -> String {
 /// if it does not verify.
 pub fn revocation_ids(token: &[u8], authority: &Authority) -> Vec<Vec<u8>> {
     parse(token, authority)
-        .map(|biscuit| biscuit.revocation_identifiers())
+        .map(|(biscuit, _)| biscuit.revocation_identifiers())
         .unwrap_or_default()
 }
 
@@ -254,7 +320,7 @@ pub fn token_expired_at(operation: &SignedOperation, root: &Authority, now_ms: u
     let Ok((signer, payload)) = operation.verify() else {
         return false;
     };
-    let Ok(biscuit) = parse(&operation.token, root) else {
+    let Ok((biscuit, _)) = parse(&operation.token, root) else {
         return false;
     };
     match run(&biscuit, &signer, &payload, now_ms / 1000) {

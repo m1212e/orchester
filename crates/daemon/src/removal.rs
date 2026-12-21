@@ -87,7 +87,12 @@ impl RemovalNotices {
     async fn receive(&self, connection: &Connection) -> anyhow::Result<NodeRemoval> {
         let mut recv = connection.accept_uni().await?;
         let removal = NodeRemoval::from_bytes(&recv.read_to_end(MAX_REMOVAL_BYTES).await?)?;
-        let removed = removal.verify_for(&self.root_key, self.cluster_id)?;
+        // The registry knows the root keys after rotations: a removal
+        // signed by a retired root key still counts.
+        let removed = match &self.registry {
+            Some(registry) => registry.verify_stored_removal(&removal)?,
+            None => removal.verify_for(&self.root_key, self.cluster_id)?,
+        };
         anyhow::ensure!(removed == self.own_id, "the removal is for another node");
         Ok(removal)
     }

@@ -128,6 +128,7 @@ pub async fn run_until(
         state: ClusterState::new(&node_registry),
     };
 
+    tokio::spawn(watch_rotations(node_registry.clone(), node.state.clone()));
     let removed = Arc::new(Notify::new());
     tokio::spawn(watch_removals(
         node_registry.clone(),
@@ -214,6 +215,26 @@ pub async fn run_until(
 
 const REMOVED: &str =
     "This node was removed from the cluster. Set it up again to rejoin it with a new node id.";
+
+/// Follows the root key rotations that arrive (D4.6): the registry checks
+/// members and removals with the new key, and the cluster state is folded
+/// again with it.
+async fn watch_rotations(registry: NodeRegistry, state: ClusterState) {
+    let mut events = match registry.rotation_events().await {
+        Ok(events) => std::pin::pin!(events),
+        Err(e) => {
+            tracing::error!(error = %e, "cannot watch for root key rotations");
+            return;
+        }
+    };
+    while events.next().await.is_some() {
+        match registry.refresh_chain().await {
+            Ok(true) => state.refold(),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(error = %e, "could not follow a root key rotation"),
+        }
+    }
+}
 
 /// Closes the connections to nodes removed from the cluster and tells them,
 /// and reports when this node was removed.

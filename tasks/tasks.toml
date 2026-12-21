@@ -362,7 +362,7 @@ done_when = [
     "cargo test -p testkit rotate_root_key_keeps_the_cluster_running",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D4.7"
