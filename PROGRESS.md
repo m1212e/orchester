@@ -77,3 +77,10 @@ delete earlier entries. Format:
 - Verified: `scripts/done-when R3` passes, including `just check` and the full `just e2e`.
 - Ruling: `first_sync_succeeds_through_a_joined_member` stays as specified although it cannot fail first — it asserts exactly the spec, and only Felix moves tests to `keeps_passing` — if wrong, Felix moves it (docs/questions.md Q22).
 - Ruling: `finish_first_sync` checks every peer of the first sync, not only the first — after R3 there is exactly one, and checking all is never weaker — none.
+
+## 2026-12-21 11:54 UTC — S2 — done
+- Findings in `docs/findings/S2.md` (Verdict: works with changes); proof in `spikes/s2/` (outside the workspace, own copy of `Cargo.lock`; build with `CARGO_TARGET_DIR=../../target/spikes`).
+- iroh-docs 0.101 has no hook before a remote insert; a node cannot delete other authors' entries (only drop the whole replica, which the next sync refills); no size limits on keys or content; a download policy limits content downloads by key prefix only. 100,000 junk entries: ~27 s first sync, ~1.4 KB per entry in the docs store (~140 MB).
+- Recommendation for R4: a validation hook in iroh-docs (vendored patch / upstream), plus a `NothingExcept` download policy and a `content_len` check as an interim mitigation.
+- Verified: `scripts/done-when S2` passes; the spike's 4 tests pass.
+- Next: Felix reads the findings before the R4 design pass.

@@ -74,7 +74,7 @@ done_when = [
     "test -s docs/findings/S2.md",
     "head -n 1 docs/findings/S2.md | grep -Eq '^Verdict: (works as specified|works with changes|does not work)$'",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "R4"
