@@ -319,3 +319,11 @@ delete earlier entries. Format:
 - Ruling: `n0_services_given` and runtime switching of n0 (Q38) — the endpoint exists before the reports can be read — n0 is added a few ms after start.
 - Ruling: new runtime dependencies `iroh-relay` (server), `rcgen`, `rustls`, `sha2` as S4 used them; gossip re-asks non-neighbours; a relay-only address lookup for every id (Q39) — without them two NATed nodes stayed apart in half the runs — a few more dials of unreachable members.
 - Open: a removed node's open relay connection is not cut (S4); only new connections are refused.
+
+## 2026-12-21 21:10 UTC — D9.1 — done
+- `gossip::messages::HealthMessage { Heartbeat { sequence, free_memory_mb, free_cpu_millicores, containers } }`, `types::Liveness { Alive, Suspect, Dead }`. New `daemon::health`: `LivenessConfig` (2 s, 3, 8, 2 as constants), `Capacity`, `capacity_now()` (`MemAvailable`, CPUs × 1000, 0 containers), the pure `Tracker` (`heartbeat`, `tick`, `liveness`, `alive`, `capacity`) and `run`, spawned in `run_until`: a heartbeat every 2 s on `orchester/health`, received ones into the tracker, a tick every second with the registry's members. `Node::health` holds the tracker (`Arc<Mutex<_>>`).
+- Tests: the four named `health::tests`, red first with `--red` (tracker methods stubbed by `todo!`), plus `capacity_reads_mem_available`.
+- Verified: `scripts/done-when D9.1` passes.
+- Ruling: a member never heard from becomes `Alive` with its first heartbeat (the hysteresis applies to `Suspect`/`Dead` nodes heard from before) — "Suspect until its first heartbeat" — a new node is alive 2 s sooner.
+- Ruling: thresholds are "more than": suspect after more than 3 intervals (6 s) of silence, dead after more than 11 (22 s); a never-heard member is dead after more than 8 intervals (16 s) — "after 3 missed" — up to one tick (1 s) later.
+- Ruling: the tick forgets nodes that are no longer listed members, and a node removed and listed again starts `Suspect` — none.

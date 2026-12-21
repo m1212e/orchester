@@ -12,4 +12,7 @@ pub(crate) struct Node {
     pub(crate) lookup: iroh::address_lookup::MemoryLookup,
     /// The node's gossip topics (D2.3).
     pub(crate) topics: crate::gossip::Topics,
+    /// The members' liveness, from their heartbeats (D9.1).
+    #[allow(dead_code)] // Read from D9.2 on.
+    pub(crate) health: crate::health::SharedTracker,
 }

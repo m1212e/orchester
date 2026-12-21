@@ -537,7 +537,7 @@ done_when = [
     "cargo test -p daemon health::tests::a_new_member_starts_suspect",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D9.2"

@@ -44,3 +44,25 @@ impl TopologyMessage {
         Ok(postcard::from_bytes(bytes)?)
     }
 }
+
+/// What goes on `orchester/health` (D9.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) enum HealthMessage {
+    /// The sender is up; its capacity rides along for placement (D8).
+    Heartbeat {
+        sequence: u64,
+        free_memory_mb: u64,
+        free_cpu_millicores: u32,
+        containers: u32,
+    },
+}
+
+impl HealthMessage {
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("a health message encodes")
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        Ok(postcard::from_bytes(bytes)?)
+    }
+}

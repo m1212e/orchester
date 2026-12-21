@@ -6,6 +6,7 @@ mod cluster_state;
 pub mod control;
 mod gate;
 mod gossip;
+mod health;
 pub mod join;
 mod limit;
 mod node;
@@ -166,12 +167,22 @@ pub async fn run_until(
     .await?;
     let state = ClusterState::new(&node_registry);
     state.announce_on(topics.clone());
+    let health = Arc::new(std::sync::Mutex::new(health::Tracker::new(
+        own_id,
+        health::LivenessConfig::default(),
+    )));
     let node = Node {
         registry: node_registry.clone(),
         state,
         lookup: lookup.clone(),
         topics,
+        health: health.clone(),
     };
+    tokio::spawn(health::run(
+        node.topics.clone(),
+        node_registry.clone(),
+        health,
+    ));
 
     tokio::spawn(watch_rotations(node_registry.clone(), node.state.clone()));
     let removed = Arc::new(Notify::new());

@@ -54,3 +54,12 @@ pub struct DeploymentInfo {
     pub containers: Vec<Container>,
     pub restarts: u32,
 }
+
+/// What a node makes of another node's heartbeats (D9.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Liveness {
+    Alive,
+    /// Missed some heartbeats, or not heard from since this node started.
+    Suspect,
+    Dead,
+}
