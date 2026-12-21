@@ -8,4 +8,6 @@ use crate::node_registry::NodeRegistry;
 pub(crate) struct Node {
     pub(crate) registry: NodeRegistry,
     pub(crate) state: ClusterState,
+    /// The members' addresses the endpoint dials them by (D2.1).
+    pub(crate) lookup: iroh::address_lookup::MemoryLookup,
 }

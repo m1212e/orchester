@@ -11,6 +11,7 @@ mod node;
 pub mod node_identity;
 pub mod node_info;
 mod node_registry;
+mod peers;
 pub mod removal;
 pub mod rotation;
 pub mod signed;
@@ -20,6 +21,7 @@ mod test_support;
 use db::Db;
 use iroh::{
     PublicKey,
+    address_lookup::MemoryLookup,
     endpoint::{BindOpts, Builder, Connection, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
@@ -96,7 +98,11 @@ pub async fn run_until(
     // clients prove themselves with a session (D0.1).
     let gate = MembershipGate::new(&[join::ALPN, removal::ALPN, client::ALPN]);
 
+    // The members' reported addresses, so every member is dialable by its
+    // id alone (D2.1).
+    let lookup = MemoryLookup::new();
     let endpoint = endpoint_builder(config)
+        .address_lookup(lookup.clone())
         .secret_key(secret_key)
         .hooks(gate.clone())
         .bind_addr(SocketAddr::new(
@@ -129,6 +135,7 @@ pub async fn run_until(
     let node = Node {
         registry: node_registry.clone(),
         state: ClusterState::new(&node_registry),
+        lookup: lookup.clone(),
     };
 
     tokio::spawn(watch_rotations(node_registry.clone(), node.state.clone()));
@@ -190,6 +197,12 @@ pub async fn run_until(
         node_registry.finish_first_sync(db, first_sync).await?;
     }
     node_registry.start_sync(endpoint.id()).await?;
+    tokio::spawn(peers::keep_fresh(
+        node.lookup.clone(),
+        node_registry.clone(),
+        own_id,
+        |_| {},
+    ));
     // After the first sync, so a joining node folds what it synced.
     node.state.open(db, &docs).await?;
     tracing::info!(

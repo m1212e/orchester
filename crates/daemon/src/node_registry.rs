@@ -565,6 +565,62 @@ impl NodeRegistry {
         }))
     }
 
+    /// Fires whenever a node report (`nodes/`) arrives or is written here,
+    /// once its content is here (D2.1).
+    pub(crate) async fn node_report_events(
+        &self,
+    ) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
+        let events = self.doc.subscribe().await?;
+        let mut pending = std::collections::HashSet::new();
+        Ok(events.filter_map(move |event| {
+            let (entry, ready) = match event.ok()? {
+                LiveEvent::InsertLocal { entry } => (entry, true),
+                LiveEvent::InsertRemote {
+                    entry,
+                    content_status,
+                    ..
+                } => (entry, content_status == ContentStatus::Complete),
+                LiveEvent::ContentReady { hash } => return pending.remove(&hash).then_some(()),
+                _ => return None,
+            };
+            if !entry.key().starts_with(NODES_PREFIX) {
+                return None;
+            }
+            if ready {
+                Some(())
+            } else {
+                pending.insert(entry.content_hash());
+                None
+            }
+        }))
+    }
+
+    /// Writes a node report as the node `key` itself would, for tests of
+    /// other modules.
+    #[cfg(test)]
+    pub(crate) async fn register_as(
+        &self,
+        docs: &iroh_docs::protocol::Docs,
+        key: &iroh::SecretKey,
+        addrs: Vec<SocketAddr>,
+    ) -> anyhow::Result<()> {
+        let author = iroh_docs::Author::from_bytes(&key.to_bytes());
+        docs.author_import(author.clone()).await?;
+        let entry = NodeRegistryEntry {
+            node_id: *key.public().as_bytes(),
+            capabilities: Vec::new(),
+            addrs,
+        };
+        self.doc
+            .set_bytes(
+                author.id(),
+                prefixed_key(NODES_PREFIX, &key.public()),
+                postcard::to_stdvec(&entry)?,
+            )
+            .await?;
+        Ok(())
+    }
+
     /// The members of the cluster, with what they reported for themselves.
     pub async fn list_nodes(&self) -> anyhow::Result<Vec<NodeRegistryEntry>> {
         // Every author may write under any key, so a report only counts if

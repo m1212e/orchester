@@ -271,3 +271,11 @@ delete earlier entries. Format:
 - Verified: `scripts/done-when D0.3` passes, including `just check` and the full `just e2e` (25 passed).
 - Ruling: `keys add` and `root-key rotate` still sign with keys in the agent — they need two keys (root and the key added, old and new root), and `--identity` names one — CI cannot add keys or rotate the root key, which it should not.
 - Ruling: the e2e test passes `--cluster-file cluster.toml` — R5 ignores `./cluster.toml` without it — none.
+
+## 2026-12-21 17:35 UTC — D2.1 — done
+- `lib.rs` builds an `iroh::address_lookup::MemoryLookup`, adds it to the endpoint (`.address_lookup`, next to the preset's lookups) and keeps it in `Node::lookup`. New `daemon::peers`: `refresh(lookup, registry, own_id)` sets an `EndpointInfo` with the reported direct addresses of every listed member but itself (replacing older info) and returns those members; `keep_fresh(lookup, registry, own_id, on_members)` refreshes at start, on every `nodes/` entry (`NodeRegistry::node_report_events`, the `removal_candidates` pattern) and every 60 s; spawned in `run_until` after the first sync. `test_support::test_node_with_lookup` (Minimal preset, the lookup only) and a test-only `NodeRegistry::register_as`.
+- Tests: `peers::tests::a_member_is_dialable_by_id_after_refresh` and `a_removed_node_is_not_added`, red first with `--red` (`refresh` stubbed by `todo!`; a do-nothing stub would pass the second).
+- Verified: `scripts/done-when D2.1` passes except one run of `just e2e`, where `deploy_refuses_a_broken_compose_file_and_changes_nothing` failed once; the test passed three times alone and the whole `just e2e` passed again (25 passed).
+- Flaky e2e test seen: `deploy_refuses_a_broken_compose_file_and_changes_nothing` — node1's first daemon start failed with "Database already open. Cannot acquire lock." (the service started while `init` still held the database), the stand-in service manager restarts it after 2 s, and `deployments` ran within those 2 s. Pre-existing, unrelated to D2.1.
+- Ruling: the dial test uses `iroh_blobs::ALPN`, which the test node serves, instead of the peer ALPN — `test_support`'s router does not serve `orchester/peer/0` — none.
+- Ruling: `keep_fresh` takes an `on_members` callback (a no-op until D2.3) — D2.3 joins the topics' new peers from it — none.

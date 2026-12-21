@@ -43,6 +43,14 @@ impl TestNode {
 }
 
 pub(crate) async fn test_node() -> TestNode {
+    test_node_with_lookup(None).await
+}
+
+/// A test node; with `lookup`, its endpoint finds other nodes only through
+/// it (no n0 services, no relays).
+pub(crate) async fn test_node_with_lookup(
+    lookup: Option<iroh::address_lookup::MemoryLookup>,
+) -> TestNode {
     let dir = tempfile::tempdir().unwrap();
     let config = orchester_config::AppConfig {
         data_dir: dir.path().join("data").to_string_lossy().into_owned(),
@@ -50,7 +58,13 @@ pub(crate) async fn test_node() -> TestNode {
     };
     let db = Db::open(&config).unwrap();
     let key = crate::node_identity::load_or_create(&db).unwrap();
-    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+    let builder = match lookup {
+        Some(lookup) => {
+            iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).address_lookup(lookup)
+        }
+        None => iroh::Endpoint::builder(iroh::endpoint::presets::N0),
+    };
+    let endpoint = builder
         .secret_key(key.clone())
         .relay_mode(iroh::RelayMode::Disabled)
         .bind()
