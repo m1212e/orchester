@@ -16,6 +16,7 @@ use std::time::Duration;
 use crate::cluster_id::ClusterId;
 use crate::gate::Members;
 use crate::join::{EndorsedJoinToken, JoinToken};
+use crate::relay::RelayReport;
 use crate::removal::{AnyRemoval, EndorsedRemoval, NodeRemoval};
 use crate::rotation::{RootChain, RootRotation, current_root};
 use types::NodeRegistryEntry;
@@ -35,6 +36,9 @@ const REMOVED_ENDORSED_PREFIX: &[u8] = b"removed-nodes-endorsed/";
 /// Root key rotations, under `root-rotations/<sequence>` (D4.5). Any member
 /// writes them; each counts on its two signatures.
 const ROTATIONS_PREFIX: &[u8] = b"root-rotations/";
+
+/// The member relay each node runs, written by the node itself (D2.5).
+const RELAY_PREFIX: &[u8] = b"relay/";
 
 /// The ticket of the state document, written by the founder (D3.3).
 const STATE_DOC_KEY: &[u8] = b"state-doc";
@@ -570,6 +574,90 @@ impl NodeRegistry {
     pub(crate) async fn node_report_events(
         &self,
     ) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
+        self.events_under(NODES_PREFIX).await
+    }
+
+    /// Fires whenever a relay report (`relay/`) arrives or is written here,
+    /// once its content is here (D2.5).
+    pub(crate) async fn relay_report_events(
+        &self,
+    ) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
+        self.events_under(RELAY_PREFIX).await
+    }
+
+    /// Records the relay this node runs (D2.5).
+    pub(crate) async fn report_relay(&self, report: &RelayReport) -> anyhow::Result<()> {
+        let node_id = PublicKey::from_bytes(&report.node_id)?;
+        self.doc
+            .set_bytes(
+                self.author,
+                prefixed_key(RELAY_PREFIX, &node_id),
+                report.to_bytes(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Writes a relay report as the node `key` itself would, for tests.
+    #[cfg(test)]
+    pub(crate) async fn report_relay_as(
+        &self,
+        docs: &iroh_docs::protocol::Docs,
+        key: &iroh::SecretKey,
+        report: &RelayReport,
+    ) -> anyhow::Result<()> {
+        let author = iroh_docs::Author::from_bytes(&key.to_bytes());
+        docs.author_import(author.clone()).await?;
+        let node_id = PublicKey::from_bytes(&report.node_id)?;
+        self.doc
+            .set_bytes(
+                author.id(),
+                prefixed_key(RELAY_PREFIX, &node_id),
+                report.to_bytes(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The relays the members run: each report counts only if the node it
+    /// names wrote it and is a member (D2.5).
+    pub(crate) async fn relay_reports(&self) -> anyhow::Result<Vec<RelayReport>> {
+        let query = Query::key_prefix(RELAY_PREFIX).build();
+        let stream = self.doc.get_many(query).await?;
+        let mut stream = std::pin::pin!(stream);
+        let mut reports = Vec::new();
+        while let Some(entry) = stream.next().await.transpose()? {
+            let Some(reporter) = node_of_key(RELAY_PREFIX, entry.key()) else {
+                continue;
+            };
+            if entry.author() != author_of(reporter) {
+                tracing::debug!(node_id = %reporter, "ignoring a relay report written by another node");
+                continue;
+            }
+            let Ok(bytes) = self.blobs.blobs().get_bytes(entry.content_hash()).await else {
+                continue;
+            };
+            match RelayReport::from_bytes(&bytes) {
+                Ok(report) if report.node_id == *reporter.as_bytes() => {
+                    if self.is_member(reporter).await? {
+                        reports.push(report);
+                    }
+                }
+                Ok(_) => {
+                    tracing::debug!(node_id = %reporter, "ignoring a relay report about another node")
+                }
+                Err(e) => tracing::debug!(error = %e, "skipping an invalid relay report"),
+            }
+        }
+        Ok(reports)
+    }
+
+    /// Fires whenever an entry under `prefix` arrives or is written here,
+    /// once its content is here.
+    async fn events_under(
+        &self,
+        prefix: &'static [u8],
+    ) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
         let events = self.doc.subscribe().await?;
         let mut pending = std::collections::HashSet::new();
         Ok(events.filter_map(move |event| {
@@ -583,7 +671,7 @@ impl NodeRegistry {
                 LiveEvent::ContentReady { hash } => return pending.remove(&hash).then_some(()),
                 _ => return None,
             };
-            if !entry.key().starts_with(NODES_PREFIX) {
+            if !entry.key().starts_with(prefix) {
                 return None;
             }
             if ready {

@@ -7,6 +7,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const COMPOSE_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/docker/compose.yaml");
+/// The machines of a cluster across NAT (D2.5): see `docker/nat.yaml`.
+const NAT_COMPOSE_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/docker/nat.yaml");
 /// The port every node listens on; each has its own network address.
 pub const IROH_PORT: u16 = 11204;
 /// How long [`eventually`] waits for the cluster to get somewhere.
@@ -41,20 +43,34 @@ impl Output {
 /// dropped, unless `ORCHESTER_E2E_KEEP` is set.
 pub struct Cluster {
     project: String,
+    file: &'static str,
 }
 
 impl Cluster {
     /// Starts the admin's machine and the given number of machines, at most
     /// four. `name` tells the clusters of tests running side by side apart.
     pub fn start(name: &str, nodes: usize) -> Self {
+        let machines: Vec<String> = (1..=nodes).map(machine).collect();
+        Self::start_from(COMPOSE_FILE, name, &machines)
+    }
+
+    /// Starts the machines of a cluster across NAT: `node1` on the public
+    /// network, configured to run the member relay; `node2` and `node3`
+    /// each behind its own masquerading router (see `docker/nat.yaml`).
+    pub fn start_behind_nat(name: &str) -> Self {
+        let machines = ["router2", "router3", "node1", "node2", "node3"].map(String::from);
+        Self::start_from(NAT_COMPOSE_FILE, name, &machines)
+    }
+
+    fn start_from(file: &'static str, name: &str, machines: &[String]) -> Self {
         let cluster = Self {
             project: format!("orchester-e2e-{name}"),
+            file,
         };
         // What an interrupted run may have left behind.
         cluster.compose(&["down", "--volumes"], None);
 
         let mut up = vec!["up", "--detach", "--wait", "admin"];
-        let machines: Vec<String> = (1..=nodes).map(machine).collect();
         up.extend(machines.iter().map(String::as_str));
         let started = cluster.compose(&up, None);
         assert!(
@@ -193,7 +209,7 @@ impl Cluster {
 
     fn compose(&self, args: &[&str], stdin: Option<&str>) -> Output {
         let mut child = Command::new("docker")
-            .args(["compose", "--file", COMPOSE_FILE, "--project-name"])
+            .args(["compose", "--file", self.file, "--project-name"])
             .arg(&self.project)
             .args(args)
             .stdin(if stdin.is_some() {

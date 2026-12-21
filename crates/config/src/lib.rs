@@ -49,6 +49,14 @@ pub struct AppConfig {
     /// help them reach each other behind NAT but publish their ids and
     /// addresses to n0's servers.
     pub n0_services: bool,
+    /// Whether `n0_services` was set (config file, environment or flag)
+    /// rather than left at its default: with a member relay, the daemon
+    /// uses n0's services only when they were asked for (D2.5).
+    #[serde(skip)]
+    pub n0_services_given: bool,
+    /// Run the member relay even if no other member confirmed that this
+    /// node is reachable from outside (D2.5).
+    pub relay: bool,
     /// The container runtime of this node.
     pub runtime: Runtime,
     /// An OpenSSH private key file the CLI signs with instead of the SSH
@@ -73,6 +81,8 @@ impl Default for AppConfig {
             client_dir: home_dir.to_string_lossy().into_owned(),
             cluster_file: None,
             n0_services: true,
+            n0_services_given: false,
+            relay: false,
             runtime: Runtime::default(),
             identity: None,
         }
@@ -96,16 +106,25 @@ impl AppConfig {
     pub fn load(config_file: Option<&Path>) -> Result<Self, ConfigError> {
         let default_config = AppConfig::default();
 
-        let file = match config_file {
+        let file = || match config_file {
             Some(path) => File::from(path),
             None => File::from(default_config_file()).required(false),
         };
         let builder = Config::builder()
             .add_source(Config::try_from(&default_config)?)
-            .add_source(file)
+            .add_source(file())
             .add_source(Environment::with_prefix("ORCHESTER"));
 
-        builder.build()?.try_deserialize()
+        let mut config: Self = builder.build()?.try_deserialize()?;
+        // Read again without the defaults, to tell a value that was given
+        // from the default.
+        config.n0_services_given = Config::builder()
+            .add_source(file())
+            .add_source(Environment::with_prefix("ORCHESTER"))
+            .build()?
+            .get_bool("n0_services")
+            .is_ok();
+        Ok(config)
     }
 
     /// Where the node-local `redb` database lives inside the data directory.
@@ -176,7 +195,32 @@ mod tests {
             std::env::remove_var("ORCHESTER_IROH_PORT");
             std::env::remove_var("ORCHESTER_N0_SERVICES");
             std::env::remove_var("ORCHESTER_RUNTIME");
+            std::env::remove_var("ORCHESTER_RELAY");
         }
+    }
+
+    #[test]
+    fn n0_services_count_as_given_only_when_set() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_env();
+        let dir = tempfile::tempdir().unwrap();
+        let plain = write_config(&dir, "iroh_port = 5000\n");
+
+        let loaded = AppConfig::load(Some(&plain)).unwrap();
+        assert!(loaded.n0_services && !loaded.n0_services_given);
+        assert!(!loaded.relay);
+
+        let set = write_config(&dir, "n0_services = true\nrelay = true\n");
+        let loaded = AppConfig::load(Some(&set)).unwrap();
+        assert!(loaded.n0_services && loaded.n0_services_given);
+        assert!(loaded.relay);
+
+        unsafe {
+            std::env::set_var("ORCHESTER_N0_SERVICES", "false");
+        }
+        let loaded = AppConfig::load(Some(&plain)).unwrap();
+        assert!(!loaded.n0_services && loaded.n0_services_given);
+        clear_env();
     }
 
     #[test]

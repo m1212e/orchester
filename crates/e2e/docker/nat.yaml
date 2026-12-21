@@ -1,0 +1,125 @@
+# A cluster across NAT (D2.5, after spike S4): node1 on the public network
+# runs the member relay; node2 and node3 each sit behind a router that
+# masquerades their LAN, so they reach each other only through the relay or
+# a hole punched with its help. The admin's machine is on every network, as
+# it would reach the machines over SSH some other way. `just e2e-build`
+# builds the image.
+name: orchester-e2e-nat
+
+x-machine: &machine
+  image: orchester-e2e-machine
+  environment: &environment
+    ORCHESTER_N0_SERVICES: "false"
+    RUST_LOG: ${RUST_LOG:-info,iroh=warn,iroh_docs=warn}
+    NO_COLOR: "1"
+    LLVM_PROFILE_FILE: /target/orchester-e2e-%16m.profraw
+  stop_grace_period: 10s
+
+x-node: &node
+  <<: *machine
+  entrypoint: node-entrypoint
+  cap_add: [NET_ADMIN]
+  volumes:
+    - target:/target
+    - keys:/keys:ro
+  stop_signal: SIGINT
+  healthcheck:
+    test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/22"]
+    interval: 500ms
+    retries: 40
+
+x-router: &router
+  <<: *machine
+  entrypoint: router-entrypoint
+  cap_add: [NET_ADMIN]
+  sysctls: { net.ipv4.ip_forward: 1 }
+  healthcheck:
+    test: ["CMD", "test", "-e", "/run/router-ready"]
+    interval: 500ms
+    retries: 40
+
+# Not `internal`, and `nat-unprotected`: Docker (28+) otherwise drops the
+# packets a router forwards from its LAN to the public network.
+x-network: &network
+  driver_opts:
+    com.docker.network.bridge.gateway_mode_ipv4: nat-unprotected
+
+networks:
+  public:
+    <<: *network
+    ipam: { config: [{ subnet: 10.10.0.0/24 }] }
+  lan2:
+    <<: *network
+    ipam: { config: [{ subnet: 10.20.0.0/24 }] }
+  lan3:
+    <<: *network
+    ipam: { config: [{ subnet: 10.30.0.0/24 }] }
+
+services:
+  admin:
+    <<: *machine
+    entrypoint: admin-entrypoint
+    hostname: admin
+    environment:
+      <<: *environment
+      SSH_AUTH_SOCK: /run/ssh-agent.sock
+    volumes:
+      - target:/target
+      - keys:/keys
+    networks:
+      public: { ipv4_address: 10.10.0.100 }
+      lan2: { ipv4_address: 10.20.0.100 }
+      lan3: { ipv4_address: 10.30.0.100 }
+    healthcheck:
+      test: ["CMD", "ssh-add", "-l"]
+      interval: 500ms
+      retries: 40
+
+  router2:
+    <<: *router
+    environment: { PUBLIC_NET: "10.10.0.", LAN_NET: "10.20.0." }
+    networks:
+      public: { ipv4_address: 10.10.0.2 }
+      lan2: { ipv4_address: 10.20.0.2 }
+  router3:
+    <<: *router
+    environment: { PUBLIC_NET: "10.10.0.", LAN_NET: "10.30.0." }
+    networks:
+      public: { ipv4_address: 10.10.0.3 }
+      lan3: { ipv4_address: 10.30.0.2 }
+
+  node1:
+    <<: *node
+    hostname: node1
+    environment:
+      <<: *environment
+      # Its address is not public, so it would not switch the relay on
+      # by itself.
+      ORCHESTER_RELAY: "true"
+      UNREACHABLE: "10.20.0.0/24 10.30.0.0/24"
+    networks:
+      public: { ipv4_address: 10.10.0.11 }
+  node2:
+    <<: *node
+    hostname: node2
+    environment:
+      <<: *environment
+      GATEWAY: 10.20.0.2
+    extra_hosts: ["node1:10.10.0.11"]
+    networks:
+      lan2: { ipv4_address: 10.20.0.12 }
+  node3:
+    <<: *node
+    hostname: node3
+    environment:
+      <<: *environment
+      GATEWAY: 10.30.0.2
+    extra_hosts: ["node1:10.10.0.11"]
+    networks:
+      lan3: { ipv4_address: 10.30.0.13 }
+
+volumes:
+  target:
+    name: orchester-e2e-target
+    external: true
+  keys:

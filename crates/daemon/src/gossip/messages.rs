@@ -19,3 +19,28 @@ impl OpsMessage {
         Ok(postcard::from_bytes(bytes)?)
     }
 }
+
+/// What goes on `orchester/topology`. Member relays (D2.5) come first;
+/// the topology measurements of later phases append their variants.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) enum TopologyMessage {
+    /// The sender runs a relay at `url` and asks the members to confirm
+    /// that they reach it.
+    RelayProbe {
+        url: String,
+        quic_port: u16,
+        cert_fingerprint: [u8; 32],
+    },
+    /// The sender reached the relay of `node` at `url`.
+    RelayReachable { node: [u8; 32], url: String },
+}
+
+impl TopologyMessage {
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("a topology message encodes")
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        Ok(postcard::from_bytes(bytes)?)
+    }
+}

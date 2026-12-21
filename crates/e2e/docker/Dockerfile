@@ -13,10 +13,10 @@ ENTRYPOINT ["builder"]
 # binary comes from the builder's target volume.
 FROM debian:bookworm-slim AS machine
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends openssh-server openssh-client \
+    && apt-get install -y --no-install-recommends openssh-server openssh-client iproute2 iptables \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /run/sshd /root/.ssh \
     && ln -s /target/e2e/orchester /usr/local/bin/orchester
 COPY sshd.conf /etc/ssh/sshd_config.d/orchester.conf
 COPY ssh.conf /etc/ssh/ssh_config.d/orchester.conf
-COPY systemctl node-entrypoint admin-entrypoint /usr/local/bin/
+COPY systemctl node-entrypoint admin-entrypoint router-entrypoint /usr/local/bin/

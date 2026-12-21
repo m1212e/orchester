@@ -108,3 +108,27 @@ Format:
 - Options: (a) `nodes` and `deployments` also take `RootKeyArgs` (`--pubkey`, `--token`), used only to sign the session with `--iroh`; the other commands refuse `--iroh` with "This command does not work over --iroh yet. Use --via or --local."; (b) sign with the only key in the agent and no token. I'd pick (a): a CI runner holds a delegated key and its token, not the root key.
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q36 — D2.5 — The relay report and the relay's ports
+- Context: D2.5 gives `RelayReport { node_id, url, cert_fingerprint }`; S4 found that QUIC address discovery (QAD) needs its own UDP port, which clients learn from the relay map, and that the relay also binds a plain HTTP listener.
+- Options: (a) `RelayReport { node_id: [u8; 32], url: String, quic_port: u16, cert_fingerprint: [u8; 32] }` under `relay/<id>` (postcard, author- and member-checked like `nodes/`); HTTPS on TCP at the iroh port, QAD on UDP at the iroh port + 1, plain HTTP on loopback (ephemeral); the URL is `https://<first public reported address>:<port>/` (with `relay = true` and no public address, the first IPv4 address that is not loopback or link-local); the self-signed certificate (rcgen, for that address) is new at every start and the report is rewritten; (b) a configurable QAD port. I'd pick (a): one fixed port pair to open on a gateway.
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)
+
+## Q37 — D2.5 — How another member confirms that a relay is reachable
+- Context: step 1 switches the relay on only when "another member confirmed it can connect to the relay port", but no message or check is specified, and S4 says the check must cover both ports.
+- Options: (a) a node with a public reported address starts its relay and broadcasts `TopologyMessage::RelayProbe { url, quic_port, cert_fingerprint }` on `orchester/topology` every 30 s (new payload enum, `RelayReachable` second, later topology messages append); a member that gets it (at most once a minute per node) binds a throwaway endpoint with its own node key, the probed relay as its only relay and that certificate pinned, and if it gets the relay as its home relay within 10 s (which needs HTTPS and QAD) broadcasts `TopologyMessage::RelayReachable { node, url }`; the node then writes its `relay/<id>` report and keeps it; `relay = true` reports at once; (b) a dedicated ALPN. I'd pick (a): no new protocol, and the check is exactly what a client needs.
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)
+
+## Q38 — D2.5 — Telling a given `--n0-services` from the default, and switching n0 at runtime
+- Context: "with at least one member relay `--n0-services` defaults to false; the flag stays and wins when given". `AppConfig::n0_services` is a plain `bool` (default true) that tests read, and the endpoint is built before the registry (and so the relay reports) can be read.
+- Options: (a) `AppConfig` gains `n0_services_given` (`serde(skip)`, set by `load` when the file or environment sets `n0_services`, and by the CLI flag) and `relay: bool`; the daemon's endpoint starts with no relays and only the members' address lookup, and `relay::keep_map` adds n0's relays and address lookup when `n0_services && (given || no member relay)`, and removes them again when a member relay appears; `n0_services = false` (as in `testkit`) never uses n0. The relay certificate verifier pins relays dialed by IP address and checks relays dialed by name (n0's) against the embedded web roots. (b) decide once at start. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)
+
+## Q39 — D2.5 — Dependencies, reaching NATed members, and what is left out
+- Context: D2.5 follows S4, which names crates the spec and §26 do not; and two NATed nodes could stay unconnected when one learned of the other (from gossip) before its node report arrived.
+- Options: (a) add `iroh-relay` 1.0.3 (feature `server`), `rcgen` 0.14 (ring), `rustls` 0.23 (ring) and `sha2` 0.10 to the daemon (S4's set); an address lookup answers every node id with the member relay URLs (besides each member's direct addresses in the `MemoryLookup`); `Topics::join_peers` asks members that are not a topic's gossip neighbour again (at most every 10 s) and `peers::keep_fresh` runs every 15 s and on relay reports (D2.3 asked each member once, D2.1 refreshed every 60 s). Left out: cutting a removed node's open relay connection (S4: `on_disconnect` only notifies; new connections are refused); (b) something else. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

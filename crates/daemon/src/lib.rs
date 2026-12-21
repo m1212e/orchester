@@ -13,6 +13,7 @@ pub mod node_identity;
 pub mod node_info;
 mod node_registry;
 mod peers;
+mod relay;
 pub mod removal;
 pub mod rotation;
 pub mod signed;
@@ -21,7 +22,7 @@ mod test_support;
 
 use db::Db;
 use iroh::{
-    PublicKey,
+    PublicKey, RelayMap, RelayMode,
     address_lookup::MemoryLookup,
     endpoint::{BindOpts, Builder, Connection, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
@@ -103,8 +104,15 @@ pub async fn run_until(
     // The members' reported addresses, so every member is dialable by its
     // id alone (D2.1).
     let lookup = MemoryLookup::new();
-    let endpoint = endpoint_builder(config)
+    // Relays and n0's address lookup follow the members' relay reports
+    // (D2.5): the endpoint starts without them, `relay::keep_map` adds them.
+    let pins = relay::Pins::default();
+    let relay_lookup = relay::RelayLookup::default();
+    let endpoint = iroh::Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Custom(RelayMap::empty()))
+        .ca_tls_config(pins.ca_tls_config())
         .address_lookup(lookup.clone())
+        .address_lookup(relay_lookup.clone())
         .secret_key(secret_key)
         .hooks(gate.clone())
         .bind_addr(SocketAddr::new(
@@ -136,6 +144,17 @@ pub async fn run_until(
         anyhow::bail!("{REMOVED}");
     }
     gate.set_members(node_registry.clone());
+    tokio::spawn(relay::keep_map(
+        endpoint.clone(),
+        node_registry.clone(),
+        pins,
+        lookup.clone(),
+        relay_lookup,
+        relay::N0Policy {
+            enabled: config.n0_services,
+            given: config.n0_services_given,
+        },
+    ));
     // A joining node lists no members before its first sync; `keep_fresh`
     // joins them on every topic once they are synced.
     let topics = Topics::join(
@@ -181,6 +200,12 @@ pub async fn run_until(
             endpoint.addr().ip_addrs().copied().collect(),
         )
         .await?;
+
+    let member_relay = start_relay(config, &endpoint, iroh_port, &node).await;
+    tokio::spawn(relay::confirm_probes(
+        node.topics.clone(),
+        registry_key.clone(),
+    ));
 
     let router = Router::builder(endpoint.clone())
         .accept(
@@ -243,8 +268,43 @@ pub async fn run_until(
 
     tracing::info!("shutting down");
     router.shutdown().await?;
+    if let Some(member_relay) = member_relay {
+        member_relay.shutdown().await;
+    }
 
     outcome
+}
+
+/// Runs the member relay if this node reports a public address or
+/// `relay = true` forces it (D2.5), and reports it once it may serve.
+async fn start_relay(
+    config: &AppConfig,
+    endpoint: &iroh::Endpoint,
+    port: u16,
+    node: &Node,
+) -> Option<relay::MemberRelay> {
+    let addrs: Vec<SocketAddr> = endpoint.addr().ip_addrs().copied().collect();
+    let Some(ip) = relay::relay_address(&addrs, config.relay) else {
+        if config.relay {
+            tracing::warn!("relay = true, but this node reports no address to run a relay at");
+        }
+        return None;
+    };
+    match relay::spawn(endpoint.id(), ip, port, node.registry.clone()).await {
+        Ok(member_relay) => {
+            tokio::spawn(relay::announce(
+                member_relay.report.clone(),
+                config.relay,
+                node.registry.clone(),
+                node.topics.clone(),
+            ));
+            Some(member_relay)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "could not start the member relay");
+            None
+        }
+    }
 }
 
 const REMOVED: &str =

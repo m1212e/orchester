@@ -8,6 +8,15 @@ set -uo pipefail
 unit=/root/.config/systemd/user/orchester.service
 enabled=/run/orchester/enabled # written by the systemctl stand-in
 
+# Behind a NAT router (nat.yaml): out through the router only, and the
+# networks behind other routers are out of reach, as on the internet.
+if [ -n "${GATEWAY:-}" ]; then
+    ip route replace default via "$GATEWAY" || exit 1
+fi
+for net in ${UNREACHABLE:-}; do
+    ip route add unreachable "$net" || exit 1
+done
+
 ssh-keygen -A >/dev/null
 # SSH sessions start with a fresh environment; pass on the settings the
 # container was started with.

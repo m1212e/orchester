@@ -10,16 +10,27 @@ use std::time::Duration;
 
 use crate::node_registry::NodeRegistry;
 
-/// How often the addresses are read again without a new report.
-const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+/// How often the addresses are read again without a new report, and the
+/// members that are no gossip neighbours yet are asked again.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Puts the reported direct addresses of every listed member but this node
-/// into `lookup`, replacing what it held for them. Returns the members.
+/// Puts the reported direct addresses of every listed member but this node,
+/// and the member relays, into `lookup`, replacing what it held for them.
+/// Returns the members.
 pub(crate) async fn refresh(
     lookup: &MemoryLookup,
     registry: &NodeRegistry,
     own_id: PublicKey,
 ) -> anyhow::Result<Vec<PublicKey>> {
+    // A member behind NAT is reached through the member relays (D2.5); iroh
+    // tries each, and the member's home relay answers.
+    let relays: Vec<TransportAddr> = registry
+        .relay_reports()
+        .await?
+        .into_iter()
+        .filter_map(|report| report.url.parse().ok())
+        .map(TransportAddr::Relay)
+        .collect();
     let mut members = Vec::new();
     for report in registry.list_nodes().await? {
         let Ok(node_id) = PublicKey::from_bytes(&report.node_id) else {
@@ -28,16 +39,23 @@ pub(crate) async fn refresh(
         if node_id == own_id {
             continue;
         }
-        let addr =
-            EndpointAddr::from_parts(node_id, report.addrs.iter().copied().map(TransportAddr::Ip));
+        let addr = EndpointAddr::from_parts(
+            node_id,
+            report
+                .addrs
+                .iter()
+                .copied()
+                .map(TransportAddr::Ip)
+                .chain(relays.iter().cloned()),
+        );
         lookup.set_endpoint_info(addr);
         members.push(node_id);
     }
     Ok(members)
 }
 
-/// Keeps `lookup` fresh: at start, whenever a node report arrives, and every
-/// minute. `on_members` gets the members after each refresh.
+/// Keeps `lookup` fresh: at start, whenever a node or relay report arrives,
+/// and every 15 s. `on_members` gets the members after each refresh.
 pub(crate) async fn keep_fresh(
     lookup: MemoryLookup,
     registry: NodeRegistry,
@@ -52,6 +70,15 @@ pub(crate) async fn keep_fresh(
         }
     };
     let mut events = std::pin::pin!(events);
+    // A new member relay is a new way to reach every member.
+    let relays = match registry.relay_report_events().await {
+        Ok(relays) => relays,
+        Err(e) => {
+            tracing::error!(error = %e, "cannot watch for relay reports");
+            return;
+        }
+    };
+    let mut relays = std::pin::pin!(relays);
     let mut interval = tokio::time::interval(REFRESH_INTERVAL);
     loop {
         match refresh(&lookup, &registry, own_id).await {
@@ -61,6 +88,9 @@ pub(crate) async fn keep_fresh(
         tokio::select! {
             _ = interval.tick() => {}
             event = events.next() => if event.is_none() {
+                return;
+            },
+            event = relays.next() => if event.is_none() {
                 return;
             },
         }

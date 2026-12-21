@@ -121,7 +121,7 @@ struct ConfigArgs {
         env = "ORCHESTER_N0_SERVICES",
         value_name = "BOOL",
         action = clap::ArgAction::Set,
-        help = "Use number 0's public relays and address lookup, which help nodes reach each other behind NAT but publish node ids and addresses to n0's servers [default: true]"
+        help = "Use number 0's public relays and address lookup, which help nodes reach each other behind NAT but publish node ids and addresses to n0's servers [default: true, or false once a member runs a relay]"
     )]
     n0_services: Option<bool>,
     #[arg(
@@ -161,6 +161,7 @@ impl ConfigArgs {
         }
         if let Some(n0_services) = self.n0_services {
             config.n0_services = n0_services;
+            config.n0_services_given = true;
         }
         if let Some(runtime) = self.runtime {
             config.runtime = runtime;
@@ -457,6 +458,7 @@ mod tests {
         assert_eq!(config.client_dir, "/tmp/client");
         assert_eq!(config.cluster_file, None);
         assert!(!config.n0_services);
+        assert!(config.n0_services_given);
         assert_eq!(config.runtime, orchester_config::Runtime::Podman);
     }
 

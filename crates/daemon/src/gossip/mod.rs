@@ -12,7 +12,7 @@ use iroh_gossip::proto::TopicId;
 use n0_future::StreamExt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
 use crate::cluster_id::ClusterId;
@@ -23,6 +23,9 @@ use envelope::GossipEnvelope;
 /// The largest gossip frame a node takes: an envelope of at most 64 KiB and
 /// iroh-gossip's own header.
 pub(crate) const MAX_GOSSIP_FRAME: usize = envelope::MAX_MESSAGE_BYTES + 1024;
+/// How long a node waits before asking a peer that is not its neighbour
+/// to join again.
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(10);
 /// How many opened messages a slow subscriber may fall behind by.
 const DELIVERY_BUFFER: usize = 256;
 
@@ -87,8 +90,13 @@ struct Inner {
     key: SecretKey,
     senders: BTreeMap<Topic, GossipSender>,
     delivered: BTreeMap<Topic, broadcast::Sender<Delivered>>,
-    /// The peers already asked to join, so each is asked once.
-    joined: Mutex<BTreeSet<PublicKey>>,
+    /// When each peer was last asked to join, so a peer that is not a
+    /// neighbour yet is asked again, but not more often than
+    /// [`ASK_AGAIN_AFTER`].
+    asked: Mutex<BTreeMap<PublicKey, Instant>>,
+    /// The neighbours of each topic: the members with a connection to this
+    /// node on it.
+    neighbours: Arc<Mutex<BTreeMap<Topic, BTreeSet<PublicKey>>>>,
 }
 
 impl Topics {
@@ -120,6 +128,7 @@ impl Topics {
     ) -> anyhow::Result<Self> {
         let mut senders = BTreeMap::new();
         let mut delivered = BTreeMap::new();
+        let neighbours: Arc<Mutex<BTreeMap<Topic, BTreeSet<PublicKey>>>> = Arc::default();
         for topic in Topic::ALL {
             let (sender, receiver) = gossip
                 .subscribe(topic.id(cluster_id), bootstrap.clone())
@@ -132,6 +141,7 @@ impl Topics {
                 key.public(),
                 members.clone(),
                 deliver.clone(),
+                neighbours.clone(),
             ));
             senders.insert(topic, sender);
             delivered.insert(topic, deliver);
@@ -141,7 +151,13 @@ impl Topics {
                 key,
                 senders,
                 delivered,
-                joined: Mutex::new(bootstrap.into_iter().collect()),
+                asked: Mutex::new(
+                    bootstrap
+                        .into_iter()
+                        .map(|id| (id, Instant::now()))
+                        .collect(),
+                ),
+                neighbours,
             }),
         })
     }
@@ -158,27 +174,47 @@ impl Topics {
         self.inner.delivered[&topic].subscribe()
     }
 
-    /// Connects every topic to members it was not asked to join yet, so a
-    /// late joiner is connected.
+    /// Connects every topic to the members that are not its neighbours,
+    /// so a late joiner is connected, and one whose first dial failed (it
+    /// was not reachable yet) is tried again.
     pub(crate) async fn join_peers(&self, members: Vec<PublicKey>) {
         let own_id = self.inner.key.public();
-        let new: Vec<PublicKey> = {
-            let mut joined = self
-                .inner
-                .joined
-                .lock()
-                .expect("joined lock is not poisoned");
+        let now = Instant::now();
+        let due: BTreeSet<PublicKey> = {
+            let mut asked = self.inner.asked.lock().expect("asked lock is not poisoned");
             members
                 .into_iter()
-                .filter(|id| *id != own_id && joined.insert(*id))
+                .filter(|id| *id != own_id)
+                .filter(|id| {
+                    let due = asked
+                        .get(id)
+                        .is_none_or(|last| now.duration_since(*last) >= ASK_AGAIN_AFTER);
+                    if due {
+                        asked.insert(*id, now);
+                    }
+                    due
+                })
                 .collect()
         };
-        if new.is_empty() {
+        if due.is_empty() {
             return;
         }
-        for sender in self.inner.senders.values() {
-            if let Err(e) = sender.join_peers(new.clone()).await {
-                tracing::debug!(error = %e, "could not join new peers on a gossip topic");
+        for (topic, sender) in &self.inner.senders {
+            let missing: Vec<PublicKey> = {
+                let neighbours = self
+                    .inner
+                    .neighbours
+                    .lock()
+                    .expect("neighbours lock is not poisoned");
+                let empty = BTreeSet::new();
+                let up = neighbours.get(topic).unwrap_or(&empty);
+                due.iter().filter(|id| !up.contains(*id)).copied().collect()
+            };
+            if missing.is_empty() {
+                continue;
+            }
+            if let Err(e) = sender.join_peers(missing).await {
+                tracing::debug!(error = %e, "could not join peers on a gossip topic");
             }
         }
     }
@@ -191,10 +227,30 @@ async fn receive<M: Members>(
     own_id: PublicKey,
     members: M,
     deliver: broadcast::Sender<Delivered>,
+    neighbours: Arc<Mutex<BTreeMap<Topic, BTreeSet<PublicKey>>>>,
 ) {
+    let neighbour = |peer: PublicKey, up: bool| {
+        let mut neighbours = neighbours.lock().expect("neighbours lock is not poisoned");
+        let set = neighbours.entry(topic).or_default();
+        if up {
+            set.insert(peer);
+        } else {
+            set.remove(&peer);
+        }
+    };
     while let Some(event) = receiver.next().await {
         let message = match event {
             Ok(Event::Received(message)) => message,
+            Ok(Event::NeighborUp(peer)) => {
+                tracing::info!(topic = topic.name(), %peer, "gossip neighbour up");
+                neighbour(peer, true);
+                continue;
+            }
+            Ok(Event::NeighborDown(peer)) => {
+                tracing::debug!(topic = topic.name(), %peer, "gossip neighbour down");
+                neighbour(peer, false);
+                continue;
+            }
             Ok(_) => continue,
             Err(e) => {
                 tracing::debug!(topic = topic.name(), error = %e, "gossip receiver failed");
