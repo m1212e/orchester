@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 
+use crate::{DeploymentInfo, ObjectKey, OperationStatus};
+
 /// A single node's record in the node registry document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeRegistryEntry {
@@ -22,6 +24,15 @@ pub enum ControlRequest {
     RemoveNode { removal: Vec<u8> },
     /// Asks for the members of the cluster.
     Nodes,
+    /// Stores a signed operation (a postcard `state::SignedOperation`) in the
+    /// state document.
+    SubmitOperation { operation: Vec<u8> },
+    /// Asks what became of an operation.
+    OperationStatus { hash: [u8; 32] },
+    /// Asks for the current version of an object.
+    ObjectVersion { object: ObjectKey },
+    /// Asks for the live deployments.
+    Deployments,
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -40,5 +51,20 @@ pub enum ControlResponse {
     },
     Nodes {
         nodes: Vec<NodeRegistryEntry>,
+    },
+    OperationSubmitted {
+        hash: [u8; 32],
+    },
+    OperationStatus {
+        status: OperationStatus,
+    },
+    /// `seq` 0 for an object that never existed; `live` false for a missing
+    /// or deleted one.
+    ObjectVersion {
+        seq: u64,
+        live: bool,
+    },
+    Deployments {
+        deployments: Vec<DeploymentInfo>,
     },
 }

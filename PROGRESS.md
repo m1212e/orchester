@@ -136,3 +136,12 @@ delete earlier entries. Format:
 - Ruling: a node that opens the state document late (the founder's entry arrived while it ran) does not store `state_id` until its next start, which finds the entry and stores it — the spawned watcher holds no database handle — one more import on the next start.
 - Ruling: a node rereads every `ops/` entry after each insert instead of reading only the new one — simplest way to get "the bytes that hash to the key win" and late content right; retention (D3.7) keeps the set small — CPU per insert grows with the set.
 - Ruling: `submit` refuses an operation over 1 MiB ("The operation is larger than 1 MiB") and, before the state document is open, "This node has not received the cluster's state document yet. Try again in a moment." — readers ignore larger entries anyway — none.
+
+## 2026-12-21 12:23 UTC — D3.4 — done
+- `types::{ObjectKey, OperationStatus, DeploymentInfo}` (`crates/types/src/state.rs`); `ControlRequest` appends `SubmitOperation`, `OperationStatus`, `ObjectVersion`, `Deployments`, `ControlResponse` appends `OperationSubmitted`, `OperationStatus`, `ObjectVersion`, `Deployments`, in that order.
+- `control::Cluster` gains `submit_operation`, `operation_status`, `object_version`, `deployments` and is implemented for `Node`, which `run_until` now passes to `ControlServer::start`. Client functions `submit_operation`, `operation_status`, `object_version`, `deployments` (sorted by root). `MAX_REQUEST_BYTES` is 1 MiB; a larger request is refused before decoding ("control request larger than 1 MiB", logged).
+- Tests: the three named tests, red first (with the old 16 KiB limit and stubbed client functions). `testkit` depends on `state` (`test-util`).
+- Verified: `scripts/done-when D3.4` passes.
+- Ruling: `a_request_larger_than_the_limit_is_refused` also submits a request of exactly 1 MiB and expects it through — otherwise the test passes with the old 16 KiB limit too and cannot fail first — none.
+- Ruling: the `testkit` test retries the first submit until the founder has opened its state document — the control socket answers before the first sync, as `TestNode::start` documents — none.
+- Ruling: `Cluster::operation_status`, `object_version` and `deployments` are synchronous (they read the in-memory snapshot) — no I/O behind them — none.

@@ -10,6 +10,7 @@ orchester-config = { path = "../config" }
 daemon   = { path = "../daemon", features = ["test-util"] }
 db       = { path = "../db" }
 types    = { path = "../types" }
+state    = { path = "../state", features = ["test-util"] }
 iroh     = "1.0.3"
 ssh-key  = { workspace = true }
 tempfile = "3.27.0"

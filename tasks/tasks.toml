@@ -214,7 +214,7 @@ done_when = [
     "cargo test -p testkit an_operation_submitted_to_one_node_is_applied_on_all",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D3.5"

@@ -1,5 +1,6 @@
 use anyhow::Context;
 use iroh::PublicKey;
+use state::{OpHash, Outcome, SignedOperation};
 use std::fs::Permissions;
 use std::future::Future;
 use std::io::ErrorKind;
@@ -9,15 +10,18 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
-use types::{ControlRequest, ControlResponse, NodeRegistryEntry};
+use types::{
+    ControlRequest, ControlResponse, DeploymentInfo, NodeRegistryEntry, ObjectKey, OperationStatus,
+};
 
 use crate::cluster_id::ClusterId;
+use crate::node::Node;
 use crate::node_info::NodeInfo;
-use crate::node_registry::NodeRegistry;
 use crate::removal::NodeRemoval;
 
-/// Requests are small; anything larger is not from our CLI.
-const MAX_REQUEST_BYTES: u64 = 16 * 1024;
+/// A deploy carries every container spec, so requests may be large; anything
+/// larger than an operation may be is not from our CLI.
+const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 /// How long a client may take to send its request. Our CLI sends it at
 /// once; a client that stays silent must not hold a task forever.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -34,19 +38,76 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = anyhow::Result<bool>> + Send;
     /// The members of the cluster.
     fn nodes(&self) -> impl Future<Output = anyhow::Result<Vec<NodeRegistryEntry>>> + Send;
+    /// Checks the operation's signature and stores it in the state document.
+    fn submit_operation(
+        &self,
+        operation: &SignedOperation,
+    ) -> impl Future<Output = anyhow::Result<OpHash>> + Send;
+    /// What became of an operation, as far as this node knows.
+    fn operation_status(&self, hash: OpHash) -> OperationStatus;
+    /// The current `seq` of an object, and whether it is live.
+    fn object_version(&self, object: &ObjectKey) -> (u64, bool);
+    /// The live deployments, sorted by root.
+    fn deployments(&self) -> Vec<DeploymentInfo>;
 }
 
-impl Cluster for NodeRegistry {
+impl Cluster for Node {
     fn verify_removal(&self, removal: &NodeRemoval) -> anyhow::Result<PublicKey> {
-        NodeRegistry::verify_removal(self, removal)
+        self.registry.verify_removal(removal)
     }
 
     async fn remove_node(&self, removal: &NodeRemoval) -> anyhow::Result<bool> {
-        self.remove(removal).await
+        self.registry.remove(removal).await
     }
 
     async fn nodes(&self) -> anyhow::Result<Vec<NodeRegistryEntry>> {
-        self.list_nodes().await
+        self.registry.list_nodes().await
+    }
+
+    async fn submit_operation(&self, operation: &SignedOperation) -> anyhow::Result<OpHash> {
+        self.state.submit(operation).await
+    }
+
+    fn operation_status(&self, hash: OpHash) -> OperationStatus {
+        match self.state.snapshot().outcomes.get(&hash) {
+            None => OperationStatus::Unknown,
+            Some(Outcome::Applied) => OperationStatus::Applied,
+            Some(Outcome::Conflict { current }) => OperationStatus::Conflict {
+                current: current.map(|hash| hash.0),
+            },
+            Some(Outcome::Invalid { reason }) => OperationStatus::Invalid {
+                reason: reason.clone(),
+            },
+        }
+    }
+
+    fn object_version(&self, object: &ObjectKey) -> (u64, bool) {
+        let snapshot = self.state.snapshot();
+        match object {
+            ObjectKey::Deployment(root) => {
+                if let Some(deployment) = snapshot.deployments.get(root) {
+                    (deployment.seq, true)
+                } else if let Some(tombstone) = snapshot.deleted_deployments.get(root) {
+                    (tombstone.seq, false)
+                } else {
+                    (0, false)
+                }
+            }
+        }
+    }
+
+    fn deployments(&self) -> Vec<DeploymentInfo> {
+        self.state
+            .snapshot()
+            .deployments
+            .iter()
+            .map(|(root, deployment)| DeploymentInfo {
+                root: root.clone(),
+                version: deployment.version.0,
+                containers: deployment.containers.clone(),
+                restarts: deployment.restarts,
+            })
+            .collect()
     }
 }
 
@@ -119,11 +180,14 @@ async fn serve(
     tokio::time::timeout(
         REQUEST_TIMEOUT,
         (&mut stream)
-            .take(MAX_REQUEST_BYTES)
+            .take(MAX_REQUEST_BYTES + 1)
             .read_to_end(&mut bytes),
     )
     .await
     .map_err(|_| anyhow::anyhow!("control request timed out"))??;
+    if bytes.len() as u64 > MAX_REQUEST_BYTES {
+        anyhow::bail!("control request larger than 1 MiB");
+    }
 
     let response = match postcard::from_bytes(&bytes)? {
         ControlRequest::NodeInfo => ControlResponse::NodeInfo {
@@ -146,6 +210,28 @@ async fn serve(
             Err(e) => ControlResponse::Error {
                 message: e.to_string(),
             },
+        },
+        ControlRequest::SubmitOperation { operation } => {
+            let submitted = match SignedOperation::from_bytes(&operation) {
+                Ok(operation) => cluster.submit_operation(&operation).await,
+                Err(e) => Err(e),
+            };
+            match submitted {
+                Ok(hash) => ControlResponse::OperationSubmitted { hash: hash.0 },
+                Err(e) => ControlResponse::Error {
+                    message: format!("{e:#}"),
+                },
+            }
+        }
+        ControlRequest::OperationStatus { hash } => ControlResponse::OperationStatus {
+            status: cluster.operation_status(OpHash(hash)),
+        },
+        ControlRequest::ObjectVersion { object } => {
+            let (seq, live) = cluster.object_version(&object);
+            ControlResponse::ObjectVersion { seq, live }
+        }
+        ControlRequest::Deployments => ControlResponse::Deployments {
+            deployments: cluster.deployments(),
         },
     };
 
@@ -207,6 +293,47 @@ pub async fn nodes(path: &Path) -> anyhow::Result<Vec<NodeRegistryEntry>> {
     }
 }
 
+/// Hands a signed operation to the daemon listening on `path`, which stores
+/// it in the state document. Returns its hash.
+pub async fn submit_operation(path: &Path, operation: &SignedOperation) -> anyhow::Result<OpHash> {
+    let request_ = ControlRequest::SubmitOperation {
+        operation: operation.to_bytes(),
+    };
+    match request(path, &request_).await? {
+        ControlResponse::OperationSubmitted { hash } => Ok(OpHash(hash)),
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` what became of an operation.
+pub async fn operation_status(path: &Path, hash: OpHash) -> anyhow::Result<OperationStatus> {
+    match request(path, &ControlRequest::OperationStatus { hash: hash.0 }).await? {
+        ControlResponse::OperationStatus { status } => Ok(status),
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` for an object's `seq` and whether it
+/// is live.
+pub async fn object_version(path: &Path, object: ObjectKey) -> anyhow::Result<(u64, bool)> {
+    match request(path, &ControlRequest::ObjectVersion { object }).await? {
+        ControlResponse::ObjectVersion { seq, live } => Ok((seq, live)),
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` for the live deployments, sorted by
+/// root.
+pub async fn deployments(path: &Path) -> anyhow::Result<Vec<DeploymentInfo>> {
+    match request(path, &ControlRequest::Deployments).await? {
+        ControlResponse::Deployments { mut deployments } => {
+            deployments.sort_by(|a, b| a.root.cmp(&b.root));
+            Ok(deployments)
+        }
+        response => unexpected(response),
+    }
+}
+
 fn unexpected<T>(response: ControlResponse) -> anyhow::Result<T> {
     match response {
         ControlResponse::Error { message } => Err(anyhow::anyhow!(message)),
@@ -233,23 +360,31 @@ async fn request(path: &Path, request: &ControlRequest) -> anyhow::Result<Contro
 
 #[cfg(test)]
 mod tests {
-    use super::{Cluster, ControlServer, node_info, nodes, remove_node, request};
+    use super::{
+        Cluster, ControlServer, MAX_REQUEST_BYTES, deployments, node_info, nodes, object_version,
+        operation_status, remove_node, request, submit_operation,
+    };
     use crate::cluster_id::ClusterId;
     use crate::node_info::NodeInfo;
     use crate::removal::{NodeRemoval, RemovalClaims};
     use crate::signed::tests::root_key;
     use iroh::{PublicKey, SecretKey};
     use ssh_key::PrivateKey;
+    use state::{Hlc, OpHash, Operation, SignedOperation, sign_with};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::{Arc, LazyLock, Mutex};
-    use types::{ControlRequest, ControlResponse, NodeRegistryEntry};
+    use types::{
+        ControlRequest, ControlResponse, DeploymentInfo, NodeRegistryEntry, ObjectKey,
+        OperationStatus,
+    };
 
     const CLUSTER: ClusterId = ClusterId::from_bytes([3; 16]);
     static ROOT_KEY: LazyLock<PrivateKey> = LazyLock::new(root_key);
 
-    /// A cluster that knows one other node and records removals.
+    /// A cluster that knows one other node and records removals and
+    /// submitted operations.
     #[derive(Debug, Clone, Default)]
-    struct FakeCluster(Arc<Mutex<Vec<PublicKey>>>);
+    struct FakeCluster(Arc<Mutex<Vec<PublicKey>>>, Arc<Mutex<Vec<Vec<u8>>>>);
 
     impl Cluster for FakeCluster {
         fn verify_removal(&self, removal: &NodeRemoval) -> anyhow::Result<PublicKey> {
@@ -272,6 +407,52 @@ mod tests {
                 addrs: vec!["10.0.0.1:11204".parse().unwrap()],
             }])
         }
+
+        async fn submit_operation(&self, operation: &SignedOperation) -> anyhow::Result<OpHash> {
+            self.1.lock().unwrap().push(operation.to_bytes());
+            Ok(operation.hash())
+        }
+
+        fn operation_status(&self, hash: OpHash) -> OperationStatus {
+            let known = self
+                .1
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|bytes| SignedOperation::from_bytes(bytes).unwrap().hash() == hash);
+            if known {
+                OperationStatus::Applied
+            } else {
+                OperationStatus::Unknown
+            }
+        }
+
+        fn object_version(&self, object: &ObjectKey) -> (u64, bool) {
+            match object {
+                ObjectKey::Deployment(root) if root.as_str() == "my-app" => (3, true),
+                ObjectKey::Deployment(_) => (0, false),
+            }
+        }
+
+        fn deployments(&self) -> Vec<DeploymentInfo> {
+            ["zeta", "alpha"]
+                .into_iter()
+                .map(|root| DeploymentInfo {
+                    root: root.parse().unwrap(),
+                    version: [1; 32],
+                    containers: Vec::new(),
+                    restarts: 0,
+                })
+                .collect()
+        }
+    }
+
+    fn operation(padding: usize) -> SignedOperation {
+        let deploy = Operation::Redeploy {
+            root: "my-app".parse().unwrap(),
+            seq: 4,
+        };
+        sign_with(&ROOT_KEY, &deploy, vec![0; padding], Hlc::default())
     }
 
     fn removal_of(key: &PrivateKey, node_id: PublicKey) -> NodeRemoval {
@@ -399,6 +580,65 @@ mod tests {
         let forged = removal_of(&root_key(), other_node());
         assert!(remove_node(&path, &forged).await.is_err());
         assert!(cluster.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn submits_an_operation_and_reports_its_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let cluster = FakeCluster::default();
+        let _server = ControlServer::start(&path, test_info(), cluster.clone()).unwrap();
+        let operation = operation(0);
+
+        let hash = submit_operation(&path, &operation).await.unwrap();
+
+        assert_eq!(hash, operation.hash());
+        assert_eq!(*cluster.1.lock().unwrap(), vec![operation.to_bytes()]);
+        assert_eq!(
+            operation_status(&path, hash).await.unwrap(),
+            OperationStatus::Applied
+        );
+        assert_eq!(
+            operation_status(&path, OpHash([9; 32])).await.unwrap(),
+            OperationStatus::Unknown
+        );
+        let object = ObjectKey::Deployment("my-app".parse().unwrap());
+        assert_eq!(object_version(&path, object).await.unwrap(), (3, true));
+        let roots: Vec<_> = deployments(&path)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|deployment| deployment.root.to_string())
+            .collect();
+        assert_eq!(roots, ["alpha", "zeta"]);
+    }
+
+    #[tokio::test]
+    async fn a_request_larger_than_the_limit_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let cluster = FakeCluster::default();
+        let _server = ControlServer::start(&path, test_info(), cluster.clone()).unwrap();
+        let encoded = |operation: &SignedOperation| {
+            postcard::to_stdvec(&ControlRequest::SubmitOperation {
+                operation: operation.to_bytes(),
+            })
+            .unwrap()
+            .len()
+        };
+        // An operation whose request is exactly 1 MiB still goes through.
+        let mut padding = MAX_REQUEST_BYTES as usize - encoded(&operation(0));
+        while encoded(&operation(padding)) > MAX_REQUEST_BYTES as usize {
+            padding -= 1;
+        }
+        let largest = operation(padding);
+        assert_eq!(encoded(&largest), 1024 * 1024);
+        submit_operation(&path, &largest).await.unwrap();
+
+        let too_large = operation(padding + 1);
+        assert_eq!(encoded(&too_large), 1024 * 1024 + 1);
+        assert!(submit_operation(&path, &too_large).await.is_err());
+        assert_eq!(cluster.1.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

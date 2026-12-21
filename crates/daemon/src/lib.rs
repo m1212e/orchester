@@ -147,7 +147,7 @@ pub async fn run_until(
             iroh_port,
             cluster_id: Some(cluster_id),
         },
-        node_registry.clone(),
+        node.clone(),
     )?;
     node_registry
         .register(

@@ -6,9 +6,6 @@
 //! `ops/<hex hash>` entries. The founder creates it and names it in the
 //! registry under `state-doc`; every other node opens it from there.
 
-// The control socket uses it from D3.4 on.
-#![allow(dead_code)]
-
 use anyhow::Context;
 use db::Db;
 use iroh::{EndpointAddr, PublicKey};
@@ -73,7 +70,9 @@ impl ClusterState {
     }
 
     /// Reads every `ops/` entry, folds, publishes, and keeps folding as
-    /// entries arrive.
+    /// entries arrive. The daemon itself builds the state before the control
+    /// socket and opens it after the first sync.
+    #[cfg(test)]
     pub(crate) async fn start(
         db: &Db,
         registry: &NodeRegistry,
