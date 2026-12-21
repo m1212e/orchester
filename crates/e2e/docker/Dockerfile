@@ -10,13 +10,19 @@ COPY builder /usr/local/bin/builder
 ENTRYPOINT ["builder"]
 
 # A machine: a node of the cluster, or the admin's machine. The orchester
-# binary comes from the builder's target volume.
-FROM debian:bookworm-slim AS machine
+# binary comes from the builder's target volume. Ubuntu 24.04 for its
+# containerd 2.x (docs/findings/S3.md: Debian bookworm's 1.6 has no transfer
+# service, and only 2.x reads hosts.toml for plain-HTTP registries);
+# busybox-static and curl build and push the test image (push-test-image).
+FROM ubuntu:24.04 AS machine
 RUN apt-get update \
     && apt-get install -y --no-install-recommends openssh-server openssh-client iproute2 iptables \
+       containerd runc busybox-static curl ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /run/sshd /root/.ssh \
     && ln -s /target/e2e/orchester /usr/local/bin/orchester
 COPY sshd.conf /etc/ssh/sshd_config.d/orchester.conf
 COPY ssh.conf /etc/ssh/ssh_config.d/orchester.conf
-COPY systemctl node-entrypoint admin-entrypoint router-entrypoint /usr/local/bin/
+# containerd reaches the test registry over plain HTTP.
+COPY registry-hosts.toml /etc/containerd/certs.d/registry:5000/hosts.toml
+COPY systemctl node-entrypoint admin-entrypoint router-entrypoint push-test-image /usr/local/bin/

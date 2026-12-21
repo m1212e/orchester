@@ -1,0 +1,5 @@
+# The e2e cluster's test registry (compose.yaml) speaks plain HTTP.
+server = "http://registry:5000"
+
+[host."http://registry:5000"]
+  capabilities = ["pull", "resolve"]

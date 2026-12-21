@@ -62,7 +62,12 @@ async fn run() -> anyhow::Result<()> {
         anyhow::bail!("orchester helper must run as root");
     }
     let config = HelperConfig::load(Path::new(helper::config::CONFIG_PATH))?;
-    helper::serve(Path::new(helper::SOCKET), config, helper::service::Service).await
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        served = helper::serve(Path::new(helper::SOCKET), config, helper::service::Service) => served,
+        _ = tokio::signal::ctrl_c() => Ok(()),
+        _ = terminate.recv() => Ok(()),
+    }
 }
 
 /// Writes the helper's config and system unit and starts it. `root_key` is

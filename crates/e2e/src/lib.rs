@@ -48,9 +48,13 @@ pub struct Cluster {
 
 impl Cluster {
     /// Starts the admin's machine and the given number of machines, at most
-    /// four. `name` tells the clusters of tests running side by side apart.
+    /// four, once the registry they pull test images from is healthy and
+    /// holds `registry:5000/orchester-test:1`. `name` tells the clusters of
+    /// tests running side by side apart.
     pub fn start(name: &str, nodes: usize) -> Self {
-        let machines: Vec<String> = (1..=nodes).map(machine).collect();
+        let machines: Vec<String> = std::iter::once("registry".to_string())
+            .chain((1..=nodes).map(machine))
+            .collect();
         Self::start_from(COMPOSE_FILE, name, &machines)
     }
 

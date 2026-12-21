@@ -604,8 +604,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "blocked"
-blocked_by = "Needs the S3 findings and a supervised check of the D7 spec"
+status = "done"
 
 [[task]]
 id = "D7.3"

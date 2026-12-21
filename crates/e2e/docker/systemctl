@@ -1,11 +1,22 @@
 #!/usr/bin/env bash
 # Stand-in for systemctl on a node: knows only what `orchester init` and
-# `orchester join` run to start the daemon as a user service. node-entrypoint
-# plays the service manager.
+# `orchester join` run to start the daemon as a user service and the helper
+# as a system service. node-entrypoint plays the service manager; the
+# markers live outside /run, which is a fresh tmpfs after every restart.
+markers=/var/lib/orchester-e2e
 case "$*" in
-    "--user daemon-reload") ;;
+    "--user daemon-reload" | "daemon-reload") ;;
     "--user enable --now orchester.service")
-        mkdir -p /run/orchester && touch /run/orchester/enabled
+        mkdir -p "$markers" && touch "$markers/enabled"
+        ;;
+    "enable --now orchester-helper")
+        mkdir -p "$markers" && touch "$markers/helper-enabled"
+        ;;
+    "restart orchester-helper")
+        # The service loop starts it again (Restart=always).
+        if [ -e "$markers/helper.pid" ]; then
+            kill -INT "$(cat "$markers/helper.pid")" 2>/dev/null || true
+        fi
         ;;
     *)
         echo "systemctl stand-in: unsupported arguments: $*" >&2
