@@ -395,3 +395,11 @@ delete earlier entries. Format:
 - Tests: the three named `scheduler::owner::tests`, red first with `--red` (`todo!` stubs); plus `types` `a_container_path_shows_space_and_name`.
 - Verified: `scripts/done-when D8.1` passes; testkit `cluster::nodes_see_each_other` failed once in `just check` (known flaky) and passed on the rerun.
 - Ruling: the hashed container path is its `Display` bytes (`<space>/<name>`), ties (none in practice) go to the higher node id — the spec writes `container path ‖ node id` — none.
+
+## 2026-12-22 02:50 UTC — D8.2 — done
+- New `daemon::placement`: `Placement { container, replica, node, fencing, sticky, written_by }` (postcard) under `placements/<space>/<name>/<replica>`; `FENCING_STEP = 1`; pure `resolve` (author must be `written_by` and a member, highest fencing, tie to the higher `blake3(container path ‖ written_by)`); `PlacementStore { get, all, write, changes }`. `NodeRegistry` gains generic `entries_under`, `entries_at`, `set_own`, `set_as` (tests) and a crate-visible `events_under`.
+- Tests: the five named `placement::tests`, red first with `--red` (`todo!` stubs).
+- Verified: `scripts/done-when D8.2` passes.
+- Ruling: an entry whose decoded container/replica differ from its key is dropped before `resolve` — a member could otherwise shadow another replica's key — none.
+- Ruling: membership of writers is checked with `Members::is_member` (join tokens, rotations), not the `nodes/` list — the spec says "a member" — a member that never wrote `nodes/` still counts.
+- Ruling: entries of one author with equal fencing and hash (impossible under one docs key) are ordered by their postcard bytes, so `resolve` is total — none.

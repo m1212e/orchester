@@ -725,9 +725,69 @@ impl NodeRegistry {
         Ok(names)
     }
 
+    /// Every entry under `prefix` whose content is here, by every author:
+    /// `(author, key, content)`. Node-written values (Part III) check the
+    /// author themselves.
+    pub(crate) async fn entries_under(
+        &self,
+        prefix: &[u8],
+    ) -> anyhow::Result<Vec<(AuthorId, Vec<u8>, Vec<u8>)>> {
+        let stream = self.doc.get_many(Query::key_prefix(prefix).build()).await?;
+        self.collect_entries(stream).await
+    }
+
+    /// Every entry under exactly `key` whose content is here, by every
+    /// author: `(author, content)`.
+    pub(crate) async fn entries_at(&self, key: &[u8]) -> anyhow::Result<Vec<(AuthorId, Vec<u8>)>> {
+        let stream = self.doc.get_many(Query::key_exact(key)).await?;
+        Ok(self
+            .collect_entries(stream)
+            .await?
+            .into_iter()
+            .map(|(author, _, content)| (author, content))
+            .collect())
+    }
+
+    async fn collect_entries(
+        &self,
+        stream: impl Stream<Item = anyhow::Result<iroh_docs::Entry>>,
+    ) -> anyhow::Result<Vec<(AuthorId, Vec<u8>, Vec<u8>)>> {
+        let mut stream = std::pin::pin!(stream);
+        let mut entries = Vec::new();
+        while let Some(entry) = stream.next().await.transpose()? {
+            // Content synced from another node may still be downloading.
+            let Ok(bytes) = self.blobs.blobs().get_bytes(entry.content_hash()).await else {
+                continue;
+            };
+            entries.push((entry.author(), entry.key().to_vec(), bytes.to_vec()));
+        }
+        Ok(entries)
+    }
+
+    /// Writes `value` under `key` as this node.
+    pub(crate) async fn set_own(&self, key: Vec<u8>, value: Vec<u8>) -> anyhow::Result<()> {
+        self.doc.set_bytes(self.author, key, value).await?;
+        Ok(())
+    }
+
+    /// Writes `value` under `key` as the node `key` itself would, for tests.
+    #[cfg(test)]
+    pub(crate) async fn set_as(
+        &self,
+        docs: &iroh_docs::protocol::Docs,
+        node_key: &iroh::SecretKey,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        let author = iroh_docs::Author::from_bytes(&node_key.to_bytes());
+        docs.author_import(author.clone()).await?;
+        self.doc.set_bytes(author.id(), key, value).await?;
+        Ok(())
+    }
+
     /// Fires whenever an entry under `prefix` arrives or is written here,
     /// once its content is here.
-    async fn events_under(
+    pub(crate) async fn events_under(
         &self,
         prefix: &'static [u8],
     ) -> anyhow::Result<impl Stream<Item = ()> + use<>> {

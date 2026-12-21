@@ -14,6 +14,7 @@ pub mod node_identity;
 pub mod node_info;
 mod node_registry;
 mod peers;
+mod placement;
 mod relay;
 pub mod removal;
 pub mod rotation;

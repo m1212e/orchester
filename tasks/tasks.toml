@@ -665,7 +665,7 @@ done_when = [
     "cargo test -p daemon placement::tests::store_round_trips_through_the_document",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D8.3"
