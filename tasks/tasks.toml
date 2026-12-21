@@ -114,7 +114,7 @@ done_when = [
     "cargo test -p daemon limit::tests::refuses_beyond_the_limit_and_frees_on_drop",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "R7"

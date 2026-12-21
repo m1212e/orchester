@@ -91,3 +91,10 @@ delete earlier entries. Format:
 - Verified: `cargo test -p config@0.1.0 -- --exact` on both tests, `just check`, full `just e2e` (14 passed). `scripts/done-when R5` itself cannot pass: `-p config` is ambiguous (Q23).
 - Ruling: verified with `-p config@0.1.0` instead of `-p config` — the named test is the same; `tasks.toml` is not agents' to edit — if wrong, Felix fixes the `done_when` entries (docs/questions.md Q23).
 - Ruling: `cluster_file_path_from` keeps its `working_dir` parameter (as `_working_dir`) — so the existing tests, which pass a working dir with a `cluster.toml`, stay unchanged and still show the file is ignored — a dead parameter.
+
+## 2026-12-21 11:58 UTC — R6 — done
+- New `crates/daemon/src/limit.rs`: `ConnectionLimit` (a shared `tokio::sync::Semaphore`, `new`, `try_enter`). `JoinProtocol` and `RemovalNotices` get a `limit` (`MAX_OPEN_REQUESTS` = 32 each, in `lib.rs`); beyond it `accept` closes the connection with code 2, "busy", before any work.
+- `control::serve` reads the request under a 5 s timeout and fails with "control request timed out" (logged by the caller as before).
+- Tests: `limit::tests::refuses_beyond_the_limit_and_frees_on_drop`, `control::tests::a_silent_client_is_dropped` (paused tokio clock), both red first.
+- Verified: `scripts/done-when R6 --red`, then `scripts/done-when R6` passes; full `just e2e` passes (14).
+- Ruling: the removal protocol's own unit tests build `RemovalNotices` with `ConnectionLimit::new(1)` — they send one notice each — none.

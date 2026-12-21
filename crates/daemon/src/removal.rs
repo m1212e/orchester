@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 use crate::cluster_id::ClusterId;
+use crate::limit::ConnectionLimit;
 use crate::node_registry::NodeRegistry;
 use crate::signed::{Claims, Signed};
 
@@ -78,6 +79,8 @@ pub(crate) struct RemovalNotices {
     /// node, so the removal may never reach its registry otherwise. `None`
     /// only where the protocol is tested on its own.
     pub(crate) registry: Option<NodeRegistry>,
+    /// Caps the notices served at once: the protocol is open to everyone.
+    pub(crate) limit: ConnectionLimit,
 }
 
 impl RemovalNotices {
@@ -92,6 +95,10 @@ impl RemovalNotices {
 
 impl ProtocolHandler for RemovalNotices {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let Some(_permit) = self.limit.try_enter() else {
+            connection.close(2u32.into(), b"busy");
+            return Ok(());
+        };
         match tokio::time::timeout(TIMEOUT, self.receive(&connection)).await {
             Ok(Ok(removal)) => {
                 tracing::warn!(from = %connection.remote_id(), "told that this node was removed");
@@ -189,6 +196,7 @@ mod tests {
             own_id: receiving.id(),
             removed: removed.clone(),
             registry: None,
+            limit: ConnectionLimit::new(1),
         };
         let router = Router::builder(receiving).accept(ALPN, notices).spawn();
 
@@ -226,6 +234,7 @@ mod tests {
             own_id: receiving.id(),
             removed: removed.clone(),
             registry: None,
+            limit: ConnectionLimit::new(1),
         };
         let router = Router::builder(receiving).accept(ALPN, notices).spawn();
 

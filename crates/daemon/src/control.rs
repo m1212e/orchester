@@ -5,6 +5,7 @@ use std::future::Future;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
@@ -17,6 +18,9 @@ use crate::removal::NodeRemoval;
 
 /// Requests are small; anything larger is not from our CLI.
 const MAX_REQUEST_BYTES: u64 = 16 * 1024;
+/// How long a client may take to send its request. Our CLI sends it at
+/// once; a client that stays silent must not hold a task forever.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The changes to the cluster the control socket can make.
 pub(crate) trait Cluster: Clone + Send + Sync + 'static {
@@ -112,10 +116,14 @@ async fn serve(
     cluster: &impl Cluster,
 ) -> anyhow::Result<()> {
     let mut bytes = Vec::new();
-    (&mut stream)
-        .take(MAX_REQUEST_BYTES)
-        .read_to_end(&mut bytes)
-        .await?;
+    tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        (&mut stream)
+            .take(MAX_REQUEST_BYTES)
+            .read_to_end(&mut bytes),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("control request timed out"))??;
 
     let response = match postcard::from_bytes(&bytes)? {
         ControlRequest::NodeInfo => ControlResponse::NodeInfo {
@@ -391,6 +399,29 @@ mod tests {
         let forged = removal_of(&root_key(), other_node());
         assert!(remove_node(&path, &forged).await.is_err());
         assert!(cluster.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_silent_client_is_dropped() {
+        tokio::time::pause();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let _server = ControlServer::start(&path, test_info(), FakeCluster::default()).unwrap();
+
+        // Connect, send nothing, and keep our side open.
+        let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let mut buffer = [0; 1];
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            tokio::io::AsyncReadExt::read(&mut stream, &mut buffer),
+        )
+        .await;
+
+        assert_eq!(
+            read.expect("the server closes the connection within 6 s")
+                .unwrap(),
+            0
+        );
     }
 
     #[tokio::test]

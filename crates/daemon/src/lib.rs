@@ -4,6 +4,7 @@ pub mod cluster_id;
 pub mod control;
 mod gate;
 pub mod join;
+mod limit;
 pub mod node_identity;
 pub mod node_info;
 mod node_registry;
@@ -27,6 +28,7 @@ use cluster_id::ClusterId;
 use control::ControlServer;
 use gate::MembershipGate;
 use join::JoinProtocol;
+use limit::ConnectionLimit;
 use node_info::NodeInfo;
 use node_registry::NodeRegistry;
 use removal::RemovalNotices;
@@ -37,6 +39,10 @@ use tokio::sync::Notify;
 /// ALPN identifying the orchester peer protocol. Bumping the version breaks
 /// compatibility with nodes running an older/newer daemon.
 const ALPN: &[u8] = b"orchester/peer/0";
+
+/// How many requests each open protocol (joining, removal notices) serves
+/// at once. Anyone can connect to them, so they must not tie up the node.
+const MAX_OPEN_REQUESTS: usize = 32;
 
 /// An endpoint builder that uses number 0's public relays and address
 /// lookup only if the config allows it.
@@ -146,6 +152,7 @@ pub async fn run_until(
             join::ALPN,
             JoinProtocol {
                 registry: node_registry.clone(),
+                limit: ConnectionLimit::new(MAX_OPEN_REQUESTS),
             },
         )
         .accept(
@@ -156,6 +163,7 @@ pub async fn run_until(
                 own_id,
                 removed: removed.clone(),
                 registry: Some(node_registry.clone()),
+                limit: ConnectionLimit::new(MAX_OPEN_REQUESTS),
             },
         )
         .accept(ALPN, PeerProtocol)

@@ -13,6 +13,7 @@ use ssh_key::PublicKey;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cluster_id::ClusterId;
+use crate::limit::ConnectionLimit;
 use crate::node_identity;
 use crate::node_registry::NodeRegistry;
 use crate::signed::{Claims, Signed};
@@ -127,6 +128,9 @@ enum JoinResponse {
 #[derive(Debug, Clone)]
 pub(crate) struct JoinProtocol {
     pub(crate) registry: NodeRegistry,
+    /// Caps the join requests served at once: the protocol is open to
+    /// everyone.
+    pub(crate) limit: ConnectionLimit,
 }
 
 impl JoinProtocol {
@@ -176,6 +180,10 @@ impl JoinProtocol {
 
 impl ProtocolHandler for JoinProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let Some(_permit) = self.limit.try_enter() else {
+            connection.close(2u32.into(), b"busy");
+            return Ok(());
+        };
         if let Err(e) = self.serve(&connection).await {
             tracing::warn!(peer = %connection.remote_id(), error = %e, "join request failed");
         }
