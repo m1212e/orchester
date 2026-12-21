@@ -140,7 +140,7 @@ done_when = [
     "test -s docs/findings/S1.md",
     "head -n 1 docs/findings/S1.md | grep -Eq '^Verdict: (works as specified|works with changes|does not work)$'",
 ]
-status = "todo"
+status = "done"
 
 # Roadmap phases D0–D14, in build order (orchester.md Part III). Felix
 # answered the design questions Q1–Q20 on 2026-12-20. Tasks that build on a

@@ -102,3 +102,9 @@ delete earlier entries. Format:
 ## 2026-12-21 11:59 UTC — R7 — done
 - `crates/config` is now the package `orchester-config` (directory unchanged); its `[lib] doctest = false` workaround is gone. `db`, `daemon`, `orchester` and `testkit` depend on `orchester-config` and use `orchester_config::…`; inside `crates/config`, `config::` still means the crates.io `config` dependency.
 - Verified: `scripts/done-when R7` passes (`cargo metadata` names `orchester-config`, no `doctest` line, `cargo test --workspace --doc`, `just check`). R5's tests now run as `cargo test -p orchester-config tests::…` (both pass); the `-p config` entries in R5's `done_when` now name only the crates.io crate (Q23).
+
+## 2026-12-21 12:06 UTC — S1 — done
+- Findings in `docs/findings/S1.md` (Verdict: works as specified); proof in `spikes/s1/` (outside the workspace; build with `CARGO_TARGET_DIR=../../target/spikes-s1`; needs `ssh-agent`, `ssh-add`, `ssh-keygen`).
+- `biscuit-auth` 7.0.0's `Sign` trait and `BiscuitBuilder::build<RK: Sign>` let ssh-agent sign the authority block: the signer gets exactly the v0/v1 payload, the agent returns a plain 64-byte Ed25519 signature over it, and `Biscuit::from(token, PublicKey::from_bytes(ed25519 key, Algorithm::Ed25519))` verifies, authorizes and attenuates. 6.0.0 has no such API. FIDO (`sk-ssh-ed25519`) root keys cannot sign root blocks (shown with a FIDO-style signer; no authenticator here).
+- Verified: `scripts/done-when S1` passes; the spike's 5 tests pass. Before this last commit of the batch: full `just check` and full `just e2e` (14 passed) pass.
+- Next: D4.1 stays blocked until Felix reads the findings; D4 should use `biscuit-auth` 7.0.0, whose `KeyPair` is now `PrivateKey`.

@@ -1,0 +1,24 @@
+[package]
+name = "spike-s1"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Spike S1 (orchester.md#s1): can ssh-agent sign a Biscuit root block?
+# Not a workspace member; run with `cargo test -- --nocapture`.
+[workspace]
+
+[dependencies]
+biscuit-auth = "=7.0.0"
+# The versions orchester uses (crates/orchester).
+ssh-agent-client-rs = "=1.1.4"
+ssh-key = { version = "0.6", features = ["ed25519"] }
+
+[dev-dependencies]
+# Only to show the payload: the protobuf types biscuit-auth exports.
+prost = "0.14"
+ed25519-dalek = "2"
+sha2 = "0.10"
+tempfile = "3"
+# Only for the tests, to show the exact payload from the token's protobuf.
+biscuit-auth = { version = "=7.0.0", features = ["unsafe-protobuf-access"] }
