@@ -22,6 +22,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@just
+      # containerd-client's build script needs protoc (docs/findings/S3.md).
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - run: just check
 
   e2e:
@@ -53,5 +55,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - if: steps.rules.outputs.done_task != ''
         uses: Swatinem/rust-cache@v2
+      - if: steps.rules.outputs.done_task != ''
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - if: steps.rules.outputs.done_task != ''
         run: scripts/done-when "${{ steps.rules.outputs.done_task }}" --skip-just

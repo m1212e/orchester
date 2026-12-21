@@ -7,6 +7,10 @@
 //! request can be answered with several responses (`Logs`, D7.3).
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fmt;
+use types::{ContainerStatus, SpacePath};
 
 /// The largest request or response, in bytes.
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
@@ -14,23 +18,134 @@ pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HelperRequest {
     Version,
+    PullImage {
+        image: String,
+    },
+    CreateContainer {
+        id: HelperContainerId,
+        spec: HelperContainerSpec,
+    },
+    Start {
+        id: HelperContainerId,
+    },
+    /// SIGTERM, then SIGKILL after `timeout_secs`.
+    Stop {
+        id: HelperContainerId,
+        timeout_secs: u32,
+    },
+    Delete {
+        id: HelperContainerId,
+    },
+    Status {
+        id: HelperContainerId,
+    },
+    /// Answered with a `LogLine` per line of the container's output so
+    /// far, then `Done`.
+    Logs {
+        id: HelperContainerId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HelperResponse {
     Version { version: String },
     Error { message: String },
+    Done,
+    Status { status: ContainerStatus },
+    LogLine { line: String },
+}
+
+/// A container of a placement: replica `replica` of `name` in `space`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HelperContainerId {
+    pub space: SpacePath,
+    pub name: String,
+    pub replica: u32,
+}
+
+impl HelperContainerId {
+    /// The containerd namespace of the container's space: `orchester-`
+    /// and the space path with `/` turned into `.`.
+    pub fn namespace(&self) -> String {
+        format!("orchester-{}", self.space.as_str().replace('/', "."))
+    }
+
+    /// The containerd id within the namespace: `<name>-<replica>`.
+    pub fn containerd_id(&self) -> String {
+        format!("{}-{}", self.name, self.replica)
+    }
+
+    /// A short hash of the id (16 hex digits) that names what the helper
+    /// makes for this container on the host, such as its network namespace.
+    pub fn hash(&self) -> String {
+        let digest = Sha256::digest(format!("{}/{}/{}", self.space, self.name, self.replica));
+        digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+impl fmt::Display for HelperContainerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}/{}", self.space, self.name, self.replica)
+    }
+}
+
+/// What a container runs, as the daemon may ask for it. The helper builds
+/// the OCI runtime spec from it (`oci::runtime_spec`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HelperContainerSpec {
+    pub image: String,
+    /// Replaces the image's entrypoint and cmd (`ContainerSpec::command`).
+    pub command: Option<Vec<String>>,
+    pub env: BTreeMap<String, String>,
+    pub memory_mb: Option<u64>,
+    pub cpu_millicores: Option<u32>,
+    /// Join the network namespace the helper made for this id (D6).
+    pub network: bool,
+    /// The container's `/etc/resolv.conf` (D11).
+    pub resolv_conf: Option<String>,
+    /// containerd container labels; keys start with `orchester.`.
+    pub labels: BTreeMap<String, String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Every variant; the request list grows with the enum.
-    #[allow(clippy::single_element_loop)]
+    fn id() -> HelperContainerId {
+        HelperContainerId {
+            space: "my-app/api".parse().unwrap(),
+            name: "web".into(),
+            replica: 2,
+        }
+    }
+
     #[test]
     fn requests_survive_a_postcard_round_trip() {
-        for request in [HelperRequest::Version] {
+        let spec = HelperContainerSpec {
+            image: "registry:5000/orchester-test:1".into(),
+            command: Some(vec!["busybox".into(), "httpd".into()]),
+            env: BTreeMap::from([("A".into(), "b".into())]),
+            memory_mb: Some(64),
+            cpu_millicores: Some(250),
+            network: true,
+            resolv_conf: Some("nameserver 10.213.0.1\n".into()),
+            labels: BTreeMap::from([("orchester.placement".into(), "x".into())]),
+        };
+        for request in [
+            HelperRequest::Version,
+            HelperRequest::PullImage {
+                image: spec.image.clone(),
+            },
+            HelperRequest::CreateContainer { id: id(), spec },
+            HelperRequest::Start { id: id() },
+            HelperRequest::Stop {
+                id: id(),
+                timeout_secs: 10,
+            },
+            HelperRequest::Delete { id: id() },
+            HelperRequest::Status { id: id() },
+            HelperRequest::Logs { id: id() },
+        ] {
             let bytes = postcard::to_allocvec(&request).unwrap();
             assert_eq!(
                 postcard::from_bytes::<HelperRequest>(&bytes).unwrap(),
@@ -44,6 +159,11 @@ mod tests {
             HelperResponse::Error {
                 message: "no".into(),
             },
+            HelperResponse::Done,
+            HelperResponse::Status {
+                status: ContainerStatus::Running,
+            },
+            HelperResponse::LogLine { line: "hi".into() },
         ] {
             let bytes = postcard::to_allocvec(&response).unwrap();
             assert_eq!(
@@ -51,5 +171,23 @@ mod tests {
                 response
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod id_tests {
+    use super::*;
+
+    #[test]
+    fn the_namespace_and_containerd_id_come_from_the_id() {
+        let id = HelperContainerId {
+            space: "my-app/api".parse().unwrap(),
+            name: "web".into(),
+            replica: 2,
+        };
+        assert_eq!(id.namespace(), "orchester-my-app.api");
+        assert_eq!(id.containerd_id(), "web-2");
+        assert_eq!(id.hash().len(), 16);
+        assert_eq!(id.to_string(), "my-app/api/web/2");
     }
 }

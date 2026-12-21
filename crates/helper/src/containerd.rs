@@ -1,0 +1,689 @@
+//! The helper's containerd client: the calls S3 found
+//! (docs/findings/S3.md), in the namespace of each container's space.
+
+use crate::oci::{self, ImageConfig};
+use crate::protocol::{HelperContainerId, HelperContainerSpec};
+use anyhow::{Context, bail};
+use containerd_client::{
+    services::v1::{
+        Container, CreateContainerRequest, CreateTaskRequest, DeleteContainerRequest,
+        DeleteTaskRequest, GetContainerRequest, GetImageRequest, GetRequest, KillRequest,
+        ReadContentRequest, StartRequest, TransferOptions, TransferRequest, WaitRequest,
+        container::Runtime,
+        containers_client::ContainersClient,
+        content_client::ContentClient,
+        images_client::ImagesClient,
+        snapshots::{
+            MountsRequest, PrepareSnapshotRequest, RemoveSnapshotRequest,
+            snapshots_client::SnapshotsClient,
+        },
+        tasks_client::TasksClient,
+        transfer_client::TransferClient,
+    },
+    to_any,
+    tonic::{Code, Request, Status, transport::Channel},
+    types::{
+        Platform,
+        transfer::{ImageStore, OciRegistry, RegistryResolver, UnpackConfiguration},
+        v1::Status as TaskStatus,
+    },
+    with_namespace,
+};
+use oci_spec::image::{ImageConfiguration, ImageIndex, ImageManifest};
+use sha2::{Digest, Sha256};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use types::ContainerStatus;
+
+/// containerd's socket.
+pub const SOCKET: &str = "/run/containerd/containerd.sock";
+/// The `hosts.toml` files that say how to reach a registry (containerd 2.x
+/// reads them for pulls through the transfer service; 1.7 ignores them).
+const HOSTS_DIR: &str = "/etc/containerd/certs.d";
+const SNAPSHOTTER: &str = "overlayfs";
+const RUNTIME: &str = "io.containerd.runc.v2";
+const SPEC_TYPE: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
+/// Where each container's stdout and stderr go.
+const LOG_DIR: &str = "/var/log/orchester/containers";
+/// The namespace `PullImage` pulls into. Images (and their snapshots)
+/// belong to a namespace, so creating a container pulls the image into its
+/// space's namespace too, which reuses the blobs pulled here. No space
+/// maps onto it: those namespaces start with `orchester-`.
+pub const PULL_NAMESPACE: &str = "orchester";
+
+/// Checks a container request before any call to containerd.
+pub fn validate(id: &HelperContainerId, spec: &HelperContainerSpec) -> anyhow::Result<()> {
+    validate_id(id)?;
+    validate_image(&spec.image)?;
+    if let Some(command) = &spec.command {
+        anyhow::ensure!(
+            (1..=64).contains(&command.len()),
+            "a command has 1 to 64 arguments"
+        );
+        anyhow::ensure!(
+            command.iter().all(|arg| arg.len() <= 4096),
+            "a command argument has at most 4096 bytes"
+        );
+    }
+    for key in spec.env.keys() {
+        let mut chars = key.chars();
+        let valid = chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        anyhow::ensure!(valid, "{key:?} is not a valid environment variable name");
+    }
+    for key in spec.labels.keys() {
+        anyhow::ensure!(
+            key.starts_with("orchester."),
+            "label {key:?} does not start with `orchester.`"
+        );
+    }
+    Ok(())
+}
+
+/// Checks a container id: a namespace of orchester's own and a name that
+/// is one segment of a space path.
+pub fn validate_id(id: &HelperContainerId) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        id.namespace().starts_with("orchester-"),
+        "not an orchester namespace"
+    );
+    anyhow::ensure!(
+        types::is_valid_segment(&id.name),
+        "{:?} is not a valid container name",
+        id.name
+    );
+    Ok(())
+}
+
+/// Checks an image reference: plain, at most 255 bytes, no whitespace.
+pub fn validate_image(image: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !image.is_empty() && image.len() <= 255,
+        "an image reference has 1 to 255 bytes"
+    );
+    anyhow::ensure!(
+        image
+            .chars()
+            .all(|c| c.is_ascii_graphic() && c != '"' && c != '\\'),
+        "{image:?} is not a plain image reference"
+    );
+    Ok(())
+}
+
+/// The fully qualified form containerd's resolver needs: `busybox` →
+/// `docker.io/library/busybox:latest`.
+pub fn normalize_image(image: &str) -> String {
+    let (first, _) = image.split_once('/').unwrap_or(("", image));
+    let has_domain =
+        image.contains('/') && (first.contains('.') || first.contains(':') || first == "localhost");
+    let mut name = if has_domain {
+        image.to_string()
+    } else if image.contains('/') {
+        format!("docker.io/{image}")
+    } else {
+        format!("docker.io/library/{image}")
+    };
+    let last = name.rsplit('/').next().unwrap_or("");
+    if !last.contains(':') && !name.contains('@') {
+        name.push_str(":latest");
+    }
+    name
+}
+
+/// The file a container's output goes to.
+pub fn log_path(id: &HelperContainerId) -> PathBuf {
+    Path::new(LOG_DIR)
+        .join(id.namespace())
+        .join(format!("{}.log", id.containerd_id()))
+}
+
+fn platform() -> Platform {
+    Platform {
+        os: "linux".into(),
+        architecture: architecture().into(),
+        ..Default::default()
+    }
+}
+
+fn architecture() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+/// A connection to containerd.
+#[derive(Clone)]
+pub struct Containerd {
+    channel: Channel,
+}
+
+impl Containerd {
+    pub async fn connect(socket: &Path) -> anyhow::Result<Self> {
+        let channel = containerd_client::connect(socket)
+            .await
+            .with_context(|| format!("Could not reach containerd at {}", socket.display()))?;
+        Ok(Self { channel })
+    }
+
+    /// Pulls and unpacks an image into `namespace`.
+    pub async fn pull(&self, namespace: &str, image: &str) -> anyhow::Result<()> {
+        validate_image(image)?;
+        let image = normalize_image(image);
+        let source = OciRegistry {
+            reference: image.clone(),
+            resolver: Some(RegistryResolver {
+                host_dir: HOSTS_DIR.into(),
+                ..Default::default()
+            }),
+        };
+        let destination = ImageStore {
+            name: image.clone(),
+            platforms: vec![platform()],
+            unpacks: vec![UnpackConfiguration {
+                platform: Some(platform()),
+                snapshotter: SNAPSHOTTER.into(),
+            }],
+            ..Default::default()
+        };
+        let request = TransferRequest {
+            source: Some(to_any(&source)),
+            destination: Some(to_any(&destination)),
+            options: Some(TransferOptions::default()),
+        };
+        TransferClient::new(self.channel.clone())
+            .transfer(with_namespace!(request, namespace))
+            .await
+            .map_err(|e| anyhow::anyhow!("Could not pull {image}: {}", e.message()))?;
+        Ok(())
+    }
+
+    /// Creates the container: its snapshot on top of the image (pulled into
+    /// the space's namespace first, if it is not there yet) and its runtime
+    /// spec.
+    pub async fn create(
+        &self,
+        id: &HelperContainerId,
+        spec: &HelperContainerSpec,
+    ) -> anyhow::Result<()> {
+        validate(id, spec)?;
+        let namespace = id.namespace();
+        if spec.network {
+            let netns = oci::netns_path(id);
+            anyhow::ensure!(
+                netns.exists(),
+                "no network for {id}; send ContainerNetwork first"
+            );
+        }
+        let image = normalize_image(&spec.image);
+        let config = match self.image_config(&namespace, &image).await? {
+            Some(config) => config,
+            None => {
+                self.pull(&namespace, &image).await?;
+                self.image_config(&namespace, &image)
+                    .await?
+                    .with_context(|| format!("{image} is missing after its pull"))?
+            }
+        };
+        let runtime_spec = oci::runtime_spec(id, spec, &ImageConfig::from_oci(&config))?;
+        if let Some(resolv_conf) = &spec.resolv_conf {
+            let path = oci::resolv_conf_path(id);
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(&path, resolv_conf)?;
+        }
+
+        let key = id.containerd_id();
+        let prepare = PrepareSnapshotRequest {
+            snapshotter: SNAPSHOTTER.into(),
+            key: key.clone(),
+            parent: chain_id(config.rootfs().diff_ids())?,
+            labels: Default::default(),
+        };
+        SnapshotsClient::new(self.channel.clone())
+            .prepare(with_namespace!(prepare, namespace))
+            .await
+            .map_err(|e| failed("prepare the snapshot of", id, &e))?;
+
+        let container = Container {
+            id: key.clone(),
+            image,
+            labels: spec.labels.clone().into_iter().collect(),
+            runtime: Some(Runtime {
+                name: RUNTIME.into(),
+                options: None,
+            }),
+            spec: Some(prost_types::Any {
+                type_url: SPEC_TYPE.into(),
+                value: serde_json::to_vec(&runtime_spec)?,
+            }),
+            snapshotter: SNAPSHOTTER.into(),
+            snapshot_key: key.clone(),
+            ..Default::default()
+        };
+        let created = ContainersClient::new(self.channel.clone())
+            .create(with_namespace!(
+                CreateContainerRequest {
+                    container: Some(container)
+                },
+                namespace
+            ))
+            .await;
+        if let Err(e) = created {
+            // Leave nothing behind.
+            let _ = self.remove_snapshot(&namespace, &key).await;
+            return Err(failed("create", id, &e));
+        }
+        Ok(())
+    }
+
+    /// Starts the container's task, replacing a stopped one.
+    pub async fn start(&self, id: &HelperContainerId) -> anyhow::Result<()> {
+        validate_id(id)?;
+        let namespace = id.namespace();
+        let key = id.containerd_id();
+        let mut tasks = TasksClient::new(self.channel.clone());
+        match self.task(id).await? {
+            Some((TaskStatus::Running | TaskStatus::Paused | TaskStatus::Pausing, _)) => {
+                bail!("{id} is already running")
+            }
+            // A task that exited, or one created but never started.
+            Some(_) => {
+                self.stop(id, Duration::ZERO).await?;
+                self.delete_task(id).await?;
+            }
+            None => {}
+        }
+
+        let mounts = SnapshotsClient::new(self.channel.clone())
+            .mounts(with_namespace!(
+                MountsRequest {
+                    snapshotter: SNAPSHOTTER.into(),
+                    key: key.clone(),
+                },
+                namespace
+            ))
+            .await
+            .map_err(|e| failed("find the snapshot of", id, &e))?
+            .into_inner()
+            .mounts;
+        let log = log_path(id);
+        if let Some(dir) = log.parent() {
+            std::fs::create_dir_all(dir)?;
+            // Container output can hold secrets: root only.
+            std::fs::set_permissions(LOG_DIR, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let uri = format!("file://{}", log.display());
+        let create = CreateTaskRequest {
+            container_id: key.clone(),
+            rootfs: mounts,
+            stdout: uri.clone(),
+            stderr: uri,
+            ..Default::default()
+        };
+        tasks
+            .create(with_namespace!(create, namespace))
+            .await
+            .map_err(|e| failed("create the task of", id, &e))?;
+        tasks
+            .start(with_namespace!(
+                StartRequest {
+                    container_id: key,
+                    ..Default::default()
+                },
+                namespace
+            ))
+            .await
+            .map_err(|e| failed("start", id, &e))?;
+        Ok(())
+    }
+
+    /// Stops the container's task: SIGTERM, then SIGKILL after `timeout`.
+    /// Nothing to do if it has no running task.
+    pub async fn stop(&self, id: &HelperContainerId, timeout: Duration) -> anyhow::Result<()> {
+        validate_id(id)?;
+        match self.task(id).await? {
+            Some((TaskStatus::Stopped, _)) | None => return Ok(()),
+            Some(_) => {}
+        }
+        let namespace = id.namespace();
+        let key = id.containerd_id();
+        // Wait first, so the exit cannot slip by between kill and wait.
+        let mut waiter = TasksClient::new(self.channel.clone());
+        let wait_request = WaitRequest {
+            container_id: key.clone(),
+            ..Default::default()
+        };
+        let wait_namespace = namespace.clone();
+        let mut wait = tokio::spawn(async move {
+            waiter
+                .wait(with_namespace!(wait_request, wait_namespace))
+                .await
+                .map(|response| response.into_inner().exit_status)
+        });
+        let mut tasks = TasksClient::new(self.channel.clone());
+        let kill = |signal: u32| KillRequest {
+            container_id: key.clone(),
+            signal,
+            all: signal == 9,
+            ..Default::default()
+        };
+        tasks
+            .kill(with_namespace!(kill(15), namespace))
+            .await
+            .map_err(|e| failed("send SIGTERM to", id, &e))?;
+        if tokio::time::timeout(timeout, &mut wait).await.is_ok() {
+            return Ok(());
+        }
+        tasks
+            .kill(with_namespace!(kill(9), namespace))
+            .await
+            .map_err(|e| failed("send SIGKILL to", id, &e))?;
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .with_context(|| format!("{id} did not stop after SIGKILL"))?
+            .context("waiting for the task")?
+            .map_err(|e| failed("wait for", id, &e))?;
+        Ok(())
+    }
+
+    /// Deletes the container: its task (killed if it still runs), the
+    /// container, its snapshot, its log and its resolv.conf.
+    pub async fn delete(&self, id: &HelperContainerId) -> anyhow::Result<()> {
+        validate_id(id)?;
+        let namespace = id.namespace();
+        let key = id.containerd_id();
+        if let Some((status, _)) = self.task(id).await? {
+            if status != TaskStatus::Stopped {
+                self.stop(id, Duration::ZERO).await?;
+            }
+            self.delete_task(id).await?;
+        }
+        let deleted = ContainersClient::new(self.channel.clone())
+            .delete(with_namespace!(
+                DeleteContainerRequest { id: key.clone() },
+                namespace
+            ))
+            .await;
+        match deleted {
+            Ok(_) => {}
+            Err(e) if e.code() == Code::NotFound => {}
+            Err(e) => return Err(failed("delete", id, &e)),
+        }
+        self.remove_snapshot(&namespace, &key).await?;
+        for file in [log_path(id), oci::resolv_conf_path(id)] {
+            match std::fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The container's state: `Running` while its task runs, `Stopped` when
+    /// it exited with 0 or has no task, `Failed` after another exit status.
+    pub async fn status(&self, id: &HelperContainerId) -> anyhow::Result<ContainerStatus> {
+        validate_id(id)?;
+        let exists = ContainersClient::new(self.channel.clone())
+            .get(with_namespace!(
+                GetContainerRequest {
+                    id: id.containerd_id()
+                },
+                id.namespace()
+            ))
+            .await;
+        match exists {
+            Ok(_) => {}
+            Err(e) if e.code() == Code::NotFound => bail!("There is no container {id}"),
+            Err(e) => return Err(failed("look up", id, &e)),
+        }
+        Ok(match self.task(id).await? {
+            None | Some((TaskStatus::Created, _)) => ContainerStatus::Stopped,
+            Some((TaskStatus::Running | TaskStatus::Pausing | TaskStatus::Paused, _)) => {
+                ContainerStatus::Running
+            }
+            Some((TaskStatus::Stopped, 0)) => ContainerStatus::Stopped,
+            Some((TaskStatus::Stopped, _)) => ContainerStatus::Failed,
+            Some((TaskStatus::Unknown, _)) => ContainerStatus::Unknown,
+        })
+    }
+
+    /// The task's status and exit status, if the container has a task.
+    async fn task(&self, id: &HelperContainerId) -> anyhow::Result<Option<(TaskStatus, u32)>> {
+        let got = TasksClient::new(self.channel.clone())
+            .get(with_namespace!(
+                GetRequest {
+                    container_id: id.containerd_id(),
+                    ..Default::default()
+                },
+                id.namespace()
+            ))
+            .await;
+        match got {
+            Ok(response) => {
+                let process = response
+                    .into_inner()
+                    .process
+                    .context("containerd returned a task without a process")?;
+                let status = TaskStatus::try_from(process.status).unwrap_or(TaskStatus::Unknown);
+                Ok(Some((status, process.exit_status)))
+            }
+            Err(e) if e.code() == Code::NotFound => Ok(None),
+            Err(e) => Err(failed("look up the task of", id, &e)),
+        }
+    }
+
+    async fn delete_task(&self, id: &HelperContainerId) -> anyhow::Result<()> {
+        let deleted = TasksClient::new(self.channel.clone())
+            .delete(with_namespace!(
+                DeleteTaskRequest {
+                    container_id: id.containerd_id()
+                },
+                id.namespace()
+            ))
+            .await;
+        match deleted {
+            Ok(_) => Ok(()),
+            Err(e) if e.code() == Code::NotFound => Ok(()),
+            Err(e) => Err(failed("delete the task of", id, &e)),
+        }
+    }
+
+    async fn remove_snapshot(&self, namespace: &str, key: &str) -> anyhow::Result<()> {
+        let removed = SnapshotsClient::new(self.channel.clone())
+            .remove(with_namespace!(
+                RemoveSnapshotRequest {
+                    snapshotter: SNAPSHOTTER.into(),
+                    key: key.into(),
+                },
+                namespace
+            ))
+            .await;
+        match removed {
+            Ok(_) => Ok(()),
+            Err(e) if e.code() == Code::NotFound => Ok(()),
+            Err(e) => bail!("Could not remove the snapshot {key}: {}", e.message()),
+        }
+    }
+
+    /// The config of a pulled image: image record → (index →) manifest →
+    /// config blob. `None` if the image is not in the namespace.
+    async fn image_config(
+        &self,
+        namespace: &str,
+        image: &str,
+    ) -> anyhow::Result<Option<ImageConfiguration>> {
+        let got = ImagesClient::new(self.channel.clone())
+            .get(with_namespace!(
+                GetImageRequest { name: image.into() },
+                namespace
+            ))
+            .await;
+        let record = match got {
+            Ok(response) => response
+                .into_inner()
+                .image
+                .context("containerd returned no image")?,
+            Err(e) if e.code() == Code::NotFound => return Ok(None),
+            Err(e) => bail!("Could not look up {image}: {}", e.message()),
+        };
+        let target = record.target.context("image without a target")?;
+        let mut manifest_digest = target.digest;
+        let blob = self.read_blob(namespace, &manifest_digest).await?;
+        let value: serde_json::Value = serde_json::from_slice(&blob)?;
+        let blob = if value.get("manifests").is_some() {
+            let index: ImageIndex = serde_json::from_value(value)?;
+            let entry = index
+                .manifests()
+                .iter()
+                .find(|m| {
+                    m.platform().as_ref().is_some_and(|p| {
+                        p.os().to_string() == "linux"
+                            && p.architecture().to_string() == architecture()
+                    })
+                })
+                .with_context(|| format!("{image} has no manifest for linux/{}", architecture()))?;
+            manifest_digest = entry.digest().to_string();
+            self.read_blob(namespace, &manifest_digest).await?
+        } else {
+            blob
+        };
+        let manifest: ImageManifest = serde_json::from_slice(&blob)?;
+        let config = self
+            .read_blob(namespace, manifest.config().digest().as_ref())
+            .await?;
+        Ok(Some(serde_json::from_slice(&config)?))
+    }
+
+    async fn read_blob(&self, namespace: &str, digest: &str) -> anyhow::Result<Vec<u8>> {
+        let mut stream = ContentClient::new(self.channel.clone())
+            .read(with_namespace!(
+                ReadContentRequest {
+                    digest: digest.into(),
+                    ..Default::default()
+                },
+                namespace
+            ))
+            .await
+            .map_err(|e| anyhow::anyhow!("Could not read {digest}: {}", e.message()))?
+            .into_inner();
+        let mut data = Vec::new();
+        while let Some(chunk) = stream.message().await? {
+            data.extend_from_slice(&chunk.data);
+            anyhow::ensure!(data.len() <= 4 << 20, "{digest} is larger than 4 MiB");
+        }
+        Ok(data)
+    }
+}
+
+fn failed(what: &str, id: &HelperContainerId, status: &Status) -> anyhow::Error {
+    anyhow::anyhow!("Could not {what} {id}: {}", status.message())
+}
+
+/// The snapshot an unpacked image's top layer has: the identity chain of
+/// its layers' uncompressed digests.
+fn chain_id(diff_ids: &[String]) -> anyhow::Result<String> {
+    let (first, rest) = diff_ids.split_first().context("an image without layers")?;
+    Ok(rest.iter().fold(first.clone(), |chain, diff_id| {
+        format!("sha256:{:x}", Sha256::digest(format!("{chain} {diff_id}")))
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn id() -> HelperContainerId {
+        HelperContainerId {
+            space: "my-app".parse().unwrap(),
+            name: "web".into(),
+            replica: 0,
+        }
+    }
+
+    fn spec() -> HelperContainerSpec {
+        HelperContainerSpec {
+            image: "registry:5000/orchester-test:1".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn refuses_an_invalid_image_or_env_key() {
+        assert!(validate(&id(), &spec()).is_ok());
+
+        for image in ["", "busybox latest", "a\nb", &"a".repeat(256)] {
+            let spec = HelperContainerSpec {
+                image: image.into(),
+                ..spec()
+            };
+            assert!(validate(&id(), &spec).is_err(), "accepted image {image:?}");
+            assert!(validate_image(image).is_err());
+        }
+        for key in ["", "1A", "A-B", "A B", "A=B", "Ä"] {
+            let spec = HelperContainerSpec {
+                env: BTreeMap::from([(key.to_string(), "x".to_string())]),
+                ..spec()
+            };
+            assert!(validate(&id(), &spec).is_err(), "accepted env key {key:?}");
+        }
+        for command in [vec![], vec!["x".to_string(); 65], vec!["x".repeat(4097)]] {
+            let spec = HelperContainerSpec {
+                command: Some(command),
+                ..spec()
+            };
+            assert!(validate(&id(), &spec).is_err());
+        }
+        let spec = HelperContainerSpec {
+            labels: BTreeMap::from([("io.containerd.x".to_string(), "y".to_string())]),
+            ..spec()
+        };
+        assert!(
+            validate(&id(), &spec).is_err(),
+            "accepted a label outside orchester."
+        );
+        let bad_name = HelperContainerId {
+            name: "../x".into(),
+            ..id()
+        };
+        assert!(validate(&bad_name, &self::spec()).is_err());
+    }
+
+    #[test]
+    fn short_image_names_are_qualified() {
+        assert_eq!(
+            normalize_image("busybox"),
+            "docker.io/library/busybox:latest"
+        );
+        assert_eq!(
+            normalize_image("bitnami/redis:7"),
+            "docker.io/bitnami/redis:7"
+        );
+        assert_eq!(
+            normalize_image("registry:5000/orchester-test:1"),
+            "registry:5000/orchester-test:1"
+        );
+        assert_eq!(normalize_image("ghcr.io/a/b"), "ghcr.io/a/b:latest");
+        assert_eq!(
+            normalize_image("localhost/x@sha256:00"),
+            "localhost/x@sha256:00"
+        );
+    }
+
+    #[test]
+    fn the_chain_id_chains_the_diff_ids() {
+        assert_eq!(chain_id(&["sha256:a".into()]).unwrap(), "sha256:a");
+        let two = chain_id(&["sha256:a".into(), "sha256:b".into()]).unwrap();
+        assert_eq!(
+            two,
+            format!("sha256:{:x}", Sha256::digest("sha256:a sha256:b"))
+        );
+        assert!(chain_id(&[]).is_err());
+    }
+}

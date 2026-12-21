@@ -3,6 +3,7 @@
 
 use anyhow::Context;
 use clap::{Args, Subcommand};
+use helper::protocol::{HelperContainerId, HelperContainerSpec};
 use helper::{HelperConfig, HelperRequest, HelperResponse};
 use std::path::Path;
 use std::process::Command;
@@ -41,7 +42,14 @@ pub enum HelperCommand {
         user: String,
     },
     /// check that the helper answers the daemon's user.
-    Check,
+    Check {
+        #[arg(
+            long,
+            value_name = "REF",
+            help = "Also pull this image, run it for 2 s and remove it again"
+        )]
+        image: Option<String>,
+    },
 }
 
 pub async fn handle(args: &HelperArgs) -> anyhow::Result<()> {
@@ -52,7 +60,7 @@ pub async fn handle(args: &HelperArgs) -> anyhow::Result<()> {
             println!("Installed the orchester helper for {user}");
             Ok(())
         }
-        Some(HelperCommand::Check) => check().await,
+        Some(HelperCommand::Check { image }) => check(image.as_deref()).await,
     }
 }
 
@@ -64,7 +72,7 @@ async fn run() -> anyhow::Result<()> {
     let config = HelperConfig::load(Path::new(helper::config::CONFIG_PATH))?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
-        served = helper::serve(Path::new(helper::SOCKET), config, helper::service::Service) => served,
+        served = helper::serve(Path::new(helper::SOCKET), config, helper::service::Service::default()) => served,
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = terminate.recv() => Ok(()),
     }
@@ -94,14 +102,85 @@ pub(crate) fn install(user: &str, root_key: String) -> anyhow::Result<()> {
     run_systemctl(&["restart", SERVICE_NAME])
 }
 
-/// Asks the helper for its version, as the daemon's user.
-async fn check() -> anyhow::Result<()> {
-    match helper::request(Path::new(helper::SOCKET), &HelperRequest::Version).await? {
-        HelperResponse::Version { version } => {
-            println!("Helper {version} is reachable");
-            Ok(())
+/// Asks the helper for its version, as the daemon's user, and runs an
+/// image if one is given.
+async fn check(image: Option<&str>) -> anyhow::Result<()> {
+    match ask(HelperRequest::Version).await? {
+        HelperResponse::Version { version } => println!("Helper {version} is reachable"),
+        other => anyhow::bail!("The helper answered {other:?} to Version"),
+    }
+    let Some(image) = image else {
+        return Ok(());
+    };
+
+    let id = HelperContainerId {
+        space: "helper-check".parse()?,
+        name: "check".into(),
+        replica: 0,
+    };
+    // What an interrupted check may have left behind.
+    ask_done(HelperRequest::Delete { id: id.clone() }).await?;
+    ask_done(HelperRequest::PullImage {
+        image: image.into(),
+    })
+    .await?;
+    let spec = HelperContainerSpec {
+        image: image.into(),
+        ..Default::default()
+    };
+    ask_done(HelperRequest::CreateContainer {
+        id: id.clone(),
+        spec,
+    })
+    .await?;
+    let ran = run_for_a_while(&id).await;
+    let deleted = ask_done(HelperRequest::Delete { id }).await;
+    ran?;
+    deleted?;
+    println!("ran {image}");
+    Ok(())
+}
+
+/// Starts the check's container, sees it running after 2 s and stops it.
+async fn run_for_a_while(id: &HelperContainerId) -> anyhow::Result<()> {
+    ask_done(HelperRequest::Start { id: id.clone() }).await?;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let status = match ask(HelperRequest::Status { id: id.clone() }).await? {
+        HelperResponse::Status { status } => status,
+        other => anyhow::bail!("The helper answered {other:?} to Status"),
+    };
+    if status != types::ContainerStatus::Running {
+        let mut logs = helper::client::Responses::open(
+            Path::new(helper::SOCKET),
+            &HelperRequest::Logs { id: id.clone() },
+        )
+        .await?;
+        let mut output = String::new();
+        while let Some(HelperResponse::LogLine { line }) = logs.next().await? {
+            output.push_str(&line);
+            output.push('\n');
         }
+        anyhow::bail!("The container is {status:?} after 2 s, not running. Its output:\n{output}");
+    }
+    ask_done(HelperRequest::Stop {
+        id: id.clone(),
+        timeout_secs: 2,
+    })
+    .await
+}
+
+/// Sends a request to the helper; its `Error` becomes an error.
+async fn ask(request: HelperRequest) -> anyhow::Result<HelperResponse> {
+    match helper::request(Path::new(helper::SOCKET), &request).await? {
         HelperResponse::Error { message } => anyhow::bail!("The helper refused: {message}"),
+        response => Ok(response),
+    }
+}
+
+async fn ask_done(request: HelperRequest) -> anyhow::Result<()> {
+    match ask(request).await? {
+        HelperResponse::Done => Ok(()),
+        other => anyhow::bail!("The helper answered {other:?}"),
     }
 }
 
@@ -187,7 +266,11 @@ mod tests {
         ));
         assert!(matches!(
             Cli::parse_from(["helper", "check"]).args.command,
-            Some(HelperCommand::Check)
+            Some(HelperCommand::Check { image: None })
+        ));
+        assert!(matches!(
+            Cli::parse_from(["helper", "check", "--image", "busybox"]).args.command,
+            Some(HelperCommand::Check { image: Some(image) }) if image == "busybox"
         ));
     }
 }

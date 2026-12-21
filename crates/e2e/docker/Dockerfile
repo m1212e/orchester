@@ -5,6 +5,17 @@
 FROM rust:1-slim-bookworm AS builder
 RUN rustup component add llvm-tools-preview \
     && cargo install cargo-llvm-cov --locked
+# protoc for containerd-client's build script (docs/findings/S3.md): the
+# release binary the protoc-bin-vendored crate ships, so the image needs
+# nothing but crates.io.
+RUN cargo new --quiet /tmp/protoc \
+    && cd /tmp/protoc \
+    && cargo add --quiet protoc-bin-vendored@3 \
+    && echo 'fn main() { print!("{}", protoc_bin_vendored::protoc_bin_path().unwrap().display()) }' >src/main.rs \
+    && cp "$(cargo run --quiet)" /usr/local/bin/protoc \
+    && cd / && rm -rf /tmp/protoc \
+    && protoc --version
+ENV PROTOC=/usr/local/bin/protoc
 ENV CARGO_TARGET_DIR=/target
 COPY builder /usr/local/bin/builder
 ENTRYPOINT ["builder"]

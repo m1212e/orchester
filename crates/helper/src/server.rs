@@ -11,13 +11,19 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc;
 
 /// How long a client may take to send its request.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Answers the requests of the configured user.
+/// Answers the requests of the configured user: sends one response, or
+/// several (`Logs`), on `responses`. A send fails once the client is gone.
 pub trait Handler: Clone + Send + Sync + 'static {
-    fn handle(&self, request: HelperRequest) -> impl Future<Output = HelperResponse> + Send;
+    fn handle(
+        &self,
+        request: HelperRequest,
+        responses: mpsc::Sender<HelperResponse>,
+    ) -> impl Future<Output = ()> + Send;
 }
 
 /// Listens on `socket` until the task is dropped or accepting fails.
@@ -91,22 +97,30 @@ async fn connection(
     )
     .await
     .map_err(|_| anyhow::anyhow!("helper request timed out"))??;
-    let response = if bytes.len() > MAX_MESSAGE_BYTES {
-        HelperResponse::Error {
-            message: "helper request larger than 1 MiB".into(),
-        }
+    let request = if bytes.len() > MAX_MESSAGE_BYTES {
+        Err("helper request larger than 1 MiB".to_string())
     } else {
-        match postcard::from_bytes(&bytes) {
-            Ok(request) => handler.handle(request).await,
-            // A request this helper does not know: an older helper.
-            Err(e) => HelperResponse::Error {
-                message: format!(
-                    "The helper does not understand this request ({e}); upgrade it with `sudo orchester helper install`"
-                ),
-            },
-        }
+        // A request this helper does not know comes from a newer daemon.
+        postcard::from_bytes(&bytes).map_err(|e| {
+            format!("The helper does not understand this request ({e}); upgrade it with `sudo orchester helper install`")
+        })
     };
-    send(&mut stream, &response).await
+    let request = match request {
+        Ok(request) => request,
+        Err(message) => return send(&mut stream, &HelperResponse::Error { message }).await,
+    };
+
+    let (responses, mut outgoing) = mpsc::channel(16);
+    let writer = async {
+        while let Some(response) = outgoing.recv().await {
+            send(&mut stream, &response).await?;
+        }
+        anyhow::Ok(())
+    };
+    // When the writer fails (the client left), `outgoing` is dropped and the
+    // handler's next send fails.
+    let ((), written) = tokio::join!(handler.handle(request, responses), writer);
+    written
 }
 
 /// Writes one framed response.
@@ -131,12 +145,16 @@ mod tests {
     struct VersionOnly;
 
     impl Handler for VersionOnly {
-        async fn handle(&self, request: HelperRequest) -> HelperResponse {
-            match request {
+        async fn handle(&self, request: HelperRequest, responses: mpsc::Sender<HelperResponse>) {
+            let response = match request {
                 HelperRequest::Version => HelperResponse::Version {
                     version: crate::VERSION.into(),
                 },
-            }
+                _ => HelperResponse::Error {
+                    message: "not here".into(),
+                },
+            };
+            let _ = responses.send(response).await;
         }
     }
 

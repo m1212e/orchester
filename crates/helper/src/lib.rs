@@ -5,6 +5,8 @@
 
 pub mod client;
 pub mod config;
+pub mod containerd;
+pub mod oci;
 pub mod protocol;
 pub mod server;
 pub mod service;

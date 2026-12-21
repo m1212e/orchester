@@ -1,18 +1,125 @@
 //! What `orchester helper` answers.
 
-use crate::protocol::{HelperRequest, HelperResponse};
+use crate::containerd::{self, Containerd};
+use crate::protocol::{HelperContainerId, HelperRequest, HelperResponse};
 use crate::server::Handler;
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::io::AsyncBufReadExt;
+use tokio::sync::mpsc;
+
+/// The longest log line sent in one `LogLine`; longer lines are cut.
+const MAX_LOG_LINE: usize = 64 * 1024;
 
 /// The helper's requests, as the root service runs them.
-#[derive(Clone, Default)]
-pub struct Service;
+#[derive(Clone)]
+pub struct Service {
+    /// containerd's socket.
+    pub containerd: PathBuf,
+}
+
+impl Default for Service {
+    fn default() -> Self {
+        Self {
+            containerd: PathBuf::from(containerd::SOCKET),
+        }
+    }
+}
 
 impl Handler for Service {
-    async fn handle(&self, request: HelperRequest) -> HelperResponse {
-        match request {
+    async fn handle(&self, request: HelperRequest, responses: mpsc::Sender<HelperResponse>) {
+        let response = match self.answer(request, &responses).await {
+            Ok(response) => response,
+            Err(e) => HelperResponse::Error {
+                message: format!("{e:#}"),
+            },
+        };
+        let _ = responses.send(response).await;
+    }
+}
+
+impl Service {
+    /// Runs a request; returns the last (or only) response.
+    async fn answer(
+        &self,
+        request: HelperRequest,
+        responses: &mpsc::Sender<HelperResponse>,
+    ) -> anyhow::Result<HelperResponse> {
+        let containerd = || Containerd::connect(&self.containerd);
+        Ok(match request {
             HelperRequest::Version => HelperResponse::Version {
                 version: crate::VERSION.into(),
             },
+            HelperRequest::PullImage { image } => {
+                containerd()
+                    .await?
+                    .pull(containerd::PULL_NAMESPACE, &image)
+                    .await?;
+                HelperResponse::Done
+            }
+            HelperRequest::CreateContainer { id, spec } => {
+                containerd().await?.create(&id, &spec).await?;
+                HelperResponse::Done
+            }
+            HelperRequest::Start { id } => {
+                containerd().await?.start(&id).await?;
+                HelperResponse::Done
+            }
+            HelperRequest::Stop { id, timeout_secs } => {
+                containerd()
+                    .await?
+                    .stop(&id, Duration::from_secs(timeout_secs.into()))
+                    .await?;
+                HelperResponse::Done
+            }
+            HelperRequest::Delete { id } => {
+                containerd().await?.delete(&id).await?;
+                HelperResponse::Done
+            }
+            HelperRequest::Status { id } => HelperResponse::Status {
+                status: containerd().await?.status(&id).await?,
+            },
+            HelperRequest::Logs { id } => {
+                send_logs(&id, responses).await?;
+                HelperResponse::Done
+            }
+        })
+    }
+}
+
+/// Sends the container's output so far, a `LogLine` per line.
+async fn send_logs(
+    id: &HelperContainerId,
+    responses: &mpsc::Sender<HelperResponse>,
+) -> anyhow::Result<()> {
+    containerd::validate_id(id)?;
+    let path = containerd::log_path(id);
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("{id} has no output yet")
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut lines = tokio::io::BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if lines.read_until(b'\n', &mut line).await? == 0 {
+            return Ok(());
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        line.truncate(MAX_LOG_LINE);
+        let text = String::from_utf8_lossy(&line).into_owned();
+        if responses
+            .send(HelperResponse::LogLine { line: text })
+            .await
+            .is_err()
+        {
+            // The client left.
+            return Ok(());
         }
     }
 }
