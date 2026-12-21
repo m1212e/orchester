@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Starts containerd (CONTAINERD=2 packaged, CONTAINERD=1.7 Docker's static
+# build), makes a network namespace and runs the spike.
+set -euo pipefail
+
+# cgroup v2: runc can only enable controllers for its children if no
+# process sits in the container's root cgroup (the rule docker's dind
+# entrypoint follows too). CGROUP_INIT=0 shows what happens without it.
+if [ "${CGROUP_INIT:-1}" = 1 ] && [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+    mkdir -p /sys/fs/cgroup/init
+    xargs -rn1 </sys/fs/cgroup/cgroup.procs >/sys/fs/cgroup/init/cgroup.procs 2>/dev/null || true
+    sed -e 's/ / +/g' -e 's/^/+/' </sys/fs/cgroup/cgroup.controllers >/sys/fs/cgroup/cgroup.subtree_control
+fi
+
+# Trust the HTTPS test registry (registry-tls:5443).
+cp /certs/registry.crt /usr/local/share/ca-certificates/registry-tls.crt
+update-ca-certificates >/dev/null
+
+if [ "${CONTAINERD:-2}" = 1.7 ]; then
+    export PATH=/opt/containerd-1.7/bin:$PATH
+fi
+echo "containerd binary: $(command -v containerd), runc $(runc --version | head -1)"
+# CONTAINERD_ROOT=/var/lib/nested shows what happens on the container's own
+# overlay file system instead of the volume.
+root=${CONTAINERD_ROOT:-/var/lib/containerd}
+mkdir -p "$root"
+echo "containerd root $root on: $(stat -f -c %T "$root")"
+# The docker client passes its proxy settings on; the registries are local.
+env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy containerd --root "$root" >/var/log/containerd.log 2>&1 &
+for _ in $(seq 1 50); do [ -S /run/containerd/containerd.sock ] && break; sleep 0.1; done
+
+ip netns add spike-s3
+HOST_DIR=${HOST_DIR-/etc/containerd/certs.d} DEFAULT_SCHEME=${DEFAULT_SCHEME:-} spike-s3 /run/containerd/containerd.sock "$IMAGE" || {
+    status=$?
+    echo "--- containerd log"; tail -n 30 /var/log/containerd.log
+    exit $status
+}

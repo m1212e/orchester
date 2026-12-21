@@ -344,3 +344,10 @@ delete earlier entries. Format:
 - Verified: `scripts/done-when D9.3`, including `just check` and the full `just e2e` (27 passed).
 - Ruling: `render` keeps its `NodeRegistryEntry` signature and `render_status` renders `NodeStatusEntry`, both one table with `-` for unknown name or status (docs/questions.md Q40) — the old tests stay as written — none.
 - Ruling: the e2e test waits up to 60 s for `dead` (`eventually_within`) — dead takes 22 s after the last heartbeat, near the 30 s default — none.
+
+## 2026-12-21 22:50 UTC — S3 — done
+- Spike `spikes/s3/` (scratch crate outside the workspace, a copy of the workspace `Cargo.lock`) and `spikes/s3/docker/` (plain-HTTP `registry:2`, the same storage over HTTPS, a `seed` pushing a `FROM scratch` busybox image with `curl`, a privileged machine with containerd and runc) and `docs/findings/S3.md`. Verdict: works with changes.
+- Findings: `containerd-client` 0.9.0 + `oci-spec` 0.10.0 work against containerd 2.2.1 (Ubuntu 24.04 package) and 1.7.25: pull through the transfer service (unpacked in one call), image config through images + content, snapshot prepared by the client (parent = chain id), container with a JSON runtime spec, task with the snapshot's mounts and `file://` stdio, SIGTERM then SIGKILL with `Wait`, delete task, container and snapshot; a netns path in `linux.namespaces` puts the task in that namespace; memory and CPU limits land in the cgroup.
+- Changes for D7: `protoc` is needed to build `containerd-client`; containerd ≥ 1.7 (Debian bookworm's 1.6 has no transfer service); plain HTTP through `hosts.toml` only on 2.x (`RegistryResolver.host_dir`), so the e2e machines need containerd 2.x (Ubuntu 24.04); containerd's root must not sit on overlayfs; containerd must not inherit docker's proxy settings; cgroup v2 needs the dind cgroup step (not provable on this cgroup v1 host).
+- Verified: `scripts/done-when S3` passes.
+- Ruling: containerd 1.7 was proven with Docker's static 1.7.25 binaries and an HTTPS registry, 1.6 not at all — Debian's 1.7.24 cannot be fetched here, and 1.6 lacks the transfer service by design — a 1.7.24-specific bug would go unseen.

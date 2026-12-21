@@ -1,0 +1,80 @@
+# docker compose -f docker/compose.yaml run --rm machine   (starts registry and seed first)
+name: orchester-s3
+
+services:
+  registry:
+    image: registry:2
+    volumes:
+      - images:/var/lib/registry
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5000/v2/"]
+      interval: 500ms
+      retries: 40
+
+  # The same images over HTTPS (containerd 1.7's transfer service ignores
+  # hosts.toml and speaks HTTPS only), with a certificate made by `certs`.
+  registry-tls:
+    image: registry:2
+    environment:
+      REGISTRY_HTTP_ADDR: 0.0.0.0:5443
+      REGISTRY_HTTP_TLS_CERTIFICATE: /certs/registry.crt
+      REGISTRY_HTTP_TLS_KEY: /certs/registry.key
+    volumes:
+      - images:/var/lib/registry
+      - certs:/certs:ro
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+
+  certs:
+    image: orchester-s3-machine
+    build: .
+    entrypoint:
+      - bash
+      - -c
+      - >-
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2
+        -subj /CN=registry-tls -addext subjectAltName=DNS:registry-tls
+        -keyout /certs/registry.key -out /certs/registry.crt && chmod 644 /certs/registry.key
+    volumes:
+      - certs:/certs
+
+  # One shot: pushes registry:5000/orchester-test:1.
+  seed:
+    image: orchester-s3-machine
+    build: .
+    entrypoint: ["push-test-image", "registry:5000", "orchester-test", "1"]
+    depends_on:
+      registry:
+        condition: service_healthy
+
+  machine:
+    image: orchester-s3-machine
+    build: .
+    privileged: true
+    entrypoint: entrypoint
+    environment:
+      CONTAINERD: ${CONTAINERD:-2}
+      CGROUP_INIT: ${CGROUP_INIT:-1}
+      DEFAULT_SCHEME: ${DEFAULT_SCHEME:-}
+      IMAGE: ${IMAGE:-registry:5000/orchester-test:1}
+      CONTAINERD_ROOT: ${CONTAINERD_ROOT:-}
+      HOST_DIR: ${HOST_DIR-/etc/containerd/certs.d}
+    tmpfs:
+      - /run
+    volumes:
+      # overlayfs cannot stack its upper dir on the container's own
+      # overlay: containerd's state lives on a volume.
+      - containerd:/var/lib/containerd
+      - certs:/certs:ro
+      - ${SPIKE_BIN:-../target/release}/spike-s3:/usr/local/bin/spike-s3:ro
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+      registry-tls:
+        condition: service_started
+
+volumes:
+  containerd:
+  images:
+  certs:
