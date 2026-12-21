@@ -64,6 +64,28 @@ impl Db {
         Ok(Self { inner })
     }
 
+    /// [`Db::open`], waiting up to `patience` while another process (a
+    /// short CLI command such as `orchester id`) holds the database.
+    pub fn open_waiting(
+        config: &orchester_config::AppConfig,
+        patience: std::time::Duration,
+    ) -> anyhow::Result<Self> {
+        let deadline = std::time::Instant::now() + patience;
+        loop {
+            match Self::open(config) {
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<redb::DatabaseError>(),
+                        Some(redb::DatabaseError::DatabaseAlreadyOpen)
+                    ) && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                opened => return opened,
+            }
+        }
+    }
+
     pub fn root_key(&self) -> RootKeyStore<'_> {
         RootKeyStore::new(&self.inner)
     }
@@ -145,6 +167,27 @@ mod tests {
     use super::test_support::{config_in, temp_db};
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn open_waiting_waits_until_the_database_is_closed() {
+        let (dir, db) = temp_db();
+        let config = config_in(&dir);
+        assert!(super::Db::open(&config).is_err());
+
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(db);
+        });
+        super::Db::open_waiting(&config, std::time::Duration::from_secs(5)).unwrap();
+        closer.join().unwrap();
+    }
+
+    #[test]
+    fn open_waiting_gives_up() {
+        let (dir, _db) = temp_db();
+        let config = config_in(&dir);
+        assert!(super::Db::open_waiting(&config, std::time::Duration::from_millis(300)).is_err());
+    }
 
     #[test]
     fn open_creates_all_tables() {

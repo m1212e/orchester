@@ -333,3 +333,7 @@ delete earlier entries. Format:
 - Tests: `health::tests::majority_counts_self_and_needs_more_than_half` (1 of 1, 1 of 2, 2 of 3, 2 of 4, plus 2 of 2), red first with `--red` (`sees_majority` stubbed by `todo!`).
 - Verified: `scripts/done-when D9.2` passes.
 - Ruling: this node counts once and always, even if the list given lacks it (a joining node before its first sync) — "self included" — a node that is not listed yet sees itself as one more member.
+
+## 2026-12-21 21:40 UTC — FIX — the daemon waits for a database held by a short command
+- Cause of the flaky `deploy_refuses_a_broken_compose_file_and_changes_nothing` (seen in D2.1): `orchester init`/`join` enable the service, and the admin's next `orchester id` on the node opens the database at the moment the daemon starts; the daemon failed with "Database already open", and the stand-in service manager restarted it 2 s later, after the test's next command.
+- `Db::open_waiting(config, patience)` retries `Db::open` while redb reports `DatabaseAlreadyOpen`; `orchester daemon` waits up to 10 s. Tests `open_waiting_waits_until_the_database_is_closed`, `open_waiting_gives_up`.

@@ -302,7 +302,9 @@ async fn main() -> anyhow::Result<()> {
     match &cli.command {
         Commands::Init { init_args } => init::handle(init_args, &config).await?,
         Commands::Daemon { daemon_args } => {
-            let db = Db::open(&config)?;
+            // `orchester init` starts the service while the admin may still
+            // run short commands that open the database (`orchester id`).
+            let db = Db::open_waiting(&config, std::time::Duration::from_secs(10))?;
             daemon::handle(daemon_args, &db, &config).await?
         }
         Commands::Id => id::handle(&config).await?,
