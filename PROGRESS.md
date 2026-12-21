@@ -431,3 +431,10 @@ delete earlier entries. Format:
 - Ruling: only replicas below the deployment's `replicas` are desired, even before the owner unplaces the rest — none.
 - Ruling: a replica that fails to start is deleted, reported `Failed` with the error as `message` (fencing 0), and tried again after 10 s — the spec names no retry policy — a broken image is pulled every 10 s.
 - Ruling: `NodeContainers`/`ContainerReport` live in `daemon::node_registry` like `NodeName` — D8.6 joins them into `types::ContainerEntry` — none.
+
+## 2026-12-22 05:20 UTC — FIX — a member synced without its report's content stays unknown
+- Cause of the flaky testkit `cluster::nodes_see_each_other` (about 1 run in 4 with D8's tasks running): iroh-docs downloads an entry's content from the peer it got the entry from, or when a docs neighbour later announces `ContentReady`. Node 2 received node 3's registry entry from node 1 while node 1 was still downloading its content (`remote_content_status: Missing`), and node 1's announcement had already gone out, so node 2 never fetched it: `list_nodes` skipped the entry ("skipping registry entry without content") for good.
+- New `daemon::content`: `fetch_missing(doc, blobs, downloader, providers)` fetches the content of every non-empty entry whose blob is not complete; `keep_registry_complete` runs it on the registry document every 3 s with the other members as providers (iroh-blobs downloader on the node's endpoint). `NodeRegistry::doc()`.
+- Tests: `content::tests::content_missing_after_a_sync_is_fetched_from_a_provider`, red first (`todo!`). `nodes_see_each_other` then passed 12 of 12 runs (before: 2 of 8 failed; the stuck runs now recover within about 3–5 s).
+- Verified: `just check` and the full `just e2e` (29 passed).
+- Open: the state document (`ops/`) can lose content the same way; `ClusterState` keeps operations it read from events, so fetching there needs it to read the fetched entries too. Not done here.

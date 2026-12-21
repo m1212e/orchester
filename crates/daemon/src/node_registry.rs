@@ -204,6 +204,11 @@ impl NodeRegistry {
             .collect())
     }
 
+    /// The registry document.
+    pub(crate) fn doc(&self) -> &Doc {
+        &self.doc
+    }
+
     pub(crate) fn blobs(&self) -> &BlobsStore {
         &self.blobs
     }

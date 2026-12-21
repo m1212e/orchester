@@ -3,6 +3,7 @@
 pub mod client;
 pub mod cluster_id;
 mod cluster_state;
+mod content;
 pub mod control;
 mod gate;
 mod gossip;
@@ -285,6 +286,10 @@ pub async fn run_until_with(
         node_registry.finish_first_sync(db, first_sync).await?;
     }
     node_registry.start_sync(endpoint.id()).await?;
+    tokio::spawn(content::keep_registry_complete(
+        node_registry.clone(),
+        endpoint.clone(),
+    ));
     let topics = node.topics.clone();
     tokio::spawn(peers::keep_fresh(
         node.lookup.clone(),
