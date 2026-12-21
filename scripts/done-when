@@ -59,6 +59,13 @@ def run_named_test(crate, path):
     return proc.returncode, passed, failed, output
 
 
+def test_is_written(path):
+    """True if some Rust source under crates/ defines the test's function."""
+    name = re.escape(path.split("::")[-1])
+    pattern = re.compile(rf"\bfn {name}\s*\(")
+    return any(pattern.search(source.read_text()) for source in (ROOT / "crates").rglob("*.rs"))
+
+
 def e2e_test_problem(file, name):
     """None if `file` defines `name` as an ignored Docker test with a body."""
     path = ROOT / file
@@ -139,7 +146,10 @@ def main():
                 elif failed == 1:
                     print(f"red    {command}")
                 elif code != 0 and failed == 0 and "error[" in output:
-                    print(f"red    {command} (does not compile yet)")
+                    if test_is_written(named["path"]):
+                        print(f"red    {command} (does not compile yet)")
+                    else:
+                        problems.append(f"{command}: does not compile, and no `fn` with this name is written yet")
                 else:
                     problems.append(f"{command}: no test with this exact name ran")
             else:

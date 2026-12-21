@@ -31,3 +31,12 @@ delete earlier entries. Format:
 - `docs/specs/*.md` and the Q1–Q20 record are folded into `orchester.md`: Part I design (§1–§26 unchanged), Part II how agents work (was `docs/specs/README.md`), Part III roadmap and shared design (was `roadmap.md`), Part IV task specs in build order (was `review-fixes.md` and `d*.md`), Part V design questions Q1–Q20. Spec text is unchanged except references to the old files.
 - `tasks.toml` `spec` fields now link `orchester.md#<id>` (e.g. `#d31`); spike findings move to `docs/findings/<id>.md`; `docs/questions.md` keeps only new agent questions (from Q21).
 - `scripts/guard-pr` protects everything under `docs/` except `docs/questions.md` and `docs/findings/`.
+
+## 2026-12-21 — fourth readiness review fixes (supervised, Felix's decisions)
+- Part II: a `<id>: blocked on Q<n>` PR auto-merges once green, so the queue moves on; step 3 also treats a red `e2e` in main's newest CI run as red main; step 9 names the auto-merge command and what to do when it is refused.
+- Wire enums: when `depends_on` does not order two tasks that append to the same enum, the variants land in the order the tasks are done (nothing is released yet).
+- Token expiry: the fold still judges it by the operation clock; the receiving node also refuses an expired token by its own clock (§7, D4.1 step 5).
+- Retention ignores operations of revoked or retired keys (D4.4, D4.6), with a new test in D4.4.
+- D9.4: the two tests D8.4 already satisfies are `keeps_passing`. New edges: D4.1 → D3.7, D8.5 → D3.5 and D3.7, D14.3 → D3.7, D12.3 → D8.1.
+- Spec fixes: D7.2 moves the e2e enable marker out of the `/run` tmpfs; D7.3 `labels` and D8.5 `HelperRequest::List` response; D7.1 installs the helper directly as uid 0; D6.2 sends `CreateTun`; D6.3 carries the hop byte from the start; D8.7 `names` parameter; D0.1/D4.8 take the revocation set; D12 first upgrade can be rolled back, `Restart=on-failure`; D14.2 runs without logind, its config warning moved to D14.3; D14.4 keepers per subnet.
+- `scripts/done-when --red`: a compile error counts as red only if a `fn` with the test's name is written.

@@ -269,7 +269,7 @@ status = "todo"
 id = "D4.1"
 title = "Authorize operations of delegated keys with Biscuit"
 spec = "orchester.md#d41"
-depends_on = ["D3.2", "S1"]
+depends_on = ["D3.2", "S1", "D3.7"]
 size = "M"
 # The S1 findings decide how the root key signs Biscuit root blocks (or the
 # fallback of orchester.md §7). Felix checks D4 against them, then sets todo.
@@ -282,6 +282,7 @@ done_when = [
     "cargo test -p state auth::tests::an_operation_signed_by_another_key_than_the_holder_is_refused",
     "cargo test -p state auth::tests::a_token_from_another_root_key_is_refused",
     "cargo test -p state fold::tests::a_delegated_deploy_is_applied_and_a_foreign_one_is_invalid",
+    "cargo test -p state auth::tests::a_backdated_operation_with_an_expired_token_is_refused_at_the_door",
     "just check",
 ]
 status = "blocked"
@@ -326,6 +327,7 @@ done_when = [
     "cargo test -p state fold::tests::a_revoked_key_cannot_sign_new_operations",
     "cargo test -p state fold::tests::a_backdated_operation_of_a_revoked_key_is_invalid",
     "cargo test -p state fold::tests::revocation_does_not_depend_on_order",
+    "cargo test -p state retention::tests::a_revoked_key_cannot_push_versions_out_of_the_window",
     "grep -q 'fn a_revoked_key_can_no_longer_deploy()' crates/e2e/tests/keys.rs",
     "just check",
     "just e2e",
@@ -699,7 +701,7 @@ status = "todo"
 id = "D8.5"
 title = "The node runs what is placed on it"
 spec = "orchester.md#d85"
-depends_on = ["D8.4", "D7.4"]
+depends_on = ["D8.4", "D7.4", "D3.5", "D3.7"]
 size = "M"
 done_when = [
     "cargo test -p daemon reconciler::tests::starts_what_is_missing_and_stops_what_is_extra",
@@ -910,11 +912,15 @@ spec = "orchester.md#d94"
 depends_on = ["D8.4", "D8.6"]
 size = "S"
 done_when = [
-    "cargo test -p daemon scheduler::owner::tests::a_replica_on_a_dead_node_moves",
     "cargo test -p daemon scheduler::owner::tests::a_replica_on_a_suspect_node_stays",
-    "cargo test -p daemon scheduler::owner::tests::without_a_majority_nothing_moves",
     "cargo test -p daemon scheduler::owner::tests::a_sticky_replica_waits_for_its_node",
     "just check",
+]
+# D8.4 already moves replicas off Dead nodes and writes nothing without a
+# majority; these guard that, so they may pass before the change.
+keeps_passing = [
+    "cargo test -p daemon scheduler::owner::tests::a_replica_on_a_dead_node_moves",
+    "cargo test -p daemon scheduler::owner::tests::without_a_majority_nothing_moves",
 ]
 status = "todo"
 
@@ -1064,6 +1070,7 @@ done_when = [
     "cargo test -p state fold::tests::an_upgrade_needs_the_upgrade_right",
     "cargo test -p state fold::tests::an_older_version_is_refused_unless_it_is_a_rollback",
     "cargo test -p state fold::tests::a_rollback_must_name_an_earlier_upgrade",
+    "cargo test -p state fold::tests::the_first_upgrade_can_be_rolled_back_with_empty_binaries",
     "just check",
 ]
 status = "todo"
@@ -1086,7 +1093,7 @@ status = "todo"
 id = "D12.3"
 title = "Nodes upgrade one at a time"
 spec = "orchester.md#d123"
-depends_on = ["D12.2", "D9.2"]
+depends_on = ["D12.2", "D9.2", "D8.1"]
 size = "M"
 done_when = [
     "cargo test -p daemon upgrade::tests::waits_for_the_nodes_before_it",
@@ -1141,7 +1148,7 @@ status = "todo"
 id = "D14.3"
 title = "cluster.rhai and orchester cluster apply"
 spec = "orchester.md#d143"
-depends_on = ["D14.2", "D3.6"]
+depends_on = ["D14.2", "D3.6", "D3.7"]
 size = "M"
 done_when = [
     "cargo test -p compose a_cluster_file_defines_power_per_node",

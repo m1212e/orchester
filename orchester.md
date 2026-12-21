@@ -233,7 +233,7 @@ struct SignedOperation {
 }
 ```
 
-The signer is the public key inside the `sshsig`. Nodes never refuse an operation for its clock; a far-future clock only orders it last. The fold lives in a pure crate `crates/state` (no iroh, no tokio).
+The signer is the public key inside the `sshsig`. Nodes never refuse an operation for its clock; a far-future clock only orders it last. The fold judges a token's expiry by the operation's clock, which the signer sets, so the fold alone cannot stop a backdated clock. The node that receives a submitted operation therefore also checks the token's expiry against its own wall clock and refuses an expired one (Felix, 2026-12-21); operations only enter the state document through a node, so this holds unless a node itself is compromised. Revocation stays the hard control. The fold lives in a pure crate `crates/state` (no iroh, no tokio).
 
 `types::SignedOperation` is a fields-only stub of an earlier version of this struct; nothing produces or checks one yet.
 
@@ -847,15 +847,15 @@ task's `in_progress` status, `tasks.toml` and `PROGRESS.md` never conflict
 between two open pull requests.
 
 1. Read `CLAUDE.md`, the last entries of `PROGRESS.md`, `git log --oneline -20` and `tasks/tasks.toml`.
-2. **Open agent PRs first.** If a pull request titled `<id>: …` or `FIX: …` is still open, this session finishes it instead of starting a task: check out its branch, read its CI failure, fix it on that branch (see "When CI fails"). Never open a second agent PR next to an open one.
-3. **Red main.** Run `just check` on the latest `main`. If it fails, open a pull request titled `FIX: <what failed>` that fixes only that, with an entry in `PROGRESS.md`, and end the session.
+2. **Open agent PRs first.** If a pull request titled `<id>: …` or `FIX: …` is still open, this session finishes it instead of starting a task: check out its branch, read its CI failure, fix it on that branch (see "When CI fails"), and make sure auto-merge is on. This holds for a `<id>: blocked on Q<n>` pull request too: once its CI is green and auto-merge is on, it merges itself, and the queue moves on to the next task. A draft (after three failed pushes, see "When CI fails") waits for Felix: end the session. Never open a second agent PR next to an open one.
+3. **Red main.** Run `just check` on the latest `main`, and look at the newest CI run on `main` (`gh api "repos/m1212e/orchester/actions/runs?branch=main&per_page=1"`, then its jobs): a red `e2e` there counts as a red `main` too, even without Docker here. If either fails, open a pull request titled `FIX: <what failed>` that fixes only that, with an entry in `PROGRESS.md`, and end the session.
 4. Pick the first task with `status = "todo"` whose `depends_on` are all `done`. If there is none, the queue is empty: end the session and say so; do not invent or split tasks. Set it to `in_progress` and commit that on the branch `task/<id>`, forked from the latest `main`.
 5. Read its spec section in Part IV (the `spec` link in `tasks.toml`), Part III, and the Part I sections the spec cites.
 6. Write the tests named in `done_when` first (and those in `keeps_passing`, if they do not exist yet). Run `scripts/done-when <id> --red`: every named unit test must exist and fail for the right reason, every named e2e test must exist; add `--e2e` when Docker works here (see "Environment"), so the e2e tests must fail too. `keeps_passing` tests are left out of `--red`. If a `done_when` test passes before your change, that is a question (step 10), not a reason to weaken it. Keep the output for the PR.
 7. Implement until `scripts/done-when <id>` passes. It runs every `done_when` command and fails if a named test did not run. Do not change other tests to make them pass; never skip, ignore or delete a test.
 8. Review your own diff before opening the PR (with `/code-review` where it is available). Fix every correctness finding with a test that fails first; list minor findings in the PR instead.
-9. Set `status = "done"`, append to `PROGRESS.md`, commit with a message naming the task id, push `task/<id>` and open a pull request into `main` titled `<id>: <title>`. A FIX pull request (step 3) uses a branch `fix/<what>`; `scripts/guard-pr` treats every `task/…` and `fix/…` branch as an agent PR and fails one whose title does not start with a task id or `FIX:`. The body holds the `--red` output, the rulings you made (see below) and anything the next session must know. Enable auto-merge. CI runs `check` (`just check`), `e2e` (`just e2e`) and `guard` (`scripts/guard-pr`, then `scripts/done-when <id>`); the PR merges itself when all three are green. Never merge by hand or disable a check.
-10. If the spec is unclear or wrong in a way the rules below do not let you decide: add a question to `docs/questions.md`, set the task to `blocked` with `blocked_by = "docs/questions.md Q<n>"`, revert unfinished code, log it, and open the PR with only those changes (title `<id>: blocked on Q<n>`). Request Felix's review on it (see "Telling Felix"). Then the session ends: do not pick another task in the same session.
+9. Set `status = "done"`, append to `PROGRESS.md`, commit with a message naming the task id, push `task/<id>` and open a pull request into `main` titled `<id>: <title>`. A FIX pull request (step 3) uses a branch `fix/<what>`; `scripts/guard-pr` treats every `task/…` and `fix/…` branch as an agent PR and fails one whose title does not start with a task id or `FIX:`. The body holds the `--red` output, the rulings you made (see below) and anything the next session must know. Enable auto-merge (`gh pr merge <n> --auto --squash`); if that is refused (no GraphQL, or auto-merge off for the repository), say so in the PR, request Felix's review (see "Telling Felix") and end the session. CI runs `check` (`just check`), `e2e` (`just e2e`) and `guard` (`scripts/guard-pr`, then `scripts/done-when <id>`); the PR merges itself when all three are green. Never merge by hand or disable a check.
+10. If the spec is unclear or wrong in a way the rules below do not let you decide: add a question to `docs/questions.md`, set the task to `blocked` with `blocked_by = "docs/questions.md Q<n>"`, revert unfinished code, log it, and open the PR with only those changes (title `<id>: blocked on Q<n>`). Enable auto-merge on it like in step 9: it merges once CI is green, so the next session picks the next task while the question waits. Request Felix's review on it (see "Telling Felix"). Then the session ends: do not pick another task in the same session. Tasks that depend on the blocked one stay out of reach by step 4 until Felix answers and sets it back to `todo`.
 
 One task per session. Do not start a second task in the same session, and do not edit `orchester.md`, `CLAUDE.md`, `justfile`, `scripts/`, `.github/` or anything under `docs/` except `docs/questions.md` and `docs/findings/`. `scripts/guard-pr` fails the PR if you do.
 
@@ -1033,8 +1033,8 @@ Later phases add fields to `Node` instead of new parameters.
 
 `deploy`, `undeploy`, `redeploy`, `pin`, `keys`, `secrets`, `node drain/cordon`,
 `cluster apply` and `cluster upgrade` all follow this, through one helper:
-`crate::ops::submit(target, config, operation) -> anyhow::Result<OpHash>` in
-`crates/orchester/src/ops.rs` (D3.5).
+`crate::ops::submit` in `crates/orchester/src/ops.rs` (D3.5 gives the exact
+signature).
 
 ### Control requests over iroh (D0)
 
@@ -1067,7 +1067,10 @@ or `"This request is only served on the node's control socket"`.
 `ControlRequest`, `ControlResponse`, `Operation`, the helper's
 `HelperRequest`/`HelperResponse`, gossip payloads and every node report only
 grow at the end. Each spec says which variants a task appends, in which
-order. If two tasks would append to the same enum, `depends_on` orders them.
+order. When two tasks append to the same enum and `depends_on` does not order
+them, the variants land in the order the tasks are done: nothing is rolled
+out before the first release, so that order is fine. Never reorder variants
+that are already on `main`.
 
 ## Conventions for D tasks
 
@@ -1569,7 +1572,8 @@ Steps:
 1. `cargo add -p state biscuit-auth` (the version S1 used).
 2. `crates/state/src/auth.rs`: replace the D3 body of `authorize`: root key with empty token → allowed. Otherwise parse `token` with `Biscuit::from(token, root_biscuit_key)` (fails: "the delegation token is not signed by the root key"), map the operation to its right and touched spaces (`fn touched_spaces(&Operation) -> Vec<SpacePath>`: for `Deploy` the root and every distinct container space, because a deploy replaces the whole root; for `Undeploy`/`Redeploy` the root), and run the authorizer above for each space. Any failure: `Err("the delegation token does not allow this: <first failed check>")`.
 3. Add `needs_host_access`.
-4. Use `biscuit-auth`'s default `AuthorizerLimits` (do not shrink them; a 1 ms time limit makes tests flaky), and never use the node's time: the only `time` fact is the operation's clock.
+4. Use `biscuit-auth`'s default `AuthorizerLimits` (do not shrink them; a 1 ms time limit makes tests flaky), and never use the node's time in `authorize`: the only `time` fact is the operation's clock.
+5. Expiry at the door (§7): add `pub fn token_expired_at(operation: &SignedOperation, root: &Authority, now_ms: u64) -> bool` in `auth.rs` (runs the token's checks with `time(now)` instead of the operation clock and reports only whether an expiry check fails). The daemon's `submit_operation` (D3.4) refuses an operation for which it returns true with "The delegation token has expired" before writing anything. The fold does not call it.
 
 Tests (write first, `auth::tests`; mint tokens in the test with a `biscuit_auth::KeyPair` built from the test root key's Ed25519 private bytes):
 
@@ -1581,6 +1585,7 @@ Tests (write first, `auth::tests`; mint tokens in the test with a `biscuit_auth:
 - `an_operation_signed_by_another_key_than_the_holder_is_refused`.
 - `a_token_from_another_root_key_is_refused`.
 - `fold::tests::a_delegated_deploy_is_applied_and_a_foreign_one_is_invalid` — the fold applies the first and marks the second `Invalid`.
+- `auth::tests::a_backdated_operation_with_an_expired_token_is_refused_at_the_door` — token expires at T, operation clock T−1 s, `now_ms` T+1 s: `token_expired_at` is true; with `now_ms` T−2 s it is false.
 
 ---
 
@@ -1626,7 +1631,7 @@ Tests (write first):
 Steps:
 
 1. Append `Operation::RevokeKey { name: String, revocation_ids: Vec<Vec<u8>>, keep: BTreeSet<OpHash>, seq: u64 }` (root key only; `seq` is the key's current sequence + 1).
-2. `state::fold`: before the main pass, collect the revocation ids of every validly signed, root-key `RevokeKey` (a pre-pass that only checks signature and signer, so the order of operations does not matter). In the main pass, an operation whose token contains a revoked revocation id is `Invalid("signed with a revoked key")` unless its hash is in the `keep` of the revocation that revoked it. `KeyInfo::revoked` becomes true.
+2. `state::fold`: before the main pass, collect the revocation ids of every validly signed, root-key `RevokeKey` (a pre-pass that only checks signature and signer, so the order of operations does not matter). In the main pass, an operation whose token contains a revoked revocation id is `Invalid("signed with a revoked key")` unless its hash is in the `keep` of the revocation that revoked it. `KeyInfo::revoked` becomes true. `retention::retained` (D3.7) runs the same pre-pass and does not count such an operation as a candidate, so a revoked key can never push valid versions out of an object's window.
 3. `keys revoke <name>`: read the snapshot's operations signed with that key's token that are currently `Applied` (new `ControlRequest::KeptOperations { name }` → `ControlResponse::KeptOperations { hashes: Vec<[u8; 32]> }`, appended), sign `RevokeKey` with them as `keep`, submit. Output `Revoked key {name}; {n} operation(s) it signed stay valid`.
 
 Tests (write first, `fold::tests`):
@@ -1634,6 +1639,7 @@ Tests (write first, `fold::tests`):
 - `a_revoked_key_cannot_sign_new_operations` — deploy by key K, revoke K (keep = that deploy), a later deploy by K: `Invalid("signed with a revoked key")`; the first deploy is still `Applied`.
 - `a_backdated_operation_of_a_revoked_key_is_invalid` — after the revocation, K signs an operation with a clock before the revocation: `Invalid`.
 - `revocation_does_not_depend_on_order` — the same set folded with the revocation's clock before and after K's operations gives the same snapshot.
+- `retention::tests::a_revoked_key_cannot_push_versions_out_of_the_window` — root deploys `my-app` at `seq` 1–3, K (revoked, empty keep) signs deploys at `seq` 100–104: `retained` keeps the root's three deploys, and the fold still runs `seq` 3.
 - e2e `a_revoked_key_can_no_longer_deploy` (in `keys.rs`).
 
 ---
@@ -1672,7 +1678,7 @@ Steps:
 1. `NodeRegistry` stops holding a fixed `root_key`: it computes the `RootChain` from the key in `redb` and the stored rotations, and caches it (`Arc<RwLock<RootChain>>`), refreshed when a `root-rotations/` entry arrives (same live-event pattern as removals).
 2. Membership after a rotation: a node is a member if it is the founder and not removed, **or** is listed in the newest rotation's `members`, **or** holds a join token signed by the current key. Join tokens signed by a retired key no longer count. Removals count if signed by the current key or any retired key (a removal is forever).
 3. `admit` accepts only tokens from the current key. `RemovalNotices` verifies with the current key or a retired one.
-4. `ClusterState` folds with `Authority { root_key: current, retired: Vec<(PublicKey, BTreeSet<OpHash>)> }` (extend `Authority`): an operation signed by a retired key, or with a Biscuit token rooted in a retired key, is `Invalid("signed with a retired root key")` unless its hash is in that key's keep list.
+4. `ClusterState` folds with `Authority { root_key: current, retired: Vec<(PublicKey, BTreeSet<OpHash>)> }` (extend `Authority`): an operation signed by a retired key, or with a Biscuit token rooted in a retired key, is `Invalid("signed with a retired root key")` unless its hash is in that key's keep list. `retention::retained` treats such an operation as no candidate, like a revoked one (D4.4).
 5. `redb` keeps the original root key (no layout change).
 
 Tests (write first):
@@ -1709,7 +1715,7 @@ them too.
 
 Steps:
 
-1. `crates/daemon/src/signed.rs`: `pub struct Endorsed<C> { pub statement: Signed<C> /* sshsig by the delegated key, same namespace */, pub token: Vec<u8> }` and `pub enum Statement<C> { Root(Signed<C>), Endorsed(Endorsed<C>) }` with `verify(&self, chain: &RootChain, right: &str, now_clock: Option<Hlc>) -> anyhow::Result<C>`: a `Root` statement as today; an `Endorsed` one checks the `sshsig` with the key inside it, then the Biscuit token (rooted in the current root key, not revoked, holder = signer, `right(<right>)`, `all_spaces(true)`; expiry against the claims' own time field: `expires_at` for join tokens, the removal's new `signed_at` field — add `RemovalClaimsV2 { cluster_id, node_id, signed_at }` for endorsed removals only, so stored root removals keep their layout).
+1. `crates/daemon/src/signed.rs`: `pub struct Endorsed<C> { pub statement: Signed<C> /* sshsig by the delegated key, same namespace */, pub token: Vec<u8> }` and `pub enum Statement<C> { Root(Signed<C>), Endorsed(Endorsed<C>) }` with `verify(&self, chain: &RootChain, revoked: &BTreeSet<Vec<u8>>, right: &str, now_clock: Option<Hlc>) -> anyhow::Result<C>` (`revoked`: the revocation ids from the snapshot, D4.4): a `Root` statement as today; an `Endorsed` one checks the `sshsig` with the key inside it, then the Biscuit token (rooted in the current root key, not revoked, holder = signer, `right(<right>)`, `all_spaces(true)`; expiry against the claims' own time field: `expires_at` for join tokens, the removal's new `signed_at` field — add `RemovalClaimsV2 { cluster_id, node_id, signed_at }` for endorsed removals only, so stored root removals keep their layout).
 2. Endorsed statements get their own registry key prefixes, so a value is never decoded as two things: `members-endorsed/<node id>` and `removed-nodes-endorsed/<node id>` hold postcard `Endorsed<C>`; `members/` and `removed-nodes/` keep holding only root-signed `Signed<C>`, exactly as today. (Postcard cannot tell the two apart by content: an `Endorsed<C>` starts with a `Signed<C>` and `postcard::from_bytes` ignores trailing bytes.) The same author rules apply as for the plain prefixes. `find_valid` and the removal readers read both prefixes and accept a valid statement from either. `JoinProtocol` accepts an endorsed token and stores it under `members-endorsed/`. (R4, when its design pass happens, treats the two new prefixes like `members/` and `removed-nodes/`.)
 3. CLI: `token generate`, `join` and `node remove` take `--pubkey`/`--token` (D4.2) to sign as a delegated key.
 
@@ -1745,7 +1751,7 @@ Steps:
    pub struct SessionClaims { pub cluster_id: ClusterId, pub client_id: [u8; 32], pub expires_at: u64 }
    pub struct Session { pub claims: Vec<u8> /* postcard SessionClaims */, pub token: Vec<u8>, pub signature: String /* PEM sshsig, namespace "orchester-session" */ }
    ```
-   `Session::verify(&self, chain: &RootChain, cluster_id, remote: iroh::PublicKey, now: u64) -> anyhow::Result<ssh_key::PublicKey>`: the `sshsig` verifies with the key inside it; that key is the current root key, or the token (Biscuit, rooted in the current root key) names it as `holder` and is not revoked; `cluster_id` matches; `client_id == remote`; `now <= expires_at <= now + MAX_SESSION + 5 min skew`. Errors: "The session is not signed by the root key or a delegated key", "The session is for another cluster", "The session is for another client", "The session has expired", "The session is valid for longer than an hour".
+   `Session::verify(&self, chain: &RootChain, revoked: &BTreeSet<Vec<u8>>, cluster_id, remote: iroh::PublicKey, now: u64) -> anyhow::Result<ssh_key::PublicKey>`: the `sshsig` verifies with the key inside it; that key is the current root key, or the token (Biscuit, rooted in the current root key) names it as `holder` and is not revoked; `cluster_id` matches; `client_id == remote`; `now <= expires_at <= now + MAX_SESSION + 5 min skew`. Errors: "The session is not signed by the root key or a delegated key", "The session is for another cluster", "The session is for another client", "The session has expired", "The session is valid for longer than an hour".
 2. Refactor `control.rs`: extract `pub(crate) async fn respond(request: ControlRequest, info: &NodeInfo, cluster: &impl Cluster) -> ControlResponse` from `serve`; `serve` reads, calls `respond`, writes.
 3. `ClientProtocol` (`ProtocolHandler`): accept the connection, read the first bi stream (max 64 KiB, 10 s timeout) as a postcard `Session`, verify it (on failure write `ControlResponse::Error { message }` and close with code 3 `b"bad session"`). Then serve each further bi stream as one `ControlRequest` (max 1 MiB) and one `ControlResponse` via `respond`, until the session expires or the client closes. Before `respond`, check the request against `access` (table "Control requests over iroh" in Part III; add `fn access` with an arm for every variant that exists when this task runs) and answer the table's `Error` instead when the session does not allow it. For `Right` checks, factor the D4.1 authorizer into `state::auth::token_allows(token: &[u8], root: &PublicKey, signer: &PublicKey, right: &str, space: Option<&SpacePath>, time: Hlc) -> Result<(), String>` and call it from both places. Guard with a `ConnectionLimit` of 32 (from R6; if R6 is not done, this task depends on it).
 4. `lib.rs`: add `client::ALPN` to the gate's open ALPNs and to the router.
@@ -2013,8 +2019,10 @@ Tests (write first):
 
 **Owners reschedule replicas of dead nodes.** (After D8.)
 
-D8's owner loop already treats a placement on a node that is not `Alive`
-as unplaced. This task makes the rules of §13 explicit and tested.
+D8.4's owner loop already moves replicas off `Dead` nodes and writes
+nothing without a majority; those two behaviours are regression tests here
+(`keeps_passing`). What is new: a `Suspect` node keeps its replicas, and a
+sticky replica waits for its node.
 
 Steps:
 
@@ -2023,10 +2031,9 @@ Steps:
 
 Tests (write first, `scheduler::owner::tests`):
 
-- `a_replica_on_a_dead_node_moves`.
 - `a_replica_on_a_suspect_node_stays`.
-- `without_a_majority_nothing_moves`.
 - `a_sticky_replica_waits_for_its_node`.
+- Regression tests (`keeps_passing`, they pass after D8.4 already): `a_replica_on_a_dead_node_moves`, `without_a_majority_nothing_moves`.
 
 ---
 
@@ -2100,7 +2107,7 @@ Steps:
    - `server.rs`: `pub async fn serve(socket: &Path, config: HelperConfig, handler: impl Handler) -> anyhow::Result<()>`; creates the socket's directory (`/run/orchester/` in production, 0755) and the socket (0660); when running as root it sets owner root and group = the configured user's primary group (`chown` only as root; tests run unprivileged and skip it, so `serve` takes the socket path and the tests use a temp dir); for each connection, reads the peer's uid with `SO_PEERCRED` and closes the connection unless it equals `config.uid` (log `warn`); 5 s read timeout.
    - `client.rs`: `pub async fn request(socket: &Path, &HelperRequest) -> anyhow::Result<HelperResponse>`.
 2. `crates/orchester/src/helper.rs`: `orchester helper` (hidden; runs the service; refuses to run unless uid 0: "orchester helper must run as root"), `orchester helper install --user <name>` (root only: writes `helper.toml`, `/etc/systemd/system/orchester-helper.service` with `ExecStart=<this binary> helper`, `Restart=always`, then `systemctl daemon-reload` and `systemctl enable --now orchester-helper`), `orchester helper check` (as the daemon user: asks `Version` and prints `Helper {version} is reachable`).
-3. `orchester init` and `orchester join` on the machine (not the SSH side): after registering the user service, try `sudo -n <this binary> helper install --user $USER`; if that fails, print "Run `sudo orchester helper install --user {user}` on this machine to let orchester run containers." and continue.
+3. `orchester init` and `orchester join` on the machine (not the SSH side): after registering the user service, install the helper: when already running as uid 0 (as in the e2e machines), call `helper install --user <current user>` directly; otherwise try `sudo -n <this binary> helper install --user $USER`. If that fails, print "Run `sudo orchester helper install --user {user}` on this machine to let orchester run containers." and continue.
 
 Tests (write first):
 
@@ -2116,7 +2123,7 @@ Tests (write first):
 
 Steps (all in `crates/e2e/docker/` and `crates/e2e/src/lib.rs`; no `justfile` change):
 
-1. The `machine` image installs `containerd` and `runc` (Debian packages); node services run `privileged: true` with a `tmpfs` at `/run`, and the node entrypoint starts `containerd` before sshd and runs the helper (`orchester helper`) the way the systemctl stand-in runs the user unit — a second unit file `/etc/systemd/system/orchester-helper.service` written by `helper install`; extend the `systemctl` stand-in to start system units on `enable --now`.
+1. The `machine` image installs `containerd` and `runc` (Debian packages); node services run `privileged: true` with a `tmpfs` at `/run`. Because the tmpfs is empty after every container restart, move the stand-in's enable marker from `/run/orchester/enabled` to `/var/lib/orchester-e2e/enabled` (in `systemctl` and `node-entrypoint`), so `a_restarted_node_is_still_a_node_others_join_through` keeps passing. The node entrypoint starts `containerd` before sshd and runs the helper (`orchester helper`) the way the systemctl stand-in runs the user unit — a second unit file `/etc/systemd/system/orchester-helper.service` written by `helper install`; extend the `systemctl` stand-in to start system units on `enable --now`.
 2. A `registry` service (`registry:2` image, or `distribution` from Debian) and a one-shot build stage that pushes a test image `registry:5000/orchester-test:1` built `FROM scratch` with a static busybox (`busybox-static` package) and `CMD ["busybox", "httpd", "-f", "-p", "8080"]`. containerd on the nodes trusts `registry:5000` over plain HTTP (`/etc/containerd/certs.d/registry:5000/hosts.toml`).
 3. `Cluster::start` waits for the registry to be healthy.
 
@@ -2135,8 +2142,9 @@ Steps:
 1. `cargo add -p helper containerd-client oci-spec` (versions from S3). Append to `HelperRequest` in this order: `PullImage { image: String }`, `CreateContainer { id: HelperContainerId, spec: HelperContainerSpec }`, `Start { id }`, `Stop { id, timeout_secs: u32 }`, `Delete { id }`, `Status { id }`, `Logs { id }`; to `HelperResponse`: `Done`, `Status { status: types::ContainerStatus }`, `LogLine { line: String }` (a `Logs` connection gets many `LogLine`s, then `Done`).
    ```rust
    pub struct HelperContainerId { pub space: SpacePath, pub name: String, pub replica: u32 }   // namespace "orchester-" + space with '/' → '.'; containerd id "<name>-<replica>"
-   pub struct HelperContainerSpec { pub image: String, pub command: Option<Vec<String>>, pub env: BTreeMap<String, String>, pub memory_mb: Option<u64>, pub cpu_millicores: Option<u32>, pub netns: Option<PathBuf> /* D6 */, pub resolv_conf: Option<String> /* D11 */ }
+   pub struct HelperContainerSpec { pub image: String, pub command: Option<Vec<String>>, pub env: BTreeMap<String, String>, pub memory_mb: Option<u64>, pub cpu_millicores: Option<u32>, pub netns: Option<PathBuf> /* D6 */, pub resolv_conf: Option<String> /* D11 */, pub labels: BTreeMap<String, String> }
    ```
+   `labels` become containerd container labels (keys must start with `orchester.`); D8.5 stores its bookkeeping there.
    `command` is `ContainerSpec::command` (D3.1, Q20): when set, it replaces the image's entrypoint and cmd as the process args.
 
 2. `oci.rs`: `pub fn runtime_spec(id: &HelperContainerId, spec: &HelperContainerSpec, image_config: &ImageConfig) -> anyhow::Result<oci_spec::runtime::Spec>` — pure: the image's entrypoint/cmd (or `spec.command` instead of both, when set), workdir and user, the env (image env overlaid by `spec.env`), default Linux namespaces (pid, ipc, uts, mount, network), no extra mounts beyond the runtime defaults (`/proc`, `/dev`, `/sys` read-only, `/dev/shm`), no added capabilities beyond the containerd defaults, `no_new_privileges = true`, memory limit `memory_mb × 2^20`, CPU quota `cpu_millicores × 100` per 100 000 µs period, the netns path when given, and, when `resolv_conf` is given, a read-only bind mount of a helper-written file at `/etc/resolv.conf` (the only mount a request can cause; the content is checked to hold only `nameserver`, `search` and `options` lines). Nothing else from the request can add a mount, a device, a capability or a host namespace.
@@ -2280,7 +2288,7 @@ Tests (write first, `scheduler::owner::tests`):
 Steps:
 
 1. New `crates/daemon/src/reconciler.rs`: `pub(crate) fn actions(desired: &[DesiredReplica], running: &[RunningReplica]) -> Vec<Action>` — pure. `DesiredReplica { container: ContainerPath, replica, fencing, spec: ContainerSpec, restarts: u32 }` (resolved placements naming this node, joined with the snapshot); `RunningReplica { container, replica, fencing, spec_hash: [u8; 32], restarts }`; `Action::{Start(DesiredReplica), Restart(DesiredReplica), Stop(ContainerPath, u32)}`. Restart when the spec hash (blake3 of postcard `ContainerSpec`) or `restarts` differ; stop replicas that are no longer desired or whose desired fencing is higher than the one they run under (it moved away and back).
-2. A task applies the actions through the runtime (pull, create, start; stop, delete) and keeps `running` in memory, rebuilt at start from the runtime's list (add `list_containers` to `ContainerRuntime`, `HelperRequest::List` appended, the mock updated).
+2. A task applies the actions through the runtime (pull, create, start; stop, delete) and keeps `running` in memory, rebuilt at start from the runtime's list: append `HelperRequest::List` → `HelperResponse::Containers { containers: Vec<HelperContainer> }` with `HelperContainer { id: HelperContainerId, status: types::ContainerStatus, labels: BTreeMap<String, String> }`, add `list_containers` to `ContainerRuntime`, update the mock. When it creates a container the reconciler sets the labels `orchester.fencing`, `orchester.spec-hash` (hex) and `orchester.restarts` (D7.3 `labels`) and rebuilds `RunningReplica` from them; a container without them is stopped and deleted.
 3. Node report `status/<id>` (Q10): `NodeContainers { node_id: [u8; 32], containers: Vec<ContainerReport> }` with `ContainerReport { container: ContainerPath, replica: u32, fencing: u64, status: ContainerStatus, message: Option<String>, address: Option<Ipv4Addr> /* D6 */ }`, rewritten after every change and every 30 s. The free capacity in heartbeats (D9.1) comes from `/proc/meminfo` and the sum of `cpu_millicores` of running replicas against the node's CPU count × 1000.
 
 Tests (write first):
@@ -2317,7 +2325,7 @@ Tests (write first):
 Steps:
 
 1. Append `Operation::SetPin { container: ContainerPath, pin: types::Pin, seq: u64 }` and `Operation::ClearPin { container, seq: u64 }` (right `pin`); `types::ObjectKey` appends `Pin(ContainerPath)`; `Snapshot` appends `pins: BTreeMap<ContainerPath, PinInfo>`. An operator pin wins over the `pin` field in `compose.rhai`.
-2. Resolution: `Pin::NodeId(prefix)` matches the one member whose id starts with the prefix (at least 8 hex characters); `Pin::Node(name)` the one member with that name (D9.3). No match or several: the replica stays unplaced with "pin {pin} matches no node" / "matches several nodes".
+2. Resolution: `Pin::NodeId(prefix)` matches the one member whose id starts with the prefix (at least 8 hex characters); `Pin::Node(name)` the one member with that name (D9.3). No match or several: the replica stays unplaced with "pin {pin} matches no node" / "matches several nodes". `plan` (D8.4) gains a parameter `names: &BTreeMap<PublicKey, String>`; add an empty map to the existing D8.4 test calls, without changing their assertions.
 3. `orchester pin set <container> <node>` (by name or id prefix), `pin set <container> --auto`, `pin clear <container>`, `pin show <container>`, with `TargetArgs` and signing args.
 
 Tests (write first):
@@ -2419,6 +2427,7 @@ Steps:
    - `CreateTun`: create (or reuse) TUN `orch0` with `owner = config.uid`, `multi_queue` off, set the address, MTU 1280, up, route the overlay prefix to it, enable `net.ipv4.ip_forward`. Idempotent.
    - `ContainerNetwork`: create netns `/run/netns/orchester-<hash of id>`, a veth pair, move one end in as `eth0` with `address/32`, default route via `gateway` (onlink), host end `oc<first 10 hex of hash>` up with a `/32` route to `address`. Returns the netns path for the OCI spec (D7.3 `netns`).
    - Validation: `address` and `gateway` inside the overlay prefix; interface names only ever built by the helper.
+3. The daemon sends `CreateTun` (address from D6.1) once at start in `run_until`, after the first sync; without a reachable helper it logs one warning and runs without a network.
 
 Tests (write first, `helper` crate):
 
@@ -2438,9 +2447,9 @@ Steps:
    - `pub(crate) const ALPN: &[u8] = b"orchester/net/0";` (behind the membership gate).
    - A `PacketDevice` trait (`read`/`write` of whole IPv4 packets); `TunDevice` opens `/dev/net/tun` attaching to `orch0` (crate `tun-rs`), a channel-backed fake for tests.
    - Pure `pub(crate) fn route(dst: Ipv4Addr, subnets: &BTreeMap<PublicKey, [u8; 3]>, own: PublicKey) -> Route` (`Local`, `Node(PublicKey)`, `Drop`).
-   - Sending: packets arriving on `orch0` (the kernel only routes a peer's subnet there while it uses the iroh path) are routed; for `Node(peer)` they go as one QUIC datagram on a cached connection to `peer` on `ALPN` (`Connection::send_datagram`; packets larger than `max_datagram_size()` are dropped and counted — the TUN MTU of 1280 keeps that rare).
+   - Sending: packets arriving on `orch0` (the kernel only routes a peer's subnet there while it uses the iroh path) are routed; for `Node(peer)` they go as one QUIC datagram, prefixed with one hop byte (0 here; D6.8 uses it), on a cached connection to `peer` on `ALPN` (`Connection::send_datagram`; packets larger than `max_datagram_size()` are dropped and counted — the TUN MTU of 1280 keeps that rare).
    - Receiving: datagrams from a peer are written to the device only if the packet's source address is inside that peer's subnet (no spoofing) and its destination inside ours.
-2. Started in `run_until` after the helper created `orch0` (`HelperRequest::CreateTun`); without a reachable helper the node logs one warning and runs without a network.
+2. Started in `run_until` once D6.2's `CreateTun` succeeded; without `orch0` the forwarder does not start.
 
 Tests (write first):
 
@@ -2537,7 +2546,7 @@ last fallback; D6.7's relay warning covers it too.
 Steps:
 
 1. Pure `net::forward::next_hop(dst_node, reachable: &BTreeMap<PublicKey, BTreeSet<PublicKey>>, own) -> Option<PublicKey>`: B itself if reachable, else the member with the highest rendezvous hash among those that report reaching B. Nodes gossip their reachable set on `Topic::Topology` as `TopologyMessage::Reachable { peers: Vec<[u8; 32]> }` (appended) every 10 s.
-2. IPv6 packets (D6.9) are forwarded exactly like IPv4 ones, with the /64 counterparts of the subnets. A forwarding node accepts packets whose destination is another member's subnet and whose source is the sending peer's subnet, and sends them on; it never forwards a packet back to where it came from (no loops), and a packet is forwarded at most once (a 1-byte hop marker in front of the datagram payload).
+2. IPv6 packets (D6.9) are forwarded exactly like IPv4 ones, with the /64 counterparts of the subnets. A forwarding node accepts packets whose destination is another member's subnet and whose source is the sending peer's subnet, and sends them on; it never forwards a packet back to where it came from (no loops), and a packet is forwarded at most once (the hop byte from D6.3, set to 1 by a forwarding node).
 
 Tests (write first):
 
@@ -2772,13 +2781,14 @@ failed self-check. The helper is not upgraded automatically (Q14).
 Steps:
 
 1. Append `Operation::Upgrade { version: String, binaries: Vec<UpgradeBinary { target: String, hash: [u8; 32] /* blake3, iroh-blobs */, size: u64 }>, rollback: bool, seq: u64 }`. Root key or a delegated key with the `upgrade` right and cluster-wide scope (Q7 overrides §20's "root key only"; §20 gets updated). `ObjectKey` appends `Upgrade`; `Snapshot` appends `upgrade: Option<UpgradeInfo>`.
-2. Fold rule (monotonic versions): an `Upgrade` whose version is lower than or equal to the current upgrade's version is `Invalid("version {v} is not newer than {current}")` unless `rollback` is true. A rollback may only name a version that an earlier valid `Upgrade` in the fold named.
+2. Fold rule (monotonic versions): an `Upgrade` whose version is lower than or equal to the current upgrade's version is `Invalid("version {v} is not newer than {current}")` unless `rollback` is true. A rollback may only name a version that an earlier valid `Upgrade` in the fold named, or, with empty `binaries`, the version the nodes ran before the first upgrade (nodes roll back to their `orchester.prev`).
 
 Tests (write first, `fold::tests`):
 
 - `an_upgrade_needs_the_upgrade_right`.
 - `an_older_version_is_refused_unless_it_is_a_rollback`.
 - `a_rollback_must_name_an_earlier_upgrade`.
+- `the_first_upgrade_can_be_rolled_back_with_empty_binaries`.
 
 ---
 
@@ -2810,7 +2820,7 @@ Steps:
 
 1. Node report `version/<id>` (Q10): `VersionReport { node_id, version: String, target: String, state: UpgradeState }` with `UpgradeState { Running, Downloading, Restarting, Failed { reason: String } }`, written at start and on every state change.
 2. Order: nodes upgrade in `rendezvous_order(upgrade op hash, members)`. A node starts when every node before it reports the target version (or is `Dead`, or is not a member any more), and it sees a majority.
-3. Steps on the node (`crates/daemon/src/upgrade.rs`): refuse if the target version is lower than `VERSION` and the operation is not a rollback ("Refusing to downgrade from {VERSION} to {v}"); find the binary for `TARGET` (none: report `Failed { "no binary for {target}" }`); download the blob from any member (`iroh-blobs` downloader), verify size and hash; write `orchester.new` (0755); run `orchester.new self-check` (D12.4) with a 30 s timeout; on success rename the running binary to `orchester.prev` and `orchester.new` over it, report `Restarting`, and exit with status 75 so systemd (`Restart=always`) starts the new binary.
+3. Steps on the node (`crates/daemon/src/upgrade.rs`): refuse if the target version is lower than `VERSION` and the operation is not a rollback ("Refusing to downgrade from {VERSION} to {v}"); find the binary for `TARGET` (none: report `Failed { "no binary for {target}" }`); download the blob from any member (`iroh-blobs` downloader), verify size and hash; write `orchester.new` (0755); run `orchester.new self-check` (D12.4) with a 30 s timeout; on success rename the running binary to `orchester.prev` and `orchester.new` over it, report `Restarting`, and exit with status 75 so systemd (`Restart=on-failure`, `crates/orchester/src/init/service.rs`) starts the new binary.
 4. The node keeps `orchester.prev` until every member reports the target version, then deletes it.
 
 Tests (write first):
@@ -2830,7 +2840,7 @@ Steps:
 1. Hidden `orchester self-check`: prints `VERSION` and `TARGET`, opens nothing exclusive (the daemon holds `redb`), checks it can parse the config and reach the control socket of the running daemon, exits 0.
 2. After a restart into a new binary, the daemon has 60 s to start, finish its first sync with a member and report `Running` at the new version. If startup fails within that time (the `run_until` future errors) and `orchester.prev` exists and is a different version, the daemon swaps `orchester.prev` back, reports `Failed { reason }` (if it got far enough to write) and exits 75, so the old binary comes back. A marker file `<data dir>/upgrade-attempt` (version + start time) tells the next start that it is a fresh upgrade.
 3. A failed node blocks the rollout: the nodes after it wait (D12.3 rule 2). `cluster upgrade --status` (D12.2) adds a table `NODE  VERSION  STATE` from the `version/` reports (append `ControlRequest::UpgradeStatus` → `ControlResponse::UpgradeStatus { nodes: Vec<types::VersionEntry> }`); `--rollback` is how the admin gets out.
-4. The e2e `systemctl` stand-in (`crates/e2e/docker/`) restarts a unit whose file says `Restart=always` when its process exits (with any status), after 1 s, like systemd. Without this the node would stay down after exit 75.
+4. Nothing to add for restarts: the user unit has `Restart=on-failure` and the e2e node entrypoint already restarts the daemon after any non-zero exit, 75 included.
 
 Tests (write first):
 
@@ -2889,9 +2899,8 @@ Tests (write first):
 Steps:
 
 1. Node report `power/<id>` (Q10) with `PowerReport`; MAC and interface from `/sys/class/net/<if>/address` of the interface carrying the default route, `wol_armed` from `ethtool`-free reading of `/sys/class/net/<if>/device/power/wakeup` (`enabled`), subnets from the interface addresses.
-2. The daemon holds a delay inhibitor; on `PrepareForSleep(true)` it writes `Asleep` and releases the inhibitor; on `PrepareForSleep(false)` it writes `Awake` and takes a new one. Each suspend/resume is logged with reason and duration.
-3. At start, if the cluster config (D14.3) enables power for this node, warn when `wol_armed` is false or `can_suspend` is false.
-4. D9 liveness: an `Asleep` node is neither suspect nor dead (`Tracker` gets the power reports) until a wake was sent and it did not report `Awake` within 60 s.
+2. The daemon holds a delay inhibitor (when logind is not reachable over D-Bus, as in the e2e machines and CI, it logs one `info` line and runs without one); on `PrepareForSleep(true)` it writes `Asleep` and releases the inhibitor; on `PrepareForSleep(false)` it writes `Awake` and takes a new one. Each suspend/resume is logged with reason and duration.
+3. D9 liveness: an `Asleep` node is neither suspect nor dead (`Tracker` gets the power reports) until a wake was sent and it did not report `Awake` within 60 s.
 
 Tests (write first):
 
@@ -2909,7 +2918,8 @@ Steps:
 1. `crates/compose`: `pub fn evaluate_cluster(file: &Path) -> Result<ClusterConfig, Vec<ComposeError>>` — the same sandboxed engine with constructors `node(#{ name | id, power })` and `power(#{ enabled, idle_timeout, mode })` and the static module `PowerMode::{Suspend, Hibernate}`; every top-level `node(..)` value is a section. `types::ClusterConfig { nodes: Vec<NodeSection> }`, `NodeSection { selector: NodeSelector { Name(String), Id(String) }, power: PowerPolicy { enabled: bool /* false */, idle_timeout_secs: u64 /* 1800, from humantime */, mode: PowerMode /* Suspend */ } }`. `wake_hook` is not a field (unknown field error).
 2. Append `Operation::ApplyClusterConfig { config: ClusterConfig, seq: u64 }` (right `cluster-config`, cluster-wide scope); `ObjectKey` appends `ClusterConfig`; `Snapshot` appends `cluster_config`.
 3. `orchester cluster apply <file>` (signing + `TargetArgs`).
-4. `config.toml` gains `[power] wake_hook = "<command>"` (`crates/config`), never read from the cluster file.
+4. At start and when the cluster config changes, a node whose section enables power warns when its power report (D14.2) has `wol_armed` false or `can_suspend` false.
+5. `config.toml` gains `[power] wake_hook = "<command>"` (`crates/config`), never read from the cluster file.
 
 Tests (write first):
 
@@ -2924,7 +2934,7 @@ Tests (write first):
 
 Steps:
 
-1. Pure `crates/daemon/src/power/policy.rs`: `pub(crate) fn decide(input: &PolicyInput) -> Decision { StayAwake(reason), Suspend }` with `PolicyInput { policy: PowerPolicy, idle_since: Option<Duration>, own_work: bool, inhibitors_or_sessions: bool, holding_containers: bool, island: Vec<(PublicKey, PowerState, Liveness)>, own: PublicKey, has_wake_hook: bool }`. Rules from §19: disabled → awake; the keeper (among the island's awake members, those running a member relay (D2.5) first, then the highest `rendezvous_order(island id, …)`, so the island's reachable server is both keeper and relay, island = members whose reported subnets share one with ours, until islands exist) never sleeps; others only if the keeper is awake and reachable (`Alive`); alone in the island → never unless `has_wake_hook`; anything holding the node (containers per `AwakeWhen`, own work, inhibitors, sessions) → awake.
+1. Pure `crates/daemon/src/power/policy.rs`: `pub(crate) fn decide(input: &PolicyInput) -> Decision { StayAwake(reason), Suspend }` with `PolicyInput { policy: PowerPolicy, idle_since: Option<Duration>, own_work: bool, inhibitors_or_sessions: bool, holding_containers: bool, island: Vec<(PublicKey, Vec<(Ipv4Addr, u8)>, PowerState, Liveness)>, own_subnets: Vec<(Ipv4Addr, u8)>, own: PublicKey, has_wake_hook: bool }`. Rules from §19: disabled → awake; keepers are per subnet: for each subnet a node reports (`(network address, prefix_len)`, encoded as the bytes of the address followed by the prefix length), the keeper is the awake member on that subnet with the highest `rendezvous_order(subnet bytes, members on it)`; `island` lists the members that share at least one subnet with us, with their subnets. A node that is the keeper of any of its subnets never sleeps; others only if the keeper of every one of their subnets is awake and reachable (`Alive`). (Preferring nodes that run a member relay waits for D2.5.) alone in the island → never unless `has_wake_hook`; anything holding the node (containers per `AwakeWhen`, own work, inhibitors, sessions) → awake.
 2. `ContainerSpec::power` (added in D3.1, Q20) decides what holds the node: `None` or `AwakeWhen::Running` → any running replica holds it; `AwakeWhen::Busy { busy_check }` → only while the check command (run in the container through a new appended `HelperRequest::Exec { id, command }`, exit 0 = busy) says busy, or without a check, while the container's CPU is above 5 % or it has open connections on its ports.
 3. A task checks every 30 s and suspends through `PowerControl` when `decide` says so for `idle_timeout`.
 
