@@ -103,7 +103,7 @@ struct ConfigArgs {
         long,
         global = true,
         env = "ORCHESTER_CLUSTER_FILE",
-        help = "The cluster file to use, instead of ./cluster.toml or the one in the client directory"
+        help = "The cluster file to use [default: cluster.toml in the client directory]"
     )]
     cluster_file: Option<PathBuf>,
     #[arg(

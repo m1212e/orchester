@@ -126,22 +126,31 @@ impl AppConfig {
         Path::new(&self.data_dir).join("daemon.sock")
     }
 
-    /// The nodes the CLI on this machine knows how to reach. In order of
-    /// precedence: the configured `cluster_file`, a `cluster.toml` in the
-    /// working directory, the one in the client directory.
+    /// The nodes the CLI on this machine knows how to reach: the configured
+    /// `cluster_file`, else `cluster.toml` in the client directory. A
+    /// `cluster.toml` in the working directory is only used when passed with
+    /// `--cluster-file`, so a file planted in a directory cannot redirect
+    /// the CLI to other nodes.
     pub fn cluster_file_path(&self) -> PathBuf {
         self.cluster_file_path_from(std::env::current_dir().ok().as_deref())
     }
 
-    fn cluster_file_path_from(&self, working_dir: Option<&Path>) -> PathBuf {
-        if let Some(path) = &self.cluster_file {
-            return PathBuf::from(path);
-        }
+    /// Whether `./cluster.toml` exists but is not used, because no cluster
+    /// file is configured.
+    pub fn ignores_working_dir_cluster_file(&self) -> bool {
+        self.cluster_file.is_none()
+            && std::env::current_dir()
+                .map(|dir| dir.join(CLUSTER_FILE_NAME).is_file())
+                .unwrap_or(false)
+    }
 
-        working_dir
-            .map(|dir| dir.join(CLUSTER_FILE_NAME))
-            .filter(|path| path.is_file())
-            .unwrap_or_else(|| Path::new(&self.client_dir).join(CLUSTER_FILE_NAME))
+    /// [`AppConfig::cluster_file_path`], as seen from `working_dir`, which
+    /// it ignores on purpose.
+    fn cluster_file_path_from(&self, _working_dir: Option<&Path>) -> PathBuf {
+        match &self.cluster_file {
+            Some(path) => PathBuf::from(path),
+            None => Path::new(&self.client_dir).join(CLUSTER_FILE_NAME),
+        }
     }
 }
 
@@ -248,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn cluster_file_in_the_working_dir_takes_precedence() {
+    fn cluster_file_in_the_working_dir_is_ignored_without_the_flag() {
         let working_dir = tempfile::tempdir().unwrap();
         let local = working_dir.path().join("cluster.toml");
         std::fs::write(&local, "").unwrap();
@@ -256,7 +265,7 @@ mod tests {
 
         assert_eq!(
             config.cluster_file_path_from(Some(working_dir.path())),
-            local
+            Path::new("/tmp/client/cluster.toml")
         );
     }
 

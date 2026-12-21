@@ -31,3 +31,9 @@ Format:
 - Options: (a) keep the test as written and treat it as a regression test; (b) make it fail first by asserting something new. I'd pick (a): the test asserts exactly what the spec says, and nothing new about the success path changes.
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a); the test exists and passes, `tasks.toml` is unchanged (agents may not move it to `keeps_passing`).
 - Answer: (Felix)
+
+## Q23 — R5 — `cargo test -p config …` in `done_when` is ambiguous
+- Context: R5's `done_when` and `keeps_passing` run `cargo test -p config tests::…`, but cargo refuses: "specification `config` is ambiguous" (our crate `config@0.1.0` and the crates.io `config@0.15.24`). After R7 renames the crate to `orchester-config`, `-p config` names only the crates.io package, which is not a workspace member, so these entries can never pass as written.
+- Options: (a) verify with `cargo test -p config@0.1.0 …` before R7 and `-p orchester-config …` after, and leave `tasks.toml` alone (agents may not edit it); (b) block R5. I'd pick (a): the tests exist and pass; only the package spec in the command is wrong. Felix should change the two entries to `cargo test -p orchester-config tests::…`.
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a). `scripts/done-when R5` still reports the two `-p config` entries as not done.
+- Answer: (Felix)

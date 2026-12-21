@@ -87,11 +87,14 @@ impl KnownNodes {
     }
 }
 
-/// Loads the cluster file a command works with, and says which one it is:
-/// a `cluster.toml` in the working directory takes precedence, so it should
-/// never be used unnoticed.
+/// Loads the cluster file a command works with, and says which one it is,
+/// and that a `cluster.toml` in the working directory is not it unless
+/// passed with `--cluster-file`.
 pub fn load_in_use(config: &AppConfig) -> anyhow::Result<(PathBuf, KnownNodes)> {
     let path = config.cluster_file_path();
+    if config.ignores_working_dir_cluster_file() {
+        eprintln!("Ignoring ./cluster.toml; pass --cluster-file ./cluster.toml to use it.");
+    }
     eprintln!("Using cluster file {}", path.display());
     let known = KnownNodes::load(&path)?;
     Ok((path, known))

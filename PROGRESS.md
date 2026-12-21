@@ -84,3 +84,10 @@ delete earlier entries. Format:
 - Recommendation for R4: a validation hook in iroh-docs (vendored patch / upstream), plus a `NothingExcept` download policy and a `content_len` check as an interim mitigation.
 - Verified: `scripts/done-when S2` passes; the spike's 4 tests pass.
 - Next: Felix reads the findings before the R4 design pass.
+
+## 2026-12-21 11:56 UTC — R5 — done
+- `AppConfig::cluster_file_path`: the configured `cluster_file`, else `<client_dir>/cluster.toml`; the working directory no longer counts. New `AppConfig::ignores_working_dir_cluster_file`; `known_nodes::load_in_use` prints "Ignoring ./cluster.toml; pass --cluster-file ./cluster.toml to use it." before "Using cluster file …". `--cluster-file` help: "The cluster file to use [default: cluster.toml in the client directory]". The justfile and `crates/e2e` do not rely on `./cluster.toml`.
+- Tests: `cluster_file_in_the_working_dir_takes_precedence` renamed to `cluster_file_in_the_working_dir_is_ignored_without_the_flag` and now expects the client-dir path (red first: it returned the working-dir file); `configured_cluster_file_overrides_the_working_dir` passes.
+- Verified: `cargo test -p config@0.1.0 -- --exact` on both tests, `just check`, full `just e2e` (14 passed). `scripts/done-when R5` itself cannot pass: `-p config` is ambiguous (Q23).
+- Ruling: verified with `-p config@0.1.0` instead of `-p config` — the named test is the same; `tasks.toml` is not agents' to edit — if wrong, Felix fixes the `done_when` entries (docs/questions.md Q23).
+- Ruling: `cluster_file_path_from` keeps its `working_dir` parameter (as `_working_dir`) — so the existing tests, which pass a working dir with a `cluster.toml`, stay unchanged and still show the file is ignored — a dead parameter.

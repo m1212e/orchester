@@ -101,7 +101,7 @@ done_when = [
 keeps_passing = [
     "cargo test -p config tests::configured_cluster_file_overrides_the_working_dir",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "R6"
