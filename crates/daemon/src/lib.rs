@@ -323,6 +323,7 @@ async fn run_until_on(
         subnet_tx,
         subnets_tx,
     ));
+    let (reachable_tx, reachable_rx) = tokio::sync::watch::channel(Default::default());
     if let Some(host) = node.net_host.clone() {
         tokio::spawn(net::keep_tun(
             host,
@@ -335,6 +336,7 @@ async fn run_until_on(
             node.tun.clone(),
             node.subnets.clone(),
             node.v6_prefix,
+            reachable_rx,
             net_protocol.clone(),
         ));
     }
@@ -365,6 +367,7 @@ async fn run_until_on(
     tokio::spawn(net::keep_firewall(node.clone()));
     tokio::spawn(net::wireguard::keep_wireguard(node.clone(), wg_private));
     tokio::spawn(net::path::watch_relays(node.clone()));
+    tokio::spawn(net::keep_reachable(node.clone(), reachable_tx));
 
     tracing::info!(
         nodes = ?node_registry.list_nodes().await?,

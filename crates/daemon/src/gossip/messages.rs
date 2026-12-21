@@ -33,6 +33,9 @@ pub(crate) enum TopologyMessage {
     },
     /// The sender reached the relay of `node` at `url`.
     RelayReachable { node: [u8; 32], url: String },
+    /// The members the sender reaches directly on the overlay's iroh
+    /// path, sent every 10 s (D6.8).
+    Reachable { peers: Vec<[u8; 32]> },
 }
 
 impl TopologyMessage {

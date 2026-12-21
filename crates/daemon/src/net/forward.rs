@@ -2,13 +2,15 @@
 //! D6.9) that the kernel routes to `orch0` travel as QUIC datagrams to the node whose subnet holds their
 //! destination, which writes them to its own `orch0`.
 //!
-//! A datagram is one hop byte (0 here; D6.8 uses it) and the packet.
+//! A datagram is one hop byte and the packet: 0 from the packet's own
+//! node, 1 from a member that passes it on for a node with no path to the
+//! destination (D6.8).
 
 use bytes::Bytes;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, PublicKey};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -68,6 +70,55 @@ impl PacketDevice for TunDevice {
     fn write<'a>(&'a self, packet: &'a [u8]) -> BoxFuture<'a, std::io::Result<()>> {
         Box::pin(async move { self.0.send(packet).await.map(|_| ()) })
     }
+}
+
+/// Which members each member reaches directly, as they gossip it (D6.8).
+pub(crate) type Reachable = BTreeMap<PublicKey, BTreeSet<PublicKey>>;
+
+/// The member a packet from `own` for `dst_node` goes to (D6.8):
+/// `dst_node` itself if `own` reaches it (or `own`'s reachable set is not
+/// known), else the member with the highest rendezvous hash among those
+/// `own` reaches that report reaching `dst_node`; `None` without one.
+pub(crate) fn next_hop(
+    dst_node: PublicKey,
+    reachable: &Reachable,
+    own: PublicKey,
+) -> Option<PublicKey> {
+    let Some(reached) = reachable.get(&own) else {
+        return Some(dst_node);
+    };
+    if reached.contains(&dst_node) {
+        return Some(dst_node);
+    }
+    reachable
+        .iter()
+        .filter(|(member, peers)| {
+            **member != own
+                && **member != dst_node
+                && reached.contains(*member)
+                && peers.contains(&dst_node)
+        })
+        .map(|(member, _)| *member)
+        .max_by_key(|member| rendezvous(dst_node, *member))
+}
+
+/// The rendezvous hash of `member` for `dst_node`.
+fn rendezvous(dst_node: PublicKey, member: PublicKey) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(dst_node.as_bytes());
+    hasher.update(member.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+/// What becomes of a datagram a peer sent.
+#[derive(Debug, PartialEq, Eq)]
+enum Action<'a> {
+    /// Its packet goes to this node's device.
+    Deliver(&'a [u8]),
+    /// Its packet goes on to this member, with hop byte 1.
+    Forward(PublicKey, &'a [u8]),
+    /// Dropped and counted.
+    Refuse,
 }
 
 /// Where a packet goes.
@@ -163,6 +214,8 @@ struct Inner {
     own: PublicKey,
     device: Arc<dyn PacketDevice>,
     subnets: watch::Receiver<BTreeMap<PublicKey, [u8; 3]>>,
+    /// Which members each member reaches (D6.8).
+    reachable: watch::Receiver<Reachable>,
     peers: Mutex<HashMap<PublicKey, mpsc::Sender<Bytes>>>,
     dropped: Dropped,
     /// Per peer: bytes sent and received, and the connection to it
@@ -174,7 +227,17 @@ struct Inner {
 #[derive(Default)]
 struct Traffic {
     bytes: u64,
-    connection: Option<Connection>,
+    /// The connection this node dialled: the one it sends on.
+    outgoing: Option<Connection>,
+    /// The last connection the peer dialled: the one it sends on.
+    incoming: Option<Connection>,
+}
+
+/// `connection` if it is still open.
+fn open(connection: &Option<Connection>) -> Option<&Connection> {
+    connection
+        .as_ref()
+        .filter(|connection| connection.close_reason().is_none())
 }
 
 impl std::fmt::Debug for Forwarder {
@@ -192,10 +255,12 @@ impl Forwarder {
         device: Arc<dyn PacketDevice>,
         subnets: watch::Receiver<BTreeMap<PublicKey, [u8; 3]>>,
         v6_prefix: Ipv6Addr,
+        reachable: watch::Receiver<Reachable>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 v6_prefix,
+                reachable,
                 own: endpoint.id(),
                 endpoint,
                 device,
@@ -219,12 +284,12 @@ impl Forwarder {
         traffic
             .iter()
             .map(|(peer, traffic)| {
-                let relayed = traffic.connection.as_ref().is_some_and(|connection| {
-                    connection.close_reason().is_none()
-                        && connection
-                            .paths()
-                            .iter()
-                            .any(|path| path.is_selected() && path.is_relay())
+                let connection = open(&traffic.outgoing).or(open(&traffic.incoming));
+                let relayed = connection.is_some_and(|connection| {
+                    connection
+                        .paths()
+                        .iter()
+                        .any(|path| path.is_selected() && path.is_relay())
                 });
                 (*peer, traffic.bytes, relayed)
             })
@@ -252,15 +317,26 @@ impl Forwarder {
             Some((_, dst)) => route_to(dst, &inner.subnets.borrow(), inner.own, inner.v6_prefix),
             None => Route::Drop,
         };
-        let Route::Node(peer) = peer else {
+        let Route::Node(dst_node) = peer else {
             // `Local` cannot come from the device: the kernel delivers
             // those itself.
             inner.dropped.unroutable.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        // Through a member when this node has no path of its own (D6.8).
+        let Some(peer) = next_hop(dst_node, &inner.reachable.borrow(), inner.own) else {
+            inner.dropped.unreachable.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        self.enqueue(peer, 0, &packet);
+    }
+
+    /// Queues `packet` for `peer` with the hop byte `hop`.
+    fn enqueue(&self, peer: PublicKey, hop: u8, packet: &[u8]) {
+        let inner = &self.inner;
         let mut datagram = Vec::with_capacity(packet.len() + 1);
-        datagram.push(0);
-        datagram.extend_from_slice(&packet);
+        datagram.push(hop);
+        datagram.extend_from_slice(packet);
         let mut peers = inner.peers.lock().expect("peers lock is not poisoned");
         let queue = peers.entry(peer).or_insert_with(|| {
             let (queue, queued) = mpsc::channel(QUEUE);
@@ -273,25 +349,67 @@ impl Forwarder {
     }
 
     /// Checks a datagram `from` sent: the packet it carries, if this node
-    /// takes it.
+    /// delivers it to its device.
+    #[cfg(test)]
     fn accept<'a>(&self, from: PublicKey, datagram: &'a [u8]) -> Option<&'a [u8]> {
+        match self.decide(from, datagram) {
+            Action::Deliver(packet) => Some(packet),
+            _ => None,
+        }
+    }
+
+    /// What becomes of a datagram `from` sent. With hop byte 0 its
+    /// source must lie in the sender's subnet: a packet for this node's
+    /// subnet is delivered, one for another member's (never the sender's)
+    /// goes on with hop byte 1. With hop byte 1 its destination must lie
+    /// in this node's subnet and the sender must be the member the
+    /// packet's own node would pick as next hop to this node (D6.8); such
+    /// a packet is never passed on again. Anything else is refused and
+    /// counted.
+    fn decide<'a>(&self, from: PublicKey, datagram: &'a [u8]) -> Action<'a> {
         let inner = &self.inner;
-        let accepted = (|| {
+        let action = (|| {
             let (&hop, packet) = datagram.split_first()?;
-            if hop != 0 {
-                return None;
-            }
             let (src, dst) = packet_addresses(packet)?;
             let subnets = inner.subnets.borrow();
-            let theirs = subnets.get(&from)?;
+            let prefix = inner.v6_prefix;
             let ours = subnets.get(&inner.own)?;
-            (in_subnet(src, *theirs, inner.v6_prefix) && in_subnet(dst, *ours, inner.v6_prefix))
-                .then_some(packet)
+            let owner = |address: IpAddr| {
+                subnets
+                    .iter()
+                    .find(|(_, subnet)| in_subnet(address, **subnet, prefix))
+                    .map(|(node, _)| *node)
+            };
+            match hop {
+                0 => {
+                    let theirs = subnets.get(&from)?;
+                    if !in_subnet(src, *theirs, prefix) {
+                        return None;
+                    }
+                    if in_subnet(dst, *ours, prefix) {
+                        return Some(Action::Deliver(packet));
+                    }
+                    let to = owner(dst)?;
+                    (to != from && to != inner.own).then_some(Action::Forward(to, packet))
+                }
+                1 => {
+                    if !in_subnet(dst, *ours, prefix) {
+                        return None;
+                    }
+                    let origin = owner(src)?;
+                    if origin == from || origin == inner.own {
+                        return None;
+                    }
+                    let expected = next_hop(inner.own, &inner.reachable.borrow(), origin);
+                    (expected == Some(from)).then_some(Action::Deliver(packet))
+                }
+                _ => None,
+            }
         })();
-        if accepted.is_none() {
+        action.unwrap_or_else(|| {
             inner.dropped.refused.fetch_add(1, Ordering::Relaxed);
-        }
-        accepted
+            Action::Refuse
+        })
     }
 
     /// Writes the packets a peer sends on `connection` to the device.
@@ -300,34 +418,84 @@ impl Forwarder {
         self.inner.connected(from, &connection, false);
         while let Ok(datagram) = connection.read_datagram().await {
             self.inner.count(from, datagram.len());
-            if let Some(packet) = self.accept(from, &datagram)
-                && let Err(e) = self.inner.device.write(packet).await
-            {
-                tracing::debug!(error = %e, "could not write a packet to the overlay device");
+            match self.decide(from, &datagram) {
+                Action::Deliver(packet) => {
+                    if let Err(e) = self.inner.device.write(packet).await {
+                        tracing::debug!(error = %e, "could not write a packet to the overlay device");
+                    }
+                }
+                Action::Forward(to, packet) => self.enqueue(to, 1, packet),
+                Action::Refuse => {}
             }
         }
     }
 }
 
+impl Forwarder {
+    /// The members of `members` this node reaches now (D6.8): those it has
+    /// an open connection to, or makes one to within 5 s.
+    pub(crate) async fn probe(&self, members: &[PublicKey]) -> BTreeSet<PublicKey> {
+        let mut tries = tokio::task::JoinSet::new();
+        for member in members.iter().filter(|member| **member != self.inner.own) {
+            let inner = self.inner.clone();
+            let member = *member;
+            tries.spawn(async move {
+                let reached =
+                    tokio::time::timeout(PROBE_TIMEOUT, inner.connection_to(member)).await;
+                matches!(reached, Ok(Ok(_))).then_some(member)
+            });
+        }
+        let mut reached = BTreeSet::new();
+        while let Some(tried) = tries.join_next().await {
+            if let Ok(Some(member)) = tried {
+                reached.insert(member);
+            }
+        }
+        reached
+    }
+}
+
+/// How long a probe waits for a connection.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 impl Inner {
+    /// An open connection this node dialled to `peer` (the peer reads
+    /// datagrams only on connections it accepted): the known one, else a
+    /// new one.
+    async fn connection_to(&self, peer: PublicKey) -> anyhow::Result<Connection> {
+        let known = self
+            .traffic
+            .lock()
+            .expect("traffic lock")
+            .get(&peer)
+            .and_then(|traffic| open(&traffic.outgoing).cloned());
+        if let Some(connection) = known {
+            return Ok(connection);
+        }
+        let made = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(peer, ALPN))
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out"))??;
+        self.connected(peer, &made, true);
+        Ok(made)
+    }
+
     /// Adds `bytes` to the traffic of `peer`.
     fn count(&self, peer: PublicKey, bytes: usize) {
         let mut traffic = self.traffic.lock().expect("traffic lock");
         traffic.entry(peer).or_default().bytes += bytes as u64;
     }
 
-    /// Remembers a connection to `peer`: the one this node made always,
-    /// one the peer made while there is no open one.
+    /// Remembers a connection to `peer`, one this node dialled
+    /// (`outgoing`) or one the peer dialled.
     fn connected(&self, peer: PublicKey, connection: &Connection, outgoing: bool) {
         let mut traffic = self.traffic.lock().expect("traffic lock");
-        let known = &mut traffic.entry(peer).or_default().connection;
-        if outgoing
-            || known
-                .as_ref()
-                .is_none_or(|known| known.close_reason().is_some())
-        {
-            *known = Some(connection.clone());
-        }
+        let traffic = traffic.entry(peer).or_default();
+        let known = if outgoing {
+            &mut traffic.outgoing
+        } else {
+            &mut traffic.incoming
+        };
+        *known = Some(connection.clone());
     }
 }
 
@@ -346,18 +514,13 @@ async fn send_to_peer(inner: Arc<Inner>, peer: PublicKey, mut queue: mpsc::Recei
                 inner.dropped.unreachable.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            match tokio::time::timeout(CONNECT_TIMEOUT, inner.endpoint.connect(peer, ALPN)).await {
-                Ok(Ok(made)) => {
+            match inner.connection_to(peer).await {
+                Ok(made) => {
                     failed_at = None;
-                    inner.connected(peer, &made, true);
                     connection = Some(made);
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     tracing::debug!(%peer, error = %e, "could not reach a peer on the iroh path");
-                    failed_at = Some(Instant::now());
-                }
-                Err(_) => {
-                    tracing::debug!(%peer, "timed out reaching a peer on the iroh path");
                     failed_at = Some(Instant::now());
                 }
             }
@@ -533,7 +696,13 @@ mod tests {
         let mut nodes = Vec::new();
         for endpoint in endpoints {
             let (device, kernel) = fake_device();
-            let forwarder = Forwarder::new(endpoint.clone(), device, subnets.clone(), PREFIX);
+            let forwarder = Forwarder::new(
+                endpoint.clone(),
+                device,
+                subnets.clone(),
+                PREFIX,
+                watch::channel(Reachable::new()).1,
+            );
             let protocol = NetProtocol::default();
             protocol.forwarder.set(forwarder.clone()).unwrap();
             let router = Router::builder(endpoint).accept(ALPN, protocol).spawn();
@@ -627,6 +796,213 @@ mod tests {
             b"another prefix",
         ));
         assert_eq!(nodes[1].forwarder.accept(from, &foreign), None);
+        for node in nodes {
+            node.router.shutdown().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn next_hop_prefers_the_destination_then_a_shared_member() {
+        let (a, b) = (key(1), key(2));
+        let members: Vec<PublicKey> = (3..10).map(key).collect();
+        let set = |peers: &[PublicKey]| peers.iter().copied().collect::<BTreeSet<_>>();
+
+        // A reaches B: straight there.
+        let direct = Reachable::from([(a, set(&[b, members[0]]))]);
+        assert_eq!(next_hop(b, &direct, a), Some(b));
+        // A's own set is not known yet: straight there too.
+        assert_eq!(next_hop(b, &Reachable::new(), a), Some(b));
+
+        // A does not reach B; several members A reaches report reaching B.
+        let mut through = Reachable::from([(a, set(&members)), (b, set(&members))]);
+        for member in &members {
+            through.insert(*member, set(&[a, b]));
+        }
+        let chosen = next_hop(b, &through, a).expect("a member reaches both");
+        let best = members
+            .iter()
+            .copied()
+            .max_by_key(|member| rendezvous(b, *member))
+            .unwrap();
+        assert_eq!(chosen, best, "the highest rendezvous hash wins");
+        // Every node computes the same choice for A.
+        assert_eq!(next_hop(b, &through.clone(), a), Some(chosen));
+
+        // A member that does not reach B, or that A does not reach, is
+        // no next hop.
+        let mut partial = Reachable::from([(a, set(&members[..2]))]);
+        partial.insert(members[0], set(&[a]));
+        partial.insert(members[1], set(&[a, b]));
+        partial.insert(members[2], set(&[a, b]));
+        assert_eq!(next_hop(b, &partial, a), Some(members[1]));
+        partial.remove(&members[1]);
+        assert_eq!(next_hop(b, &partial, a), None, "no member reaches both");
+    }
+
+    /// Three nodes where `0` and `1` cannot reach each other and `2`
+    /// reaches both; the reachable sets are set by the test.
+    async fn three_without_a_path(reachable: watch::Receiver<Reachable>) -> Vec<TestNode> {
+        let mut endpoints = Vec::new();
+        let mut lookups = Vec::new();
+        for _ in 0..3 {
+            let lookup = MemoryLookup::new();
+            let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .relay_mode(iroh::RelayMode::Disabled)
+                .address_lookup(lookup.clone())
+                .bind()
+                .await
+                .unwrap();
+            endpoints.push(endpoint);
+            lookups.push(lookup);
+        }
+        // Node 2 knows both others; 0 and 1 know only node 2.
+        for (from, to) in [(0, 2), (1, 2), (2, 0), (2, 1)] {
+            lookups[from].set_endpoint_info(endpoints[to].addr());
+        }
+        let subnets: BTreeMap<PublicKey, [u8; 3]> = endpoints
+            .iter()
+            .enumerate()
+            .map(|(i, endpoint)| (endpoint.id(), [10, 213, i as u8 + 1]))
+            .collect();
+        let (_, subnets) = watch::channel(subnets);
+        let mut nodes = Vec::new();
+        for endpoint in endpoints {
+            let (device, kernel) = fake_device();
+            let forwarder = Forwarder::new(
+                endpoint.clone(),
+                device,
+                subnets.clone(),
+                PREFIX,
+                reachable.clone(),
+            );
+            let protocol = NetProtocol::default();
+            protocol.forwarder.set(forwarder.clone()).unwrap();
+            let router = Router::builder(endpoint).accept(ALPN, protocol).spawn();
+            tokio::spawn(forwarder.clone().run());
+            nodes.push(TestNode {
+                router,
+                forwarder,
+                kernel,
+            });
+        }
+        nodes
+    }
+
+    fn ids(nodes: &[TestNode]) -> Vec<PublicKey> {
+        nodes
+            .iter()
+            .map(|node| node.router.endpoint().id())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_packet_is_not_forwarded_again() {
+        let (_reachable, receiver) = watch::channel(Reachable::new());
+        let nodes = three_without_a_path(receiver).await;
+        let [a, b, c] = ids(&nodes)[..] else {
+            unreachable!()
+        };
+        let datagram = |hop: u8, packet: Vec<u8>| [vec![hop], packet].concat();
+
+        // A packet from A for B's subnet goes on from C, once.
+        let for_b = packet([10, 213, 1, 5], [10, 213, 2, 7], b"to b");
+        assert_eq!(
+            nodes[2].forwarder.decide(a, &datagram(0, for_b.clone())),
+            Action::Forward(b, &for_b[..])
+        );
+        // C does not pass on a packet that was passed on already.
+        assert_eq!(
+            nodes[2].forwarder.decide(a, &datagram(1, for_b.clone())),
+            Action::Refuse
+        );
+        // Nor one for the sender's own subnet: it never goes back.
+        let back = packet([10, 213, 1, 5], [10, 213, 1, 7], b"back");
+        assert_eq!(
+            nodes[2].forwarder.decide(a, &datagram(0, back)),
+            Action::Refuse
+        );
+        // A hop-1 packet for a subnet other than the receiver's is
+        // refused, not passed on.
+        let elsewhere = packet([10, 213, 1, 5], [10, 213, 3, 7], b"elsewhere");
+        assert_eq!(
+            nodes[1].forwarder.decide(c, &datagram(1, elsewhere)),
+            Action::Refuse
+        );
+        for node in nodes {
+            node.router.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_packet_is_delivered_and_a_spoofed_one_is_not() {
+        let (reachable, receiver) = watch::channel(Reachable::new());
+        let mut nodes = three_without_a_path(receiver).await;
+        let [a, b, c] = ids(&nodes)[..] else {
+            unreachable!()
+        };
+        let set = |peers: &[PublicKey]| peers.iter().copied().collect::<BTreeSet<_>>();
+        reachable.send_replace(Reachable::from([
+            (a, set(&[c])),
+            (b, set(&[c])),
+            (c, set(&[a, b])),
+        ]));
+
+        // A's packet for B arrives through C.
+        let sent = packet([10, 213, 1, 5], [10, 213, 2, 7], b"through c");
+        nodes[0].kernel.send.send(sent.clone()).await.unwrap();
+        assert_eq!(next(&mut nodes[1].kernel).await, Some(sent.clone()));
+        // An IPv6 packet takes the same way.
+        let mirror = |c: u8, d: u8| super::super::v6::mirror(PREFIX, Ipv4Addr::new(10, 213, c, d));
+        let sent_v6 = packet_v6(mirror(1, 5), mirror(2, 7), b"through c over IPv6");
+        nodes[0].kernel.send.send(sent_v6.clone()).await.unwrap();
+        assert_eq!(next(&mut nodes[1].kernel).await, Some(sent_v6));
+
+        // Once A reaches B itself, C is not A's next hop to B: a hop-1
+        // datagram from C with a source in A's subnet is spoofed.
+        reachable.send_replace(Reachable::from([
+            (a, set(&[b, c])),
+            (b, set(&[a, c])),
+            (c, set(&[a, b])),
+        ]));
+        let refused = nodes[1].forwarder.dropped().refused.load(Ordering::Relaxed);
+        let spoofed = [vec![1], sent].concat();
+        assert_eq!(nodes[1].forwarder.accept(c, &spoofed), None);
+        assert_eq!(
+            nodes[1].forwarder.dropped().refused.load(Ordering::Relaxed),
+            refused + 1,
+            "the spoofed datagram is counted"
+        );
+        for node in nodes {
+            node.router.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn packets_reach_a_peer_that_dialled_this_node_first() {
+        let mut nodes = nodes(2).await;
+        // Node 1 probes node 0 first: node 0 then holds a connection node
+        // 1 dialled, on which node 1 reads nothing.
+        let node0 = nodes[0].router.endpoint().id();
+        assert_eq!(
+            nodes[1].forwarder.probe(&[node0]).await,
+            BTreeSet::from([node0])
+        );
+        for _ in 0..50 {
+            let known = nodes[0]
+                .forwarder
+                .traffic()
+                .iter()
+                .any(|(peer, ..)| *peer != node0);
+            if known {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let sent = packet([10, 213, 1, 5], [10, 213, 2, 7], b"after a probe");
+
+        nodes[0].kernel.send.send(sent.clone()).await.unwrap();
+
+        assert_eq!(next(&mut nodes[1].kernel).await, Some(sent));
         for node in nodes {
             node.router.shutdown().await.unwrap();
         }

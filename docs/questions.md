@@ -248,3 +248,9 @@ Format:
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Note: `containers_reach_each_other_over_ipv6` could not pass on this session's host (no IPv6 in its kernel); CI has to prove it.
 - Answer: (Felix)
+
+## Q59 — D6.8 — What "reaches" means, and how long a reachable set counts
+- Context: D6.8 has nodes gossip their reachable set every 10 s and pick a forwarding member among "those that report reaching B", but does not say how a node measures that it reaches a member, what a node does before its own set is known, whether the chosen member must also be reachable from A, or how long a gossiped set counts.
+- Options: (a) every 10 s a node probes each member on `orchester/net/0` (an open connection it dialled, or one made within 5 s) and gossips the members it reached; a node whose own set is not known yet sends directly; the next hop must be in A's own set as well as report reaching B; sets of non-members and sets not heard for 35 s are dropped; the forwarder sends only on connections it dialled; (b) reachability from gossip neighbours or heartbeats, which go over several hops. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

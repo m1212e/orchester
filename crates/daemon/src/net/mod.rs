@@ -216,6 +216,7 @@ pub(crate) async fn start_forwarder(
     mut tun: tokio::sync::watch::Receiver<Option<Ipv4Addr>>,
     subnets: tokio::sync::watch::Receiver<std::collections::BTreeMap<iroh::PublicKey, [u8; 3]>>,
     v6_prefix: std::net::Ipv6Addr,
+    reachable: tokio::sync::watch::Receiver<forward::Reachable>,
     protocol: forward::NetProtocol,
 ) {
     if tun.wait_for(Option::is_some).await.is_err() {
@@ -228,10 +229,85 @@ pub(crate) async fn start_forwarder(
             return;
         }
     };
-    let forwarder = forward::Forwarder::new(endpoint, Arc::new(device), subnets, v6_prefix);
+    let forwarder =
+        forward::Forwarder::new(endpoint, Arc::new(device), subnets, v6_prefix, reachable);
     let _ = protocol.forwarder.set(forwarder.clone());
     tracing::info!("forwarding overlay packets over iroh");
     forwarder.run().await;
+}
+
+/// How often a node measures and gossips which members it reaches (D6.8).
+const REACHABLE_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a member's gossiped reachable set counts.
+const REACHABLE_FOR: std::time::Duration = std::time::Duration::from_secs(35);
+
+/// Measures every 10 s which members this node reaches on the iroh path,
+/// gossips it as `TopologyMessage::Reachable`, and keeps `reachable` in
+/// step with its own set and the members' gossiped ones (D6.8). A set
+/// not heard again within 35 s, or of a node that is no member, is
+/// dropped.
+pub(crate) async fn keep_reachable(
+    node: crate::node::Node,
+    reachable: tokio::sync::watch::Sender<forward::Reachable>,
+) {
+    use crate::gossip::Topic;
+    use crate::gossip::messages::TopologyMessage;
+    use std::collections::{BTreeMap, BTreeSet};
+    use tokio::sync::broadcast::error::RecvError;
+    use tokio::time::Instant;
+
+    let Ok(own) = node.registry.own_id() else {
+        return;
+    };
+    let mut heard = node.topics.subscribe(Topic::Topology);
+    let mut sets: BTreeMap<iroh::PublicKey, (Instant, BTreeSet<iroh::PublicKey>)> = BTreeMap::new();
+    let mut members: Vec<iroh::PublicKey> = Vec::new();
+    let mut tick = tokio::time::interval(REACHABLE_EVERY);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                match crate::health::member_ids(&node.registry).await {
+                    Ok(current) => members = current,
+                    Err(e) => tracing::debug!(error = %e, "could not list the members"),
+                }
+                if let Some(forwarder) = node.forwarder.get() {
+                    let reached = forwarder.probe(&members).await;
+                    let message = TopologyMessage::Reachable {
+                        peers: reached.iter().map(|peer| *peer.as_bytes()).collect(),
+                    };
+                    sets.insert(own, (Instant::now(), reached));
+                    if let Err(e) = node.topics.broadcast(Topic::Topology, message.to_bytes()).await {
+                        tracing::debug!(error = %e, "could not gossip the reachable members");
+                    }
+                }
+            }
+            received = heard.recv() => match received {
+                Ok((sender, payload)) => {
+                    let Ok(TopologyMessage::Reachable { peers }) = TopologyMessage::from_bytes(&payload) else {
+                        continue;
+                    };
+                    let peers = peers
+                        .iter()
+                        .filter_map(|peer| iroh::PublicKey::from_bytes(peer).ok())
+                        .collect();
+                    sets.insert(sender, (Instant::now(), peers));
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return,
+            },
+        }
+        sets.retain(|id, (at, _)| members.contains(id) && at.elapsed() < REACHABLE_FOR);
+        let current: forward::Reachable = sets
+            .iter()
+            .map(|(id, (_, peers))| (*id, peers.clone()))
+            .collect();
+        reachable.send_if_modified(|known| {
+            let changed = *known != current;
+            *known = current;
+            changed
+        });
+    }
 }
 
 /// How often the isolation rules are recomputed without a report change.

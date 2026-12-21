@@ -890,7 +890,7 @@ done_when = [
     "cargo test -p daemon net::forward::tests::a_forwarded_packet_is_delivered_and_a_spoofed_one_is_not",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D6.9"
