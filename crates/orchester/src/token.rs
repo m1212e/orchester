@@ -1,15 +1,12 @@
 use clap::{Args, Subcommand};
 use config::AppConfig;
 use daemon::cluster_id::ClusterId;
-use daemon::join::{JoinClaims, JoinToken};
+use daemon::join::{JoinClaims, JoinToken, MAX_TOKEN_VALIDITY};
 use std::time::Duration;
 
 use crate::join::Peer;
 use crate::known_nodes::{self, KnownNodes};
 use crate::root_key::{self, RootKeyArgs};
-
-/// The longest a join token may stay valid.
-const MAX_VALIDITY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Subcommand, Debug)]
 pub enum TokenCommand {
@@ -43,7 +40,7 @@ pub struct TokenArgs {
 
 fn parse_validity(text: &str) -> Result<Duration, String> {
     let validity = humantime::parse_duration(text).map_err(|e| e.to_string())?;
-    if validity > MAX_VALIDITY {
+    if validity > MAX_TOKEN_VALIDITY {
         return Err("a join token may be valid for at most 7 days".to_owned());
     }
     Ok(validity)

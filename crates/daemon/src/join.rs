@@ -26,6 +26,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// everyone, so nobody may keep a connection busy.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The longest a join token may stay valid. Nodes refuse a token that is
+/// valid for longer, so a token cannot linger for months.
+pub const MAX_TOKEN_VALIDITY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// How far the clock of the admin's machine may be ahead of a node's.
+const CLOCK_SKEW: Duration = Duration::from_secs(5 * 60);
+
 /// What the root key vouches for when it signs a join token: that one node
 /// may be a member of the cluster.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -82,7 +88,8 @@ impl JoinToken {
         Ok(claims)
     }
 
-    /// Checks that the token lets the given node join the cluster now.
+    /// Checks that the token lets the given node join the cluster now: it
+    /// has not expired and is valid for at most `MAX_TOKEN_VALIDITY`.
     pub fn verify_join(
         &self,
         root_key: &PublicKey,
@@ -92,6 +99,12 @@ impl JoinToken {
         let claims = self.verify_member(root_key, cluster_id, node_id)?;
         if unix_now() > claims.expires_at {
             anyhow::bail!("The join token has expired");
+        }
+        let latest = unix_now()
+            .saturating_add(MAX_TOKEN_VALIDITY.as_secs())
+            .saturating_add(CLOCK_SKEW.as_secs());
+        if claims.expires_at > latest {
+            anyhow::bail!("The join token is valid for longer than 7 days");
         }
         Ok(claims)
     }
@@ -347,6 +360,32 @@ mod tests {
         let token = token(&key, &claims);
 
         assert!(rejection(&token, &key, CLUSTER).contains("expired"));
+        assert!(
+            token
+                .verify_member(key.public_key(), CLUSTER, node(1))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn verify_join_rejects_a_token_valid_for_too_long() {
+        let key = root_key();
+        let token = token(
+            &key,
+            &JoinClaims::new(CLUSTER, node(1), Duration::from_secs(8 * 24 * 60 * 60)),
+        );
+
+        assert!(rejection(&token, &key, CLUSTER).contains("longer than 7 days"));
+    }
+
+    #[test]
+    fn verify_member_ignores_the_validity() {
+        let key = root_key();
+        let token = token(
+            &key,
+            &JoinClaims::new(CLUSTER, node(1), Duration::from_secs(8 * 24 * 60 * 60)),
+        );
+
         assert!(
             token
                 .verify_member(key.public_key(), CLUSTER, node(1))

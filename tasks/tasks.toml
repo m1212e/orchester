@@ -47,7 +47,7 @@ done_when = [
 keeps_passing = [
     "cargo test -p daemon join::tests::verify_member_ignores_the_validity",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "R3"

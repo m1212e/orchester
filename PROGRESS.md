@@ -58,3 +58,9 @@ delete earlier entries. Format:
 - Ruling: `ed25519-dalek` 2 and `sha2` 0.10 as dev-dependencies of `daemon` — the versions `ssh-key` 0.6 already uses, so no new crates — none.
 - User presence: not required yet. An easy way: in `Signed::verify`, for an `SkEd25519` signature, require bit 0x01 of byte 64 of `signature.signature_bytes()` (the flags byte after the 64-byte Ed25519 signature).
 - Flaky e2e test seen: `a_removed_node_stops_and_the_other_nodes_drop_it` fails about half the time here — the removed node is told of its removal before its own replica has the `removed-nodes/` entry, so after the restart it runs again and nobody syncs the removal to it any more. Pre-existing, unrelated to R1.
+
+## 2026-12-21 11:39 UTC — R2 — done
+- `MAX_TOKEN_VALIDITY` (7 days) moved from `orchester::token` to `daemon::join`; `JoinToken::verify_join` refuses a token whose `expires_at` lies more than 7 days plus 5 min of clock skew ahead ("The join token is valid for longer than 7 days"). `verify_member` is unchanged.
+- Tests: `join::tests::verify_join_rejects_a_token_valid_for_too_long` (red first), regression `join::tests::verify_member_ignores_the_validity`; `a_huge_validity_does_not_overflow` still passes.
+- Verified: `scripts/done-when R2 --red`, then `scripts/done-when R2` passes.
+- Ruling: the bound is computed with saturating adds — so a node's clock near `u64::MAX` cannot overflow — none.
