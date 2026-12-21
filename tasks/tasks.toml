@@ -649,7 +649,7 @@ done_when = [
     "cargo test -p daemon scheduler::owner::tests::no_alive_nodes_means_no_owner",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D8.2"

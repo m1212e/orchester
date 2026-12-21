@@ -389,3 +389,9 @@ delete earlier entries. Format:
 - Ruling: id format, `()` from create, 10 s stop timeout, error mapping, `BoxFuture` re-export, hand-written `Debug` for `Node` (docs/questions.md Q44) — the spec leaves them open — D8 may want a per-container stop timeout.
 - Ruling: the daemon depends on the `helper` crate for the protocol and client — none.
 - Note: `target/` passed 40 GB during this batch; `cargo clean` was run.
+
+## 2026-12-22 02:20 UTC — D8.1 — done
+- `types::ContainerPath { space, name }` (`Display` `<space>/<name>`, `Container::path()`). New `daemon::scheduler` with `owner.rs`: `rendezvous_order(key, nodes)` (by `blake3(key ‖ node id)`, highest first, duplicates once), `rendezvous_hash`, and `owner(container, alive)` = the first of `rendezvous_order(container path)`.
+- Tests: the three named `scheduler::owner::tests`, red first with `--red` (`todo!` stubs); plus `types` `a_container_path_shows_space_and_name`.
+- Verified: `scripts/done-when D8.1` passes; testkit `cluster::nodes_see_each_other` failed once in `just check` (known flaky) and passed on the rerun.
+- Ruling: the hashed container path is its `Display` bytes (`<space>/<name>`), ties (none in practice) go to the higher node id — the spec writes `container path ‖ node id` — none.

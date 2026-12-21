@@ -48,6 +48,36 @@ pub struct Container {
     pub spec: ContainerSpec,
 }
 
+/// Where a container lives: its space and its name, written
+/// `<space>/<name>` (D8.1).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ContainerPath {
+    pub space: SpacePath,
+    pub name: String,
+}
+
+impl ContainerPath {
+    pub fn new(space: SpacePath, name: impl Into<String>) -> Self {
+        Self {
+            space,
+            name: name.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ContainerPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.space, self.name)
+    }
+}
+
+impl Container {
+    /// The path of this container.
+    pub fn path(&self) -> ContainerPath {
+        ContainerPath::new(self.space.clone(), self.name.clone())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VolumeSpec {
@@ -237,6 +267,13 @@ mod tests {
         let error = from_pairs(&[]).unwrap_err();
 
         assert!(error.to_string().contains("missing field `image`"));
+    }
+
+    #[test]
+    fn a_container_path_shows_space_and_name() {
+        let path = ContainerPath::new("my-app/api".parse().unwrap(), "db");
+
+        assert_eq!(path.to_string(), "my-app/api/db");
     }
 
     #[test]

@@ -18,6 +18,7 @@ mod relay;
 pub mod removal;
 pub mod rotation;
 pub mod runtime;
+mod scheduler;
 pub mod signed;
 #[cfg(test)]
 mod test_support;
