@@ -1,0 +1,573 @@
+//! The deterministic fold (orchester.md §7 points 2–4): every node that holds
+//! the same operations computes the same snapshot.
+
+use std::collections::{BTreeMap, HashSet};
+use types::{SpacePath, is_valid_segment};
+
+use crate::auth::authorize;
+use crate::{
+    Authority, Deployment, OpHash, Operation, Outcome, SignedOperation, Snapshot, Tombstone,
+};
+
+/// What an operation changes. Objects are folded independently of each
+/// other.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum ObjectId {
+    Deployment(SpacePath),
+}
+
+/// The object an operation changes. No `_` arm: a new variant must name its
+/// object.
+pub(crate) fn object_of(operation: &Operation) -> ObjectId {
+    match operation {
+        Operation::Deploy { root, .. }
+        | Operation::Undeploy { root, .. }
+        | Operation::Redeploy { root, .. } => ObjectId::Deployment(root.clone()),
+    }
+}
+
+/// The version of its object an operation writes.
+pub(crate) fn seq_of(operation: &Operation) -> u64 {
+    match operation {
+        Operation::Deploy { seq, .. }
+        | Operation::Undeploy { seq, .. }
+        | Operation::Redeploy { seq, .. } => *seq,
+    }
+}
+
+/// An operation that passed the checks that look at it alone.
+#[derive(Debug, Clone)]
+pub(crate) struct Candidate<'a> {
+    pub(crate) hash: OpHash,
+    pub(crate) signed: &'a SignedOperation,
+    pub(crate) operation: Operation,
+}
+
+impl Candidate<'_> {
+    pub(crate) fn seq(&self) -> u64 {
+        seq_of(&self.operation)
+    }
+
+    /// The order of an object's operations.
+    pub(crate) fn order(&self) -> (u64, crate::Hlc, OpHash) {
+        (self.seq(), self.signed.clock, self.hash)
+    }
+}
+
+/// The checks of one operation that never look at the state: the key it is
+/// stored under, its signature, its signer's authority and its content. So
+/// their result does not depend on the order operations arrive in.
+pub(crate) fn check<'a>(
+    key: &OpHash,
+    signed: &'a SignedOperation,
+    authority: &Authority,
+) -> Result<Candidate<'a>, String> {
+    if *key != signed.hash() {
+        return Err("stored under another hash".to_owned());
+    }
+    let (signer, operation) = signed.verify().map_err(|e| format!("{e:#}"))?;
+    authorize(&signer, &signed.token, &operation, authority)?;
+    validate(&operation)?;
+    Ok(Candidate {
+        hash: *key,
+        signed,
+        operation,
+    })
+}
+
+fn validate(operation: &Operation) -> Result<(), String> {
+    if seq_of(operation) == 0 {
+        return Err("sequence 0 is not allowed".to_owned());
+    }
+    match operation {
+        Operation::Deploy {
+            root, containers, ..
+        } => {
+            if root.segments().count() != 1 {
+                return Err("the root space must be one segment".to_owned());
+            }
+            if containers.is_empty() {
+                return Err("a deployment needs at least one container".to_owned());
+            }
+            let mut seen = HashSet::new();
+            for container in containers {
+                let (space, name) = (&container.space, &container.name);
+                let inside = space == root
+                    || space
+                        .as_str()
+                        .strip_prefix(root.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'));
+                if !inside {
+                    return Err(format!("container {space}/{name} is outside {root}"));
+                }
+                if !is_valid_segment(name) {
+                    return Err(format!("container name {name} is not valid"));
+                }
+                if !seen.insert((space, name)) {
+                    return Err(format!("container {space}/{name} is defined twice"));
+                }
+            }
+            Ok(())
+        }
+        Operation::Undeploy { .. } | Operation::Redeploy { .. } => Ok(()),
+    }
+}
+
+/// Folds a set of operations, keyed by their hash, into the cluster state.
+/// Pure: logs nothing; callers report the outcomes.
+pub fn fold(ops: &BTreeMap<OpHash, SignedOperation>, authority: &Authority) -> Snapshot {
+    let mut snapshot = Snapshot::default();
+    let mut objects: BTreeMap<ObjectId, Vec<Candidate>> = BTreeMap::new();
+    for (key, signed) in ops {
+        match check(key, signed, authority) {
+            Ok(candidate) => objects
+                .entry(object_of(&candidate.operation))
+                .or_default()
+                .push(candidate),
+            Err(reason) => {
+                snapshot.outcomes.insert(*key, Outcome::Invalid { reason });
+            }
+        }
+    }
+
+    for (_, mut candidates) in objects {
+        candidates.sort_by_key(Candidate::order);
+        let mut first_of_seq: Option<(u64, OpHash)> = None;
+        for candidate in candidates {
+            let outcome = match first_of_seq {
+                Some((seq, first)) if seq == candidate.seq() => Outcome::Conflict {
+                    current: Some(first),
+                },
+                _ => {
+                    first_of_seq = Some((candidate.seq(), candidate.hash));
+                    apply(&mut snapshot, &candidate)
+                }
+            };
+            snapshot.outcomes.insert(candidate.hash, outcome);
+        }
+    }
+    snapshot
+}
+
+/// Applies the first operation of a `seq` on top of its object's state.
+fn apply(snapshot: &mut Snapshot, candidate: &Candidate) -> Outcome {
+    let (hash, seq) = (candidate.hash, candidate.seq());
+    match &candidate.operation {
+        Operation::Deploy {
+            root, containers, ..
+        } => {
+            snapshot.deleted_deployments.remove(root);
+            snapshot.deployments.insert(
+                root.clone(),
+                Deployment {
+                    version: hash,
+                    seq,
+                    deploy_seq: seq,
+                    containers: containers.clone(),
+                    restarts: 0,
+                },
+            );
+            Outcome::Applied
+        }
+        Operation::Redeploy { root, .. } => match snapshot.deployments.get_mut(root) {
+            Some(deployment) => {
+                deployment.version = hash;
+                deployment.seq = seq;
+                deployment.restarts =
+                    u32::try_from(seq - deployment.deploy_seq).unwrap_or(u32::MAX);
+                Outcome::Applied
+            }
+            None => no_deployment(root),
+        },
+        Operation::Undeploy { root, .. } => {
+            let current = snapshot
+                .deployments
+                .get(root)
+                .map(|d| d.seq)
+                .or_else(|| snapshot.deleted_deployments.get(root).map(|t| t.seq))
+                .unwrap_or(0);
+            let live = snapshot.deployments.contains_key(root);
+            if seq == current + 1 && !live {
+                return no_deployment(root);
+            }
+            snapshot.deployments.remove(root);
+            snapshot
+                .deleted_deployments
+                .insert(root.clone(), Tombstone { seq, version: hash });
+            Outcome::Applied
+        }
+    }
+}
+
+fn no_deployment(root: &SpacePath) -> Outcome {
+    Outcome::Invalid {
+        reason: format!("no deployment named {root}"),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::operation::tests::key;
+    use crate::{Hlc, sign_with};
+    use ssh_key::PrivateKey;
+    use types::{Container, ContainerSpec};
+
+    pub(crate) struct Signer {
+        pub(crate) key: PrivateKey,
+    }
+
+    impl Signer {
+        pub(crate) fn new() -> Self {
+            Self { key: key() }
+        }
+
+        pub(crate) fn authority(&self) -> Authority {
+            Authority {
+                root_key: self.key.public_key().clone(),
+            }
+        }
+
+        pub(crate) fn sign(&self, operation: Operation, wall_ms: u64) -> SignedOperation {
+            sign_with(
+                &self.key,
+                &operation,
+                vec![],
+                Hlc {
+                    wall_ms,
+                    logical: 0,
+                },
+            )
+        }
+    }
+
+    pub(crate) fn root(name: &str) -> SpacePath {
+        name.parse().unwrap()
+    }
+
+    pub(crate) fn container(space: &str, name: &str) -> Container {
+        Container {
+            space: space.parse().unwrap(),
+            name: name.to_owned(),
+            spec: ContainerSpec {
+                image: "nginx".to_owned(),
+                replicas: 1,
+                volumes: vec![],
+                env: Default::default(),
+                ports: vec![],
+                resources: None,
+                pin: None,
+                proxy: None,
+                backend: None,
+                command: None,
+                power: None,
+            },
+        }
+    }
+
+    pub(crate) fn deploy(name: &str, image: &str, seq: u64) -> Operation {
+        let mut web = container(name, "web");
+        web.spec.image = image.to_owned();
+        Operation::Deploy {
+            root: root(name),
+            containers: vec![web],
+            seq,
+        }
+    }
+
+    pub(crate) fn undeploy(name: &str, seq: u64) -> Operation {
+        Operation::Undeploy {
+            root: root(name),
+            seq,
+        }
+    }
+
+    pub(crate) fn redeploy(name: &str, seq: u64) -> Operation {
+        Operation::Redeploy {
+            root: root(name),
+            seq,
+        }
+    }
+
+    pub(crate) fn set(ops: &[&SignedOperation]) -> BTreeMap<OpHash, SignedOperation> {
+        ops.iter().map(|op| (op.hash(), (*op).clone())).collect()
+    }
+
+    fn image(snapshot: &Snapshot, name: &str) -> Option<String> {
+        snapshot
+            .deployments
+            .get(&root(name))
+            .map(|d| d.containers[0].spec.image.clone())
+    }
+
+    fn permutations(items: &[SignedOperation]) -> Vec<Vec<SignedOperation>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        let mut all = Vec::new();
+        for i in 0..items.len() {
+            let mut rest = items.to_vec();
+            let first = rest.remove(i);
+            for mut tail in permutations(&rest) {
+                tail.insert(0, first.clone());
+                all.push(tail);
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn the_same_operations_fold_to_the_same_snapshot_in_any_order() {
+        let signer = Signer::new();
+        let ops = vec![
+            signer.sign(deploy("a", "a:1", 1), 1),
+            signer.sign(deploy("b", "b:1", 1), 2),
+            signer.sign(redeploy("a", 2), 3),
+            signer.sign(undeploy("b", 2), 4),
+            signer.sign(deploy("a", "a:2", 2), 5),
+        ];
+
+        let expected = fold(&set(&ops.iter().collect::<Vec<_>>()), &signer.authority());
+        for order in permutations(&ops) {
+            let mut map = BTreeMap::new();
+            for op in order {
+                map.insert(op.hash(), op);
+            }
+            assert_eq!(fold(&map, &signer.authority()), expected);
+        }
+
+        assert_eq!(expected.deployments[&root("a")].restarts, 1);
+        assert_eq!(
+            expected.outcomes[&ops[4].hash()],
+            Outcome::Conflict {
+                current: Some(ops[2].hash())
+            }
+        );
+        assert!(expected.deleted_deployments.contains_key(&root("b")));
+        assert_eq!(expected.outcomes.len(), 5);
+    }
+
+    #[test]
+    fn an_operation_not_signed_by_the_root_key_is_invalid() {
+        let root_signer = Signer::new();
+        let other = Signer::new().sign(deploy("a", "a:1", 1), 1);
+
+        let snapshot = fold(&set(&[&other]), &root_signer.authority());
+
+        assert_eq!(
+            snapshot.outcomes[&other.hash()],
+            Outcome::Invalid {
+                reason: "not signed by the root key".to_owned()
+            }
+        );
+        assert!(snapshot.deployments.is_empty());
+    }
+
+    #[test]
+    fn a_second_operation_with_the_same_seq_conflicts() {
+        let signer = Signer::new();
+        let a = signer.sign(deploy("app", "a", 1), 1);
+        let b = signer.sign(deploy("app", "b", 2), 2);
+        let c = signer.sign(deploy("app", "c", 2), 3);
+
+        let snapshot = fold(&set(&[&a, &b, &c]), &signer.authority());
+
+        assert_eq!(
+            snapshot.outcomes[&c.hash()],
+            Outcome::Conflict {
+                current: Some(b.hash())
+            }
+        );
+        assert_eq!(snapshot.outcomes[&b.hash()], Outcome::Applied);
+        assert_eq!(image(&snapshot, "app").as_deref(), Some("b"));
+        assert_eq!(snapshot.deployments[&root("app")].version, b.hash());
+    }
+
+    #[test]
+    fn an_old_operation_cannot_roll_back_a_deployment() {
+        let signer = Signer::new();
+        let first = signer.sign(deploy("app", "a", 1), 1);
+        let second = signer.sign(deploy("app", "b", 2), 2);
+        let replayed = signer.sign(deploy("app", "a", 1), 10);
+
+        let snapshot = fold(&set(&[&first, &second, &replayed]), &signer.authority());
+
+        assert!(matches!(
+            snapshot.outcomes[&replayed.hash()],
+            Outcome::Conflict { .. }
+        ));
+        assert_eq!(image(&snapshot, "app").as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_gap_in_the_sequence_applies_on_top() {
+        let signer = Signer::new();
+        let first = signer.sign(deploy("app", "a", 1), 1);
+        let fourth = signer.sign(deploy("app", "d", 4), 2);
+
+        let snapshot = fold(&set(&[&first, &fourth]), &signer.authority());
+        assert_eq!(image(&snapshot, "app").as_deref(), Some("d"));
+        assert_eq!(snapshot.deployments[&root("app")].seq, 4);
+
+        let sixth = signer.sign(redeploy("app", 6), 3);
+        let snapshot = fold(&set(&[&first, &fourth, &sixth]), &signer.authority());
+        assert_eq!(snapshot.outcomes[&sixth.hash()], Outcome::Applied);
+        assert_eq!(snapshot.deployments[&root("app")].restarts, 2);
+    }
+
+    #[test]
+    fn a_deploy_after_an_undeploy_continues_the_sequence() {
+        let signer = Signer::new();
+        let first = signer.sign(deploy("app", "a", 1), 1);
+        let gone = signer.sign(undeploy("app", 2), 2);
+        let again = signer.sign(deploy("app", "c", 3), 3);
+        let replayed = signer.sign(deploy("app", "a", 1), 4);
+
+        let snapshot = fold(
+            &set(&[&first, &gone, &again, &replayed]),
+            &signer.authority(),
+        );
+
+        assert_eq!(snapshot.outcomes[&again.hash()], Outcome::Applied);
+        assert_eq!(image(&snapshot, "app").as_deref(), Some("c"));
+        assert!(!snapshot.deleted_deployments.contains_key(&root("app")));
+        assert!(matches!(
+            snapshot.outcomes[&replayed.hash()],
+            Outcome::Conflict { .. }
+        ));
+    }
+
+    #[test]
+    fn undeploy_removes_and_redeploy_counts_restarts() {
+        let signer = Signer::new();
+        let first = signer.sign(deploy("app", "a", 1), 1);
+        let one = signer.sign(redeploy("app", 2), 2);
+        let two = signer.sign(redeploy("app", 3), 3);
+
+        let snapshot = fold(&set(&[&first, &one, &two]), &signer.authority());
+        let deployment = &snapshot.deployments[&root("app")];
+        assert_eq!(deployment.restarts, 2);
+        assert_eq!(deployment.version, two.hash());
+
+        let gone = signer.sign(undeploy("app", 4), 4);
+        let snapshot = fold(&set(&[&first, &one, &two, &gone]), &signer.authority());
+        assert!(snapshot.deployments.is_empty());
+        assert_eq!(
+            snapshot.deleted_deployments[&root("app")],
+            Tombstone {
+                seq: 4,
+                version: gone.hash()
+            }
+        );
+    }
+
+    #[test]
+    fn an_undeploy_or_redeploy_of_nothing_is_invalid() {
+        let signer = Signer::new();
+        let gone = signer.sign(undeploy("app", 1), 1);
+        let again = signer.sign(redeploy("app", 1), 2);
+        let zero = signer.sign(deploy("other", "x", 0), 3);
+
+        let snapshot = fold(&set(&[&gone]), &signer.authority());
+        assert_eq!(
+            snapshot.outcomes[&gone.hash()],
+            Outcome::Invalid {
+                reason: "no deployment named app".to_owned()
+            }
+        );
+        let snapshot = fold(&set(&[&again, &zero]), &signer.authority());
+        assert_eq!(
+            snapshot.outcomes[&again.hash()],
+            Outcome::Invalid {
+                reason: "no deployment named app".to_owned()
+            }
+        );
+        assert_eq!(
+            snapshot.outcomes[&zero.hash()],
+            Outcome::Invalid {
+                reason: "sequence 0 is not allowed".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn an_undeploy_after_a_gap_applies_as_a_tombstone() {
+        let signer = Signer::new();
+        let gone = signer.sign(undeploy("app", 3), 1);
+
+        let snapshot = fold(&set(&[&gone]), &signer.authority());
+
+        assert_eq!(snapshot.outcomes[&gone.hash()], Outcome::Applied);
+        assert_eq!(snapshot.deleted_deployments[&root("app")].seq, 3);
+    }
+
+    #[test]
+    fn a_deploy_with_a_container_outside_its_root_is_invalid() {
+        let signer = Signer::new();
+        let outside = signer.sign(
+            Operation::Deploy {
+                root: root("my-app"),
+                containers: vec![container("other", "x")],
+                seq: 1,
+            },
+            1,
+        );
+        let prefix = signer.sign(
+            Operation::Deploy {
+                root: root("my-app"),
+                containers: vec![container("my-app-2", "x")],
+                seq: 1,
+            },
+            2,
+        );
+        let twice = signer.sign(
+            Operation::Deploy {
+                root: root("my-app"),
+                containers: vec![container("my-app/api", "x"), container("my-app/api", "x")],
+                seq: 1,
+            },
+            3,
+        );
+
+        let snapshot = fold(&set(&[&outside, &prefix, &twice]), &signer.authority());
+
+        assert_eq!(
+            snapshot.outcomes[&outside.hash()],
+            Outcome::Invalid {
+                reason: "container other/x is outside my-app".to_owned()
+            }
+        );
+        assert_eq!(
+            snapshot.outcomes[&prefix.hash()],
+            Outcome::Invalid {
+                reason: "container my-app-2/x is outside my-app".to_owned()
+            }
+        );
+        assert_eq!(
+            snapshot.outcomes[&twice.hash()],
+            Outcome::Invalid {
+                reason: "container my-app/api/x is defined twice".to_owned()
+            }
+        );
+        assert!(snapshot.deployments.is_empty());
+    }
+
+    #[test]
+    fn an_entry_under_the_wrong_hash_is_invalid() {
+        let signer = Signer::new();
+        let op = signer.sign(deploy("app", "a", 1), 1);
+        let other = OpHash([7; 32]);
+        let mut ops = BTreeMap::new();
+        ops.insert(other, op);
+
+        let snapshot = fold(&ops, &signer.authority());
+
+        assert_eq!(
+            snapshot.outcomes[&other],
+            Outcome::Invalid {
+                reason: "stored under another hash".to_owned()
+            }
+        );
+        assert!(snapshot.deployments.is_empty());
+    }
+}

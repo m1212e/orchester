@@ -184,7 +184,7 @@ done_when = [
     "cargo test -p state fold::tests::an_entry_under_the_wrong_hash_is_invalid",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D3.3"

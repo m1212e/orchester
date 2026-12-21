@@ -2,8 +2,14 @@
 //! deterministic fold over them (orchester.md §7, Part III "The `state`
 //! crate"). No I/O, no async: the daemon feeds it from iroh-docs.
 
+pub mod auth;
+mod fold;
 mod hlc;
 mod operation;
+mod snapshot;
 
+pub use auth::Authority;
+pub use fold::fold;
 pub use hlc::*;
 pub use operation::*;
+pub use snapshot::*;

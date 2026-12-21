@@ -117,3 +117,11 @@ delete earlier entries. Format:
 - Ruling: `verify` checks the signature first, then the schema version, then decodes — the spec asks to decode only after the signature checks; an unsigned schema version is never trusted — none.
 - Ruling: `testkit::Call` gets `#[allow(clippy::large_enum_variant)]` — `ContainerSpec` grew past clippy's limit, and boxing would change a test outside `done_when` — none (a test double).
 - Ruling: `AwakeWhen::Busy` takes a map with an optional `busy_check` (unknown fields refused) — matches the struct variant and the other constructors — none.
+
+## 2026-12-21 12:12 UTC — D3.2 — done
+- `state::fold` (`crates/state/src/fold.rs`): one-operation checks (hash, signature, `auth::authorize`, `validate`, `seq` 0), then per object (`object_of`, exhaustive) in `(seq, clock, hash)` order: the first of each `seq` applies, the rest conflict. `Snapshot`, `Deployment`, `Tombstone`, `Outcome` in `snapshot.rs`; `Authority` and the D3 root-only rule in `auth.rs`.
+- Tests: the nine named `fold::tests`, red first (with a stubbed `fold`), plus `an_undeploy_or_redeploy_of_nothing_is_invalid` and `an_undeploy_after_a_gap_applies_as_a_tombstone`.
+- Verified: `scripts/done-when D3.2` passes.
+- Ruling: a `seq` group whose first operation is `Invalid` (e.g. a redeploy of nothing) still makes the others of that `seq` conflicts with it — the spec names the first in `(clock, hash)` order the candidate, whatever its outcome — a valid later operation of the same `seq` is reported as a conflict, and the CLI asks to run again.
+- Ruling: a `Deploy` clears the object's tombstone; `seq` 0 is checked with the one-operation checks — both follow from the spec's rules and keep the checks order-free — none.
+- Ruling: `ssh-key` in `state` gets its `serde` feature, so `Authority` derives `Serialize`/`Deserialize` (§26 conventions) — a feature of a crate already used — none.

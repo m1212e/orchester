@@ -9,7 +9,7 @@ postcard      = { workspace = true, features = ["alloc"] }
 anyhow        = { workspace = true }
 thiserror     = { workspace = true }
 blake3        = "1"
-ssh-key       = { workspace = true, features = ["crypto"] }
+ssh-key       = { workspace = true, features = ["crypto", "serde"] }
 types         = { path = "../types" }
 data-encoding = "2"
 
