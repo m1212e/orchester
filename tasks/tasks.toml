@@ -1106,7 +1106,7 @@ done_when = [
     "cargo test -p daemon upgrade::tests::a_corrupt_blob_is_not_installed",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D12.4"

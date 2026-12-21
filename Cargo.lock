@@ -1306,6 +1306,7 @@ dependencies = [
  "postcard",
  "rcgen",
  "rustls",
+ "semver",
  "serde",
  "sha2 0.10.9",
  "ssh-key",

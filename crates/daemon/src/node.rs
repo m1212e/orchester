@@ -49,6 +49,8 @@ pub(crate) struct Node {
     pub(crate) blobs: iroh_blobs::api::Store,
     /// Where `AddBlob` takes files from (D12.2).
     pub(crate) incoming: std::path::PathBuf,
+    /// The node's endpoint, to download upgrade binaries (D12.3).
+    pub(crate) endpoint: iroh::Endpoint,
 }
 
 impl std::fmt::Debug for Node {
@@ -71,7 +73,6 @@ impl std::fmt::Debug for Node {
 impl Node {
     /// Whether this node sees a majority of the members alive (D9.2), which
     /// it needs before it places or reschedules anything (§13).
-    #[allow(dead_code)] // The scheduler asks the tracker itself.
     pub(crate) async fn sees_majority(&self) -> anyhow::Result<bool> {
         let members = crate::health::member_ids(&self.registry).await?;
         Ok(self

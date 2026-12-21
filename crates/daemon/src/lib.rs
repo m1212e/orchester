@@ -252,6 +252,7 @@ async fn run_until_on(
         zone: Arc::default(),
         blobs: (*blobs).clone(),
         incoming: config.incoming_path(),
+        endpoint: endpoint.clone(),
     };
     tokio::spawn(dns::run(node.clone()));
     tokio::spawn(dns::serve(node.clone()));
@@ -341,6 +342,9 @@ async fn run_until_on(
         node_registry.finish_first_sync(db, first_sync).await?;
     }
     node_registry.start_sync(endpoint.id()).await?;
+    // After the first sync, so the node sees the published upgrade and the
+    // others' reports (D12.3).
+    tokio::spawn(upgrade::run(node.clone()));
     // After the first sync, so a joining node claims against the subnets
     // the others claimed (D6.1).
     tokio::spawn(net::keep_claim(

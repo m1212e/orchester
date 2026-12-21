@@ -314,3 +314,9 @@ Format:
 - Options: (a) `UpgradeEntry` gains `earlier` (the retained upgrades before the target, with binaries); `--rollback` picks the newest earlier one older than the target, else this CLI's own version with empty binaries if older, else fails; `--binary` is optional at parse time and required at run time; SSH reads the entry through hidden `op upgrade --local`; tags stay until a later task; (b) add a version argument to `--rollback` and nodes report the version of their `orchester.prev`. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q70 — D12.3 — The target in `may_start`, the version of `orchester.prev`, and retries
+- Context: D12.3's `may_start(order, reports, liveness, own)` has no argument naming the target version the nodes before must report. A rollback with empty binaries (Q69) must restore `orchester.prev`, but nothing says how a node knows which version that file is. Nothing says whether a node retries an upgrade that failed (download, self-check).
+- Options: (a) `may_start` takes the target as a fifth argument; the version of `orchester.prev` is written to `orchester.prev.version` when the swap happens and a rollback restores the file only when it matches; a node tries each published upgrade once and waits for a new one after `Failed`; (b) run `orchester.prev self-check` to read its version, and retry failed upgrades on a timer. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

@@ -6,6 +6,10 @@
 # restarts them when they stop.
 set -uo pipefail
 
+# This machine's own copy of orchester, which an upgrade replaces (D12.3);
+# only when missing, so an upgraded binary survives a restart (D9.5).
+[ -e /usr/local/bin/orchester ] || install -m 0755 /target/e2e/orchester /usr/local/bin/orchester || exit 1
+
 markers=/var/lib/orchester-e2e # written by the systemctl stand-in
 daemon_unit=/root/.config/systemd/user/orchester.service
 helper_unit=/etc/systemd/system/orchester-helper.service

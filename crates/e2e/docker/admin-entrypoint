@@ -4,6 +4,9 @@
 set -euo pipefail
 trap 'exit 0' INT TERM
 
+# This machine's own copy of orchester (D12.3).
+[ -e /usr/local/bin/orchester ] || install -m 0755 /target/e2e/orchester /usr/local/bin/orchester
+
 key=/root/.ssh/id_ed25519
 [ -f "$key" ] || ssh-keygen -q -t ed25519 -N '' -C orchester-e2e-root -f "$key"
 cp "$key.pub" /keys/admin.pub
