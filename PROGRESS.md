@@ -40,3 +40,12 @@ delete earlier entries. Format:
 - D9.4: the two tests D8.4 already satisfies are `keeps_passing`. New edges: D4.1 → D3.7, D8.5 → D3.5 and D3.7, D14.3 → D3.7, D12.3 → D8.1.
 - Spec fixes: D7.2 moves the e2e enable marker out of the `/run` tmpfs; D7.3 `labels` and D8.5 `HelperRequest::List` response; D7.1 installs the helper directly as uid 0; D6.2 sends `CreateTun`; D6.3 carries the hop byte from the start; D8.7 `names` parameter; D0.1/D4.8 take the revocation set; D12 first upgrade can be rolled back, `Restart=on-failure`; D14.2 runs without logind, its config warning moved to D14.3; D14.4 keepers per subnet.
 - `scripts/done-when --red`: a compile error counts as red only if a `fn` with the test's name is written.
+
+## 2026-12-21 — fifth readiness review fixes (supervised, Felix's request)
+- Review: `orchester-docs/reviews/readiness-review-5-a8a0edc.md` in the project files (skill agent-plan-review).
+- D4.8: `Statement::verify(roots, right, revoked)`; removals accept every key of the root chain and ignore revocation (a removal is forever), recorded memberships use the current key without the revocation set (so R3's first sync needs no state document), new actions (admit, `node sleep`) use the current key and the snapshot's revocation set. Two new tests.
+- D7.3: `HelperContainerSpec::network: bool` instead of a netns path; the helper derives `/run/netns/orchester-<hash of id>` (D6.2, D6.4, D7.4 follow). New test `oci::tests::the_netns_is_derived_from_the_id`.
+- D12.3 step 5: e2e machines run their own copy of the binary instead of the shared `/target` symlink, so an upgrade does not swap it for every cluster.
+- D8.4 keeps placements on `Suspect` nodes and writes `a_replica_on_a_suspect_node_stays`; D9.4's `done_when` is the sticky test, its `keeps_passing` names the D8.4 tests plus `a_replica_on_a_dead_node_moves`.
+- D6.8 step 3: who may deliver a forwarded (hop 1) packet, with a test. D6.5: anti-spoofing `prerouting` rule (`fib saddr . iif oif missing drop` on `oc*`), with a helper test.
+- Smaller: R4 goal covers the state document; cluster time counts candidates only (D3.7, Part III); D3.3 says what a member does without `state-doc`; D3.1 also deletes the `types::ClusterState` stub; D9.1 capacity before D8.5; D14.1 traits use `BoxFuture`; D12.1/§20 rollback rights and first rollback; D10 wording; D8.5 test renamed `a_deployed_container_starts_on_two_nodes`; Part II: `cargo install just`, REST auto-merge in cloud sessions; `scripts/__pycache__` removed and ignored.

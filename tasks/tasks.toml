@@ -161,6 +161,7 @@ done_when = [
     "cargo test -p state operation::tests::the_hash_is_the_hex_key_and_changes_with_the_signature",
     "cargo test -p compose command_and_power_are_read_from_rhai",
     "! test -e crates/types/src/operation.rs",
+    "! test -e crates/types/src/cluster.rs",
     "just check",
 ]
 status = "todo"
@@ -388,6 +389,8 @@ done_when = [
     "cargo test -p daemon signed::tests::an_endorsed_statement_without_the_right_is_refused",
     "cargo test -p daemon node_registry::tests::an_endorsed_value_under_the_plain_prefix_is_ignored",
     "cargo test -p daemon node_registry::tests::a_node_admitted_with_a_delegated_token_is_a_member",
+    "cargo test -p daemon node_registry::tests::an_endorsed_removal_survives_the_revocation_of_its_key",
+    "cargo test -p daemon node_registry::tests::admit_refuses_an_endorsed_token_of_a_revoked_key",
     "grep -q 'fn a_delegated_key_joins_and_removes_a_node()' crates/e2e/tests/keys.rs",
     "just check",
     "just e2e",
@@ -618,6 +621,7 @@ done_when = [
     "cargo test -p helper oci::tests::limits_become_cgroup_values",
     "cargo test -p helper oci::tests::nothing_in_the_request_adds_a_mount_or_capability",
     "cargo test -p helper containerd::tests::refuses_an_invalid_image_or_env_key",
+    "cargo test -p helper oci::tests::the_netns_is_derived_from_the_id",
     "grep -q 'fn helper_check_runs_the_test_image()' crates/e2e/tests/runtime.rs",
     "just check",
     "just e2e",
@@ -693,6 +697,7 @@ done_when = [
     "cargo test -p daemon scheduler::owner::tests::a_placement_on_a_removed_node_is_replaced_with_a_higher_fencing_token",
     "cargo test -p daemon scheduler::owner::tests::scaling_down_unplaces_the_extra_replicas",
     "cargo test -p daemon scheduler::owner::tests::without_a_majority_the_owner_writes_nothing",
+    "cargo test -p daemon scheduler::owner::tests::a_replica_on_a_suspect_node_stays",
     "just check",
 ]
 status = "todo"
@@ -707,7 +712,7 @@ done_when = [
     "cargo test -p daemon reconciler::tests::starts_what_is_missing_and_stops_what_is_extra",
     "cargo test -p daemon reconciler::tests::a_changed_spec_or_a_redeploy_restarts",
     "cargo test -p daemon reconciler::tests::a_replica_that_moved_away_is_stopped",
-    "cargo test -p testkit a_deployed_container_starts_on_one_node",
+    "cargo test -p testkit a_deployed_container_starts_on_two_nodes",
     "just check",
 ]
 status = "todo"
@@ -837,6 +842,7 @@ size = "M"
 done_when = [
     "cargo test -p daemon net::isolation::tests::parents_children_and_the_same_space_are_related_siblings_are_not",
     "cargo test -p daemon net::isolation::tests::allowed_sources_cover_other_nodes",
+    "cargo test -p helper firewall::tests::the_ruleset_drops_spoofed_container_sources",
     "grep -q 'fn a_container_reaches_its_parent_space_but_not_its_sibling()' crates/e2e/tests/network.rs",
     "just check",
     "just e2e",
@@ -884,6 +890,7 @@ size = "M"
 done_when = [
     "cargo test -p daemon net::forward::tests::next_hop_prefers_the_destination_then_a_shared_member",
     "cargo test -p daemon net::forward::tests::a_forwarded_packet_is_not_forwarded_again",
+    "cargo test -p daemon net::forward::tests::a_forwarded_packet_is_delivered_and_a_spoofed_one_is_not",
     "just check",
 ]
 status = "todo"
@@ -912,15 +919,16 @@ spec = "orchester.md#d94"
 depends_on = ["D8.4", "D8.6"]
 size = "S"
 done_when = [
-    "cargo test -p daemon scheduler::owner::tests::a_replica_on_a_suspect_node_stays",
     "cargo test -p daemon scheduler::owner::tests::a_sticky_replica_waits_for_its_node",
     "just check",
 ]
-# D8.4 already moves replicas off Dead nodes and writes nothing without a
-# majority; these guard that, so they may pass before the change.
+# D8.4 already moves replicas off Dead nodes, keeps them on Suspect nodes and
+# writes nothing without a majority; these guard that, so they pass before the
+# change. D8.4 writes the last two; this task writes the first.
 keeps_passing = [
     "cargo test -p daemon scheduler::owner::tests::a_replica_on_a_dead_node_moves",
-    "cargo test -p daemon scheduler::owner::tests::without_a_majority_nothing_moves",
+    "cargo test -p daemon scheduler::owner::tests::a_replica_on_a_suspect_node_stays",
+    "cargo test -p daemon scheduler::owner::tests::without_a_majority_the_owner_writes_nothing",
 ]
 status = "todo"
 
