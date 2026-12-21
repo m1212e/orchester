@@ -1,0 +1,117 @@
+//! The typed calls commands make on a node, over the control socket
+//! (`--local`) or over iroh (`--iroh`), D0.2.
+
+use daemon::client::IrohClient;
+use daemon::control;
+use daemon::removal::AnyRemoval;
+use state::{OpHash, SignedOperation};
+use std::path::PathBuf;
+use types::{
+    ControlRequest, ControlResponse, DeploymentInfo, NodeRegistryEntry, ObjectKey, OperationStatus,
+};
+
+/// A node that answers control requests.
+pub(crate) trait NodeApi {
+    async fn nodes(&self) -> anyhow::Result<Vec<NodeRegistryEntry>>;
+    async fn submit_operation(&self, operation: &SignedOperation) -> anyhow::Result<OpHash>;
+    async fn operation_status(&self, hash: OpHash) -> anyhow::Result<OperationStatus>;
+    async fn object_version(&self, object: ObjectKey) -> anyhow::Result<(u64, bool)>;
+    /// Sorted by root.
+    async fn deployments(&self) -> anyhow::Result<Vec<DeploymentInfo>>;
+    async fn remove_node(&self, removal: &AnyRemoval) -> anyhow::Result<iroh::PublicKey>;
+}
+
+/// The daemon on this machine, through its control socket.
+pub(crate) struct ControlSocket(pub(crate) PathBuf);
+
+impl NodeApi for ControlSocket {
+    async fn nodes(&self) -> anyhow::Result<Vec<NodeRegistryEntry>> {
+        control::nodes(&self.0).await
+    }
+
+    async fn submit_operation(&self, operation: &SignedOperation) -> anyhow::Result<OpHash> {
+        control::submit_operation(&self.0, operation).await
+    }
+
+    async fn operation_status(&self, hash: OpHash) -> anyhow::Result<OperationStatus> {
+        control::operation_status(&self.0, hash).await
+    }
+
+    async fn object_version(&self, object: ObjectKey) -> anyhow::Result<(u64, bool)> {
+        control::object_version(&self.0, object).await
+    }
+
+    async fn deployments(&self) -> anyhow::Result<Vec<DeploymentInfo>> {
+        control::deployments(&self.0).await
+    }
+
+    async fn remove_node(&self, removal: &AnyRemoval) -> anyhow::Result<iroh::PublicKey> {
+        control::remove_node_any(&self.0, removal).await
+    }
+}
+
+fn unexpected<T>(response: ControlResponse) -> anyhow::Result<T> {
+    match response {
+        ControlResponse::Error { message } => Err(anyhow::anyhow!(message)),
+        response => anyhow::bail!("Unexpected answer from the node: {response:?}"),
+    }
+}
+
+impl NodeApi for IrohClient {
+    async fn nodes(&self) -> anyhow::Result<Vec<NodeRegistryEntry>> {
+        match self.request(&ControlRequest::Nodes).await? {
+            ControlResponse::Nodes { nodes } => Ok(nodes),
+            response => unexpected(response),
+        }
+    }
+
+    async fn submit_operation(&self, operation: &SignedOperation) -> anyhow::Result<OpHash> {
+        let request = ControlRequest::SubmitOperation {
+            operation: operation.to_bytes(),
+        };
+        match self.request(&request).await? {
+            ControlResponse::OperationSubmitted { hash } => Ok(OpHash(hash)),
+            response => unexpected(response),
+        }
+    }
+
+    async fn operation_status(&self, hash: OpHash) -> anyhow::Result<OperationStatus> {
+        match self
+            .request(&ControlRequest::OperationStatus { hash: hash.0 })
+            .await?
+        {
+            ControlResponse::OperationStatus { status } => Ok(status),
+            response => unexpected(response),
+        }
+    }
+
+    async fn object_version(&self, object: ObjectKey) -> anyhow::Result<(u64, bool)> {
+        match self
+            .request(&ControlRequest::ObjectVersion { object })
+            .await?
+        {
+            ControlResponse::ObjectVersion { seq, live } => Ok((seq, live)),
+            response => unexpected(response),
+        }
+    }
+
+    async fn deployments(&self) -> anyhow::Result<Vec<DeploymentInfo>> {
+        match self.request(&ControlRequest::Deployments).await? {
+            ControlResponse::Deployments { mut deployments } => {
+                deployments.sort_by(|a, b| a.root.cmp(&b.root));
+                Ok(deployments)
+            }
+            response => unexpected(response),
+        }
+    }
+
+    async fn remove_node(&self, removal: &AnyRemoval) -> anyhow::Result<iroh::PublicKey> {
+        let request = ControlRequest::RemoveNode {
+            removal: removal.to_bytes()?,
+        };
+        match self.request(&request).await? {
+            ControlResponse::NodeRemoved { node_id } => Ok(iroh::PublicKey::from_bytes(&node_id)?),
+            response => unexpected(response),
+        }
+    }
+}

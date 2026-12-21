@@ -424,7 +424,7 @@ done_when = [
     "cargo test -p testkit client_over_iroh_lists_nodes",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D0.3"

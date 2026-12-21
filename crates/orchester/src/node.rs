@@ -7,8 +7,11 @@ use orchester_config::AppConfig;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::iroh_client;
+use crate::known_nodes::KnownNodes;
+use crate::node_api::NodeApi;
 use crate::remote::{TargetArgs, on_any_node};
-use crate::root_key::{self, RootKeyArgs};
+use crate::root_key::{self, RootKeyArgs, SigningKey};
 use crate::token;
 
 #[derive(Subcommand, Debug)]
@@ -49,6 +52,9 @@ pub async fn handle(command: &NodeCommand, config: &AppConfig) -> anyhow::Result
     match command {
         NodeCommand::Remove { remove_args } if remove_args.target.local => {
             remove_local(remove_args, config).await
+        }
+        NodeCommand::Remove { remove_args } if remove_args.target.iroh => {
+            remove_over_iroh(remove_args, config).await
         }
         NodeCommand::Remove { remove_args } => remove_remote(remove_args, config),
         NodeCommand::Drain { .. } => crate::not_implemented("node drain"),
@@ -108,7 +114,31 @@ fn remove_remote(args: &RemoveArgs, config: &AppConfig) -> anyhow::Result<()> {
     .with_context(|| format!("Could not remove node {node_id}"))?;
 
     println!("Removed node {node_id} from the cluster");
-    if known.remove(&node_id) {
+    forget(&mut known, &node_id, config)
+}
+
+/// Removes the node through another node of the cluster, reached over iroh
+/// (D0.2), and forgets it in the cluster file.
+async fn remove_over_iroh(args: &RemoveArgs, config: &AppConfig) -> anyhow::Result<()> {
+    let (mut known, cluster_id) = token::known_cluster(config)?;
+    let node_id = args.node_id.to_string();
+    let signer = args.root_key.resolve()?;
+    let removal = sign_removal_as(&signer, cluster_id, args.node_id)?;
+
+    let client = iroh_client::connect_any(config, &known, Some(&node_id), &signer).await?;
+    let removed = client.remove_node(&removal).await;
+    client.close().await;
+    let removed = removed.with_context(|| format!("Could not remove node {node_id}"))?;
+    if removed != args.node_id {
+        anyhow::bail!("The removal was for node {removed}, not for node {node_id}");
+    }
+
+    println!("Removed node {node_id} from the cluster");
+    forget(&mut known, &node_id, config)
+}
+
+fn forget(known: &mut KnownNodes, node_id: &str, config: &AppConfig) -> anyhow::Result<()> {
+    if known.remove(node_id) {
         let path = config.cluster_file_path();
         known.save(&path)?;
         println!("Removed it from {}", path.display());
@@ -123,13 +153,20 @@ fn sign_removal(
     cluster_id: ClusterId,
     node_id: iroh::PublicKey,
 ) -> anyhow::Result<AnyRemoval> {
-    let signer = args.resolve()?;
+    sign_removal_as(&args.resolve()?, cluster_id, node_id)
+}
+
+fn sign_removal_as(
+    signer: &SigningKey,
+    cluster_id: ClusterId,
+    node_id: iroh::PublicKey,
+) -> anyhow::Result<AnyRemoval> {
     if signer.token.is_empty() {
         let claims = RemovalClaims::new(cluster_id, node_id);
         return Ok(AnyRemoval::Root(root_key::sign_as(&signer.key, &claims)?));
     }
     let claims = RemovalClaimsV2::new(cluster_id, node_id);
-    match root_key::sign_statement(&signer, &claims)? {
+    match root_key::sign_statement(signer, &claims)? {
         daemon::signed::Statement::Endorsed(removal) => Ok(AnyRemoval::Endorsed(removal)),
         daemon::signed::Statement::Root(_) => unreachable!("signed with a token"),
     }

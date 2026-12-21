@@ -28,6 +28,12 @@ pub struct TargetArgs {
         help = "The node to ask, reached over SSH [default: the nodes in the cluster file]"
     )]
     pub via: Option<String>,
+    #[arg(
+        long,
+        conflicts_with_all = ["local", "via"],
+        help = "Reach the nodes in the cluster file over iroh instead of SSH"
+    )]
+    pub iroh: bool,
     #[command(flatten)]
     pub remote: RemoteArgs,
 }
@@ -40,6 +46,9 @@ pub fn on_any_node<T>(
     except: Option<&str>,
     action: impl Fn(&Remote) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    if target.iroh {
+        anyhow::bail!("This command does not work over --iroh yet. Use --via or --local.");
+    }
     let targets: Vec<String> = match &target.via {
         Some(via) => vec![via.clone()],
         None => known
@@ -261,7 +270,24 @@ fn host_of(target: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{Remote, RemoteArgs, host_of};
+    use super::{Remote, RemoteArgs, TargetArgs, host_of};
+    use clap::Parser;
+
+    #[derive(Parser, Debug)]
+    struct Cli {
+        #[command(flatten)]
+        target: TargetArgs,
+    }
+
+    #[test]
+    fn iroh_conflicts_with_local_and_via() {
+        let parsed = Cli::try_parse_from(["orchester", "--iroh"]).unwrap();
+        assert!(parsed.target.iroh);
+        assert!(!parsed.target.local);
+
+        assert!(Cli::try_parse_from(["orchester", "--iroh", "--local"]).is_err());
+        assert!(Cli::try_parse_from(["orchester", "--iroh", "--via", "node1"]).is_err());
+    }
 
     fn args() -> RemoteArgs {
         RemoteArgs {

@@ -1,5 +1,6 @@
 use anyhow::Context;
 use clap::Args;
+use daemon::client::{SESSION_NAMESPACE, Session, SessionClaims};
 use daemon::signed::{Claims, Endorsable, Endorsed, SIGNATURE_HASH, Signed, Statement};
 use ssh_key::public::KeyData;
 use ssh_key::{PublicKey, SshSig};
@@ -134,6 +135,17 @@ pub fn sign_operation(
         clock,
         signature: signature.to_pem(ssh_key::LineEnding::LF)?,
     })
+}
+
+/// Signs a session for the client protocol (D0.2) as the key
+/// [`RootKeyArgs`] picked, with its token.
+pub fn sign_session(signer: &SigningKey, claims: &SessionClaims) -> anyhow::Result<Session> {
+    let signature = sshsig(
+        &signer.key,
+        SESSION_NAMESPACE,
+        &Session::claim_bytes(claims)?,
+    )?;
+    Session::new(claims, signer.token.clone(), &signature)
 }
 
 fn agent() -> anyhow::Result<ssh_agent_client_rs::Client> {

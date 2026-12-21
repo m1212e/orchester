@@ -256,3 +256,11 @@ delete earlier entries. Format:
 - Ruling: `token_allows` takes one root key and shares `run_once` with the operation authorizer, which keeps its own loop over spaces and retired roots — sessions are checked against the current key only — none.
 - Ruling: a `Right` check with `space: None` reports "for all spaces" — the spec's message names a space — wording only.
 - Ruling: the session's root keys and revocations come from a `SessionAuthority` trait (implemented for `Node`) next to `Cluster` — the control socket's fakes need no session — none.
+
+## 2026-12-21 16:45 UTC — D0.2 — done
+- `TargetArgs` gains `--iroh` (conflicts with `--local` and `--via`). `daemon::client::IrohClient` (`connect(config, EndpointAddr, cluster_id, sign)` binds an ephemeral endpoint with `endpoint_builder`, presents a session valid for 10 min and reads the node's `NodeInfo`; `request` opens one bi stream per request; `close`). In the CLI: `iroh_client::connect` (resolves `host:iroh_port` of a `KnownNode`) and `connect_any` (each node of the cluster file in turn), `root_key::sign_session` (agent, namespace `orchester-session`), and `node_api::NodeApi` for the control socket (`ControlSocket`) and `IrohClient`. `ops::submit`, `nodes`, `deployments` and `node remove` use `NodeApi` with `--local`/`--iroh`; `on_any_node` refuses `--iroh`.
+- Tests: `remote::tests::iroh_conflicts_with_local_and_via` and `client_over_iroh_lists_nodes` (new `crates/testkit/tests/client.rs`), red first with `--red` (no conflict, `request` stubbed).
+- Verified: `scripts/done-when D0.2` passes.
+- Ruling: `IrohClient` lives in `daemon::client` and takes a signing closure; the CLI's `iroh_client.rs` resolves the cluster file's nodes and signs through the agent — `testkit` cannot import the `orchester` binary crate, as the spec foresaw — none.
+- Ruling: `nodes` and `deployments` take `--pubkey`/`--token` to sign their session; commands not switched to iroh refuse `--iroh` (docs/questions.md Q35) — a session needs a signer — two more flags on two commands.
+- Ruling: `client_over_iroh_lists_nodes` polls until both nodes are listed — the second node registers itself shortly after it starts — none.

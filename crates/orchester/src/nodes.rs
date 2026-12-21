@@ -1,21 +1,35 @@
 use clap::Args;
-use daemon::control;
 use orchester_config::AppConfig;
 use types::NodeRegistryEntry;
 
+use crate::iroh_client;
 use crate::known_nodes;
+use crate::node_api::{ControlSocket, NodeApi};
 use crate::remote::{TargetArgs, on_any_node};
+use crate::root_key::RootKeyArgs;
 
 #[derive(Args, Debug)]
 pub struct NodesArgs {
     #[command(flatten)]
     pub target: TargetArgs,
+    /// Signs the session with --iroh.
+    #[command(flatten)]
+    pub root_key: RootKeyArgs,
 }
 
 pub async fn handle(args: &NodesArgs, config: &AppConfig) -> anyhow::Result<()> {
     if args.target.local {
-        let nodes = control::nodes(&config.control_socket_path()).await?;
+        let nodes = ControlSocket(config.control_socket_path()).nodes().await?;
         print!("{}", render(&nodes));
+        return Ok(());
+    }
+    if args.target.iroh {
+        let (_, known) = known_nodes::load_in_use(config)?;
+        let signer = args.root_key.resolve()?;
+        let client = iroh_client::connect_any(config, &known, None, &signer).await?;
+        let nodes = client.nodes().await;
+        client.close().await;
+        print!("{}", render(&nodes?));
         return Ok(());
     }
 

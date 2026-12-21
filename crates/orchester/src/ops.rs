@@ -2,13 +2,14 @@
 //! version from a node, build and sign the operation, submit it to that node
 //! and wait for its outcome.
 
-use daemon::control;
 use orchester_config::AppConfig;
 use state::{OpHash, Operation, SignedOperation};
 use std::time::{Duration, Instant};
 use types::{ObjectKey, OperationStatus, SpacePath};
 
+use crate::iroh_client;
 use crate::known_nodes;
+use crate::node_api::{ControlSocket, NodeApi};
 use crate::remote::{Remote, TargetArgs, on_any_node};
 use crate::root_key::{self, RootKeyArgs, SigningKey};
 
@@ -37,18 +38,15 @@ pub async fn submit_as(
     build: impl Fn(u64, bool) -> anyhow::Result<Operation>,
 ) -> anyhow::Result<(OpHash, OperationStatus)> {
     if target.local {
-        let socket = config.control_socket_path();
-        let (seq, live) = control::object_version(&socket, object).await?;
-        let operation = sign(root_key, &build(seq + 1, live)?)?;
-        let hash = control::submit_operation(&socket, &operation).await?;
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            let status = control::operation_status(&socket, hash).await?;
-            if let Some(done) = settled(hash, status, deadline)? {
-                return Ok(done);
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
+        let socket = ControlSocket(config.control_socket_path());
+        return submit_on(&socket, root_key, object, build).await;
+    }
+    if target.iroh {
+        let (_, known) = known_nodes::load_in_use(config)?;
+        let client = iroh_client::connect_any(config, &known, None, root_key).await?;
+        let submitted = submit_on(&client, root_key, object, build).await;
+        client.close().await;
+        return submitted;
     }
 
     let (_, known) = known_nodes::load_in_use(config)?;
@@ -66,6 +64,27 @@ pub async fn submit_as(
             return Ok(done);
         }
         std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Reads the version from `node`, signs, submits to it and waits for the
+/// outcome.
+async fn submit_on(
+    node: &impl NodeApi,
+    root_key: &SigningKey,
+    object: ObjectKey,
+    build: impl Fn(u64, bool) -> anyhow::Result<Operation>,
+) -> anyhow::Result<(OpHash, OperationStatus)> {
+    let (seq, live) = node.object_version(object).await?;
+    let operation = sign(root_key, &build(seq + 1, live)?)?;
+    let hash = node.submit_operation(&operation).await?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let status = node.operation_status(hash).await?;
+        if let Some(done) = settled(hash, status, deadline)? {
+            return Ok(done);
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 

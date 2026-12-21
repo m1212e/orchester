@@ -102,3 +102,9 @@ Format:
 - Options: (a) on success the node answers the session stream with `ControlResponse::NodeInfo` (its id, iroh port, cluster id), so the client also learns which node it reached; (b) an empty answer. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q35 — D0.2 — Which key signs the session of a read-only command over `--iroh`
+- Context: D0.2 lets `nodes`, `deployments` and `node remove` run with `--iroh`. `node remove` and the commands that change the cluster already pick a key with `--pubkey`/`--token` (`RootKeyArgs`), but `nodes` and `deployments` take no key, and a session must be signed by the root key or a delegated key with its token. Commands that take `--via`/`--local` but are not switched to iroh by D0.2 (`keys list|revoke`, `root-key rotate`) need an answer too.
+- Options: (a) `nodes` and `deployments` also take `RootKeyArgs` (`--pubkey`, `--token`), used only to sign the session with `--iroh`; the other commands refuse `--iroh` with "This command does not work over --iroh yet. Use --via or --local."; (b) sign with the only key in the agent and no token. I'd pick (a): a CI runner holds a delegated key and its token, not the root key.
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

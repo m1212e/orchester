@@ -5,12 +5,14 @@ mod deployments;
 mod discover;
 mod id;
 mod init;
+mod iroh_client;
 mod join;
 mod keys;
 mod logs;
 // Shared by the commands run from the admin's machine.
 mod known_nodes;
 mod node;
+mod node_api;
 mod nodes;
 mod op;
 mod ops;

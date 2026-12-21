@@ -417,6 +417,120 @@ impl<C: SessionAuthority + std::fmt::Debug> ProtocolHandler for ClientProtocol<C
     }
 }
 
+/// How long a client waits for a node to accept its connection and session.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a client waits for the answer to one request.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the CLI's sessions are valid.
+pub const CLIENT_SESSION: Duration = Duration::from_secs(10 * 60);
+
+/// A connection to a node over `orchester/client/0`, with a session
+/// presented (D0.2). It lives in this crate, not in the CLI's, so that the
+/// in-process tests of `testkit` can use it too.
+#[derive(Debug)]
+pub struct IrohClient {
+    endpoint: iroh::Endpoint,
+    connection: Connection,
+    node: NodeInfo,
+}
+
+impl IrohClient {
+    /// Binds an ephemeral endpoint (fresh node id, any port), dials `node`,
+    /// and presents the session `sign` makes for the endpoint's id.
+    pub async fn connect(
+        config: &orchester_config::AppConfig,
+        node: iroh::EndpointAddr,
+        cluster_id: ClusterId,
+        sign: impl FnOnce(&SessionClaims) -> anyhow::Result<Session>,
+    ) -> anyhow::Result<Self> {
+        let endpoint = crate::endpoint_builder(config)
+            .secret_key(iroh::SecretKey::generate())
+            .bind()
+            .await?;
+        match Self::open(&endpoint, node, cluster_id, sign).await {
+            Ok((connection, node)) => Ok(Self {
+                endpoint,
+                connection,
+                node,
+            }),
+            Err(e) => {
+                endpoint.close().await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn open(
+        endpoint: &iroh::Endpoint,
+        node: iroh::EndpointAddr,
+        cluster_id: ClusterId,
+        sign: impl FnOnce(&SessionClaims) -> anyhow::Result<Session>,
+    ) -> anyhow::Result<(Connection, NodeInfo)> {
+        let session = sign(&SessionClaims {
+            cluster_id,
+            client_id: *endpoint.id().as_bytes(),
+            expires_at: now_secs() + CLIENT_SESSION.as_secs(),
+        })?;
+        let connection = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(node, ALPN))
+            .await
+            .context("Timed out connecting to the node")?
+            .context("Could not connect to the node")?;
+        let answer =
+            tokio::time::timeout(CONNECT_TIMEOUT, exchange(&connection, &session.to_bytes()?))
+                .await
+                .context("Timed out presenting the session")??;
+        match answer {
+            ControlResponse::NodeInfo {
+                node_id,
+                iroh_port,
+                cluster_id,
+            } => Ok((
+                connection,
+                NodeInfo {
+                    node_id: iroh::PublicKey::from_bytes(&node_id)?,
+                    iroh_port,
+                    cluster_id: cluster_id.map(ClusterId::from_bytes),
+                },
+            )),
+            ControlResponse::Error { message } => {
+                Err(anyhow::anyhow!(message).context("The node refused the session"))
+            }
+            answer => anyhow::bail!("Unexpected answer from the node: {answer:?}"),
+        }
+    }
+
+    /// The node this client is connected to, as it described itself.
+    pub fn node(&self) -> &NodeInfo {
+        &self.node
+    }
+
+    /// Sends one request on its own stream and returns the answer.
+    pub async fn request(&self, request: &ControlRequest) -> anyhow::Result<ControlResponse> {
+        tokio::time::timeout(
+            ANSWER_TIMEOUT,
+            exchange(&self.connection, &postcard::to_stdvec(request)?),
+        )
+        .await
+        .context("Timed out waiting for the node's answer")?
+    }
+
+    /// Closes the connection and the endpoint.
+    pub async fn close(self) {
+        self.connection.close(0u32.into(), b"bye");
+        self.endpoint.close().await;
+    }
+}
+
+/// Sends `bytes` on a new bi stream and reads the answer.
+async fn exchange(connection: &Connection, bytes: &[u8]) -> anyhow::Result<ControlResponse> {
+    let (mut send, mut recv) = connection.open_bi().await?;
+    send.write_all(bytes).await?;
+    send.finish()?;
+    Ok(postcard::from_bytes(
+        &recv.read_to_end(MAX_REQUEST_BYTES).await?,
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,15 +720,6 @@ mod tests {
         Router::builder(endpoint)
             .accept(ALPN, ClientProtocol::new(info, FakeCluster::default()))
             .spawn()
-    }
-
-    async fn exchange(connection: &Connection, bytes: &[u8]) -> anyhow::Result<ControlResponse> {
-        let (mut send, mut recv) = connection.open_bi().await?;
-        send.write_all(bytes).await?;
-        send.finish()?;
-        Ok(postcard::from_bytes(
-            &recv.read_to_end(MAX_REQUEST_BYTES).await?,
-        )?)
     }
 
     #[tokio::test]
