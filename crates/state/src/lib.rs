@@ -6,10 +6,12 @@ pub mod auth;
 mod fold;
 mod hlc;
 mod operation;
+pub mod retention;
 mod snapshot;
 
 pub use auth::Authority;
 pub use fold::fold;
 pub use hlc::*;
 pub use operation::*;
+pub use retention::retained;
 pub use snapshot::*;

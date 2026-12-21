@@ -19,7 +19,7 @@ use iroh_docs::{AuthorId, NamespaceId};
 use n0_future::StreamExt;
 use state::{Authority, OpHash, Outcome, SignedOperation, Snapshot};
 use std::collections::btree_map::Entry as MapEntry;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::watch;
 
@@ -43,6 +43,8 @@ struct Inner {
     doc: OnceLock<Doc>,
     snapshot: watch::Sender<Arc<Snapshot>>,
     ops: Mutex<BTreeMap<OpHash, SignedOperation>>,
+    /// The operations this node wrote, the only entries it can delete.
+    mine: Mutex<BTreeSet<OpHash>>,
     /// Reading the document and submitting take turns, so a read that
     /// started before a submit cannot hide the submitted operation.
     turn: tokio::sync::Mutex<()>,
@@ -63,6 +65,7 @@ impl ClusterState {
                 doc: OnceLock::new(),
                 snapshot,
                 ops: Mutex::new(BTreeMap::new()),
+                mine: Mutex::new(BTreeSet::new()),
                 turn: tokio::sync::Mutex::new(()),
                 reported: Mutex::new(HashSet::new()),
             }),
@@ -192,6 +195,8 @@ impl ClusterState {
         let stream = doc.get_many(Query::key_prefix(OPS_PREFIX)).await?;
         let mut stream = std::pin::pin!(stream);
         let mut ops = BTreeMap::new();
+        let mut mine = BTreeSet::new();
+        let own = self.author()?;
         while let Some(entry) = stream.next().await.transpose()? {
             let Some(key) = hash_of_key(entry.key()) else {
                 tracing::debug!("ignoring an entry that names no operation");
@@ -217,10 +222,46 @@ impl ClusterState {
                 tracing::debug!(%key, "ignoring an entry that is not an operation");
                 continue;
             };
+            if entry.author() == own {
+                mine.insert(key);
+            }
             keep(&mut ops, key, operation);
         }
         *self.inner.ops.lock().expect("ops lock is not poisoned") = ops;
+        *self.inner.mine.lock().expect("mine lock is not poisoned") = mine;
         self.fold();
+        self.prune(doc).await
+    }
+
+    /// Deletes this node's entries of the operations retention no longer
+    /// keeps. Other members delete theirs by the same rule; entries of
+    /// removed nodes stay, but never count.
+    async fn prune(&self, doc: &Doc) -> anyhow::Result<()> {
+        let dropped: Vec<OpHash> = {
+            let ops = self.inner.ops.lock().expect("ops lock is not poisoned");
+            let retained = state::retained(&ops, &self.inner.authority);
+            let mine = self.inner.mine.lock().expect("mine lock is not poisoned");
+            mine.iter()
+                .filter(|hash| !retained.contains(hash))
+                .copied()
+                .collect()
+        };
+        if dropped.is_empty() {
+            return Ok(());
+        }
+        let author = self.author()?;
+        for hash in &dropped {
+            doc.del(author, key_of(*hash)).await?;
+            self.inner
+                .mine
+                .lock()
+                .expect("mine lock is not poisoned")
+                .remove(hash);
+        }
+        tracing::info!(
+            pruned = dropped.len(),
+            "deleted operations the state document no longer keeps"
+        );
         Ok(())
     }
 
@@ -246,7 +287,13 @@ impl ClusterState {
             hash,
             operation.clone(),
         );
+        self.inner
+            .mine
+            .lock()
+            .expect("mine lock is not poisoned")
+            .insert(hash);
         self.fold();
+        self.prune(doc).await?;
         Ok(hash)
     }
 
@@ -566,5 +613,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(again.doc().unwrap().id(), founders);
+    }
+
+    #[tokio::test]
+    async fn a_node_deletes_its_own_pruned_entries() {
+        let key = root_key();
+        let (node, _, _registry, state) = founder(&key).await;
+        let mut hashes = Vec::new();
+        for seq in 1..=7 {
+            let mut operation = deploy("my-app", seq);
+            if let Operation::Deploy { containers, .. } = &mut operation {
+                containers[0].spec.image = format!("nginx:{seq}");
+            }
+            hashes.push(state.submit(&signed(&key, &operation)).await.unwrap());
+        }
+        let doc = state.doc().unwrap().clone();
+        let author = author_of(node.id());
+        let own_entry = |hash: OpHash| {
+            let doc = doc.clone();
+            async move { doc.get_exact(author, key_of(hash), false).await.unwrap() }
+        };
+
+        // seq 1 and 2 fell out of the five kept versions.
+        for hash in &hashes[..2] {
+            assert!(own_entry(*hash).await.is_none(), "{hash} is still stored");
+        }
+        for hash in &hashes[2..] {
+            assert!(own_entry(*hash).await.is_some(), "{hash} was deleted");
+        }
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.deployments[&"my-app".parse().unwrap()].seq, 7);
     }
 }

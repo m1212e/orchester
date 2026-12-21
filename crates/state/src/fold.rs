@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use types::{SpacePath, is_valid_segment};
 
 use crate::auth::authorize;
+use crate::retention::classify;
 use crate::{
     Authority, Deployment, OpHash, Operation, Outcome, SignedOperation, Snapshot, Tombstone,
 };
@@ -113,11 +114,16 @@ fn validate(operation: &Operation) -> Result<(), String> {
     }
 }
 
-/// Folds a set of operations, keyed by their hash, into the cluster state.
-/// Pure: logs nothing; callers report the outcomes.
-pub fn fold(ops: &BTreeMap<OpHash, SignedOperation>, authority: &Authority) -> Snapshot {
-    let mut snapshot = Snapshot::default();
-    let mut objects: BTreeMap<ObjectId, Vec<Candidate>> = BTreeMap::new();
+/// The operations that pass the one-operation checks, grouped by object and
+/// in `(seq, clock, hash)` order, and the reasons of those that do not.
+pub(crate) type Candidates<'a> = BTreeMap<ObjectId, Vec<Candidate<'a>>>;
+
+pub(crate) fn candidates<'a>(
+    ops: &'a BTreeMap<OpHash, SignedOperation>,
+    authority: &Authority,
+) -> (Candidates<'a>, BTreeMap<OpHash, String>) {
+    let mut objects: Candidates = BTreeMap::new();
+    let mut invalid = BTreeMap::new();
     for (key, signed) in ops {
         match check(key, signed, authority) {
             Ok(candidate) => objects
@@ -125,28 +131,73 @@ pub fn fold(ops: &BTreeMap<OpHash, SignedOperation>, authority: &Authority) -> S
                 .or_default()
                 .push(candidate),
             Err(reason) => {
-                snapshot.outcomes.insert(*key, Outcome::Invalid { reason });
+                invalid.insert(*key, reason);
             }
         }
     }
-
-    for (_, mut candidates) in objects {
+    for candidates in objects.values_mut() {
         candidates.sort_by_key(Candidate::order);
+    }
+    (objects, invalid)
+}
+
+/// Folds a set of operations, keyed by their hash, into the cluster state.
+/// Only the operations retention keeps count (`retention::retained`), so
+/// every node gets the same result whether or not it already deleted the
+/// others. Pure: logs nothing; callers report the outcomes.
+pub fn fold(ops: &BTreeMap<OpHash, SignedOperation>, authority: &Authority) -> Snapshot {
+    let (objects, invalid) = candidates(ops, authority);
+    let retention = classify(ops, &objects, &invalid);
+    let mut snapshot = Snapshot {
+        pruned: ops.len() - retention.retained.len(),
+        ..Snapshot::default()
+    };
+    for (key, reason) in invalid {
+        snapshot.outcomes.insert(key, Outcome::Invalid { reason });
+    }
+
+    for (object, candidates) in &objects {
         let mut first_of_seq: Option<(u64, OpHash)> = None;
+        let mut pruned = Vec::new();
         for candidate in candidates {
+            if !retention.retained.contains(&candidate.hash) {
+                pruned.push(candidate.hash);
+                continue;
+            }
             let outcome = match first_of_seq {
                 Some((seq, first)) if seq == candidate.seq() => Outcome::Conflict {
                     current: Some(first),
                 },
                 _ => {
                     first_of_seq = Some((candidate.seq(), candidate.hash));
-                    apply(&mut snapshot, &candidate)
+                    apply(&mut snapshot, candidate)
                 }
             };
             snapshot.outcomes.insert(candidate.hash, outcome);
         }
+        // An old version of the object, or an old loser of a `seq`.
+        for hash in pruned {
+            let current = match retention.winner_of.get(&hash) {
+                Some(winner) => Some(*winner),
+                None => current_version(&snapshot, object),
+            };
+            snapshot
+                .outcomes
+                .insert(hash, Outcome::Conflict { current });
+        }
     }
     snapshot
+}
+
+/// The operation that set the object's current state, if any.
+fn current_version(snapshot: &Snapshot, object: &ObjectId) -> Option<OpHash> {
+    match object {
+        ObjectId::Deployment(root) => snapshot
+            .deployments
+            .get(root)
+            .map(|deployment| deployment.version)
+            .or_else(|| snapshot.deleted_deployments.get(root).map(|t| t.version)),
+    }
 }
 
 /// Applies the first operation of a `seq` on top of its object's state.
@@ -569,5 +620,76 @@ pub(crate) mod tests {
             }
         );
         assert!(snapshot.deployments.is_empty());
+    }
+
+    fn only(
+        ops: &BTreeMap<OpHash, SignedOperation>,
+        kept: &std::collections::BTreeSet<OpHash>,
+    ) -> BTreeMap<OpHash, SignedOperation> {
+        ops.iter()
+            .filter(|(hash, _)| kept.contains(hash))
+            .map(|(hash, op)| (*hash, op.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn pruning_does_not_change_the_snapshot() {
+        let signer = Signer::new();
+        let mut ops = vec![signer.sign(deploy("app", "a", 1), 1)];
+        for seq in 2..=9 {
+            ops.push(signer.sign(redeploy("app", seq), seq));
+        }
+        for seq in 1..=7 {
+            ops.push(signer.sign(deploy("web", &format!("w{seq}"), seq), 100 + seq));
+        }
+        ops.push(signer.sign(deploy("web", "loser", 7), 200));
+        ops.push(signer.sign(deploy("gone", "g", 1), 1));
+        for seq in 2..=7 {
+            ops.push(signer.sign(undeploy("gone", seq), 300 + seq));
+        }
+        let all = set(&ops.iter().collect::<Vec<_>>());
+
+        let kept = crate::retained(&all, &signer.authority());
+        let full = fold(&all, &signer.authority());
+        let pruned = fold(&only(&all, &kept), &signer.authority());
+
+        assert!(kept.len() < all.len());
+        assert_eq!(full.pruned, all.len() - kept.len());
+        assert_eq!(pruned.pruned, 0);
+        assert_eq!(pruned.deployments, full.deployments);
+        assert_eq!(pruned.deleted_deployments, full.deleted_deployments);
+        assert_eq!(full.deployments[&root("app")].restarts, 8);
+        assert_eq!(image(&full, "web").as_deref(), Some("w7"));
+        for hash in &kept {
+            assert_eq!(pruned.outcomes[hash], full.outcomes[hash]);
+        }
+    }
+
+    #[test]
+    fn a_replayed_pruned_operation_cannot_roll_back() {
+        let signer = Signer::new();
+        let ops: Vec<SignedOperation> = (1..=8)
+            .map(|seq| signer.sign(deploy("app", &format!("v{seq}"), seq), seq))
+            .collect();
+        let all = set(&ops.iter().collect::<Vec<_>>());
+        let kept = crate::retained(&all, &signer.authority());
+        let mut pruned = only(&all, &kept);
+        for op in &ops[..3] {
+            assert!(!pruned.contains_key(&op.hash()));
+        }
+
+        let replayed = &ops[1];
+        pruned.insert(replayed.hash(), replayed.clone());
+        let snapshot = fold(&pruned, &signer.authority());
+
+        assert_eq!(
+            snapshot.outcomes[&replayed.hash()],
+            Outcome::Conflict {
+                current: Some(ops[7].hash())
+            }
+        );
+        let deployment = &snapshot.deployments[&root("app")];
+        assert_eq!(deployment.seq, 8);
+        assert_eq!(image(&snapshot, "app").as_deref(), Some("v8"));
     }
 }

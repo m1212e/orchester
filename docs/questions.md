@@ -37,3 +37,15 @@ Format:
 - Options: (a) verify with `cargo test -p config@0.1.0 …` before R7 and `-p orchester-config …` after, and leave `tasks.toml` alone (agents may not edit it); (b) block R5. I'd pick (a): the tests exist and pass; only the package spec in the command is wrong. Felix should change the two entries to `cargo test -p orchester-config tests::…`.
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a). `scripts/done-when R5` still reports the two `-p config` entries as not done.
 - Answer: (Felix)
+
+## Q24 — D3.3 — `ClusterState::start` and `NodeRegistry::state_ticket` signatures
+- Context: D3.3 gives `ClusterState::start(registry, docs)` and a synchronous `fn state_ticket(&self) -> Option<DocTicket>`. Storing `state_id` in `redb` needs the `Db`, and reading the `state-doc` entry from iroh-docs is async. The control socket also starts before the first sync, while the spec starts `ClusterState` after it.
+- Options: (a) `start(db, registry, docs)`, `async fn state_ticket(&self) -> anyhow::Result<Option<DocTicket>>`, and a `ClusterState::new` (empty) built before the control socket plus `open(db, docs)` after the first sync; a node that receives the founder's entry while running opens the document without storing `state_id` (the next start stores it); (b) restructure `run_until` so the database is shared. I'd pick (a): smallest change, same behaviour.
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)
+
+## Q25 — D3.7 — What "root statements" and the anchor mean in retention
+- Context: D3.7 names a test `keeps_tombstones_and_root_statements`, but D3 has no operation that is "always kept" (`RegisterKey`, `RevokeKey` come in D4), and every D3 operation is root-signed. `anchor_of` is "its `Deploy` with the highest `seq` unless an `Undeploy` has a higher one"; a `Deploy` that lost its `seq` to another operation never applied, so it cannot be what a live deployment runs.
+- Options: (a) the test checks that a deleted object's tombstone and the versions before it are kept a year of cluster time later (valid root-signed operations never expire) and that a replayed old deploy cannot bring it back; the anchor is chosen among the first operations of each `seq` only; (b) leave "root statements" to D4. I'd pick (a), and let D4 extend the test with `RegisterKey`/`RevokeKey`.
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

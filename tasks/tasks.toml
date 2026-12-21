@@ -264,7 +264,7 @@ done_when = [
     "cargo test -p daemon cluster_state::tests::a_node_deletes_its_own_pruned_entries",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D4.1"

@@ -13,6 +13,8 @@ pub struct Snapshot {
     pub deleted_deployments: BTreeMap<SpacePath, Tombstone>,
     /// What became of every operation in the set.
     pub outcomes: BTreeMap<OpHash, Outcome>,
+    /// How many operations of the set retention drops (D3.7).
+    pub pruned: usize,
 }
 
 /// A live deployment.

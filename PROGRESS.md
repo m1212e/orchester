@@ -160,3 +160,13 @@ delete earlier entries. Format:
 - Verified: `scripts/done-when D3.6` passes, including `just check` and the full `just e2e` (19 passed).
 - Ruling: the restart count comes from `deployments` after the redeploy applied, asked like `ops::submit` asks (the first node that answers, or `--via`/`--local`); if it cannot be read, the line is `Redeployed my-app` without the count — the status carries no count, and the spec leaves the choice open — with several nodes and without `--via`, another node could answer the second time and show an older count.
 - Ruling: the argument of `undeploy`/`redeploy` is parsed as a `SpacePath` (invalid names are refused by clap), and their help says "deployment" instead of "space or container" — deployments are per root space in D3 — none.
+
+## 2026-12-21 12:36 UTC — D3.7 — done
+- New `state::retention` (`retained`, `KEPT_VERSIONS` = 5, `KEPT_REFUSED_MS` = 30 days): per object the candidates of the 5 highest `seq` values plus the anchor (`anchor_of`: the newest winning `Deploy` unless a winning `Undeploy` is newer), always-kept operations (`always_kept`, none in D3); losers of a `seq` and non-candidates are kept while their clock is at most 30 days before cluster time (newest candidate clock). `fold` folds only the retained set; a pruned candidate is `Conflict` (with its `seq`'s winner, or the object's current version below the window); `Snapshot::pruned`.
+- `ClusterState` tracks the entries this node wrote and, after each fold, deletes those retention no longer keeps (`doc.del`), logging how many.
+- Tests: the eight named tests, red first (with a `classify` that keeps everything).
+- Verified: `scripts/done-when D3.7` passes; the full `just check` and the full `just e2e` (19 passed) pass at the end of this batch.
+- Ruling: `keeps_tombstones_and_root_statements` checks that a deleted object's tombstone and the versions before it survive a year of cluster time and that a replayed old deploy stays a conflict — D3 has no always-kept operation (docs/questions.md Q25) — D4 extends the test.
+- Ruling: the anchor is picked among the first operation of each `seq` only — a `Deploy` that lost its `seq` never applied (Q25) — none if Felix agrees.
+- Ruling: retention and the fold share one pass of the one-operation checks (`fold::candidates`), and `always_kept`/`anchor_of` are exhaustive matches without `_` — as Part III asks — none.
+- Ruling: added docs/questions.md Q24 for the D3.3 signature changes logged there.
