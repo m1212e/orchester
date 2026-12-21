@@ -5,7 +5,7 @@
 use iroh::PublicKey;
 use state::Snapshot;
 use std::collections::BTreeMap;
-use types::{Container, ContainerEntry, ContainerPath, SpacePath};
+use types::{Container, ContainerEntry, ContainerPath, Liveness, SpacePath};
 
 use crate::node_registry::NodeContainers;
 use crate::placement::Placement;
@@ -15,13 +15,19 @@ pub(crate) const NOT_PLACED_YET: &str = "waiting for its owner";
 /// Why an unplaced replica has no node (D8.3).
 pub(crate) const NOT_ENOUGH_NODES: &str = "not enough nodes";
 
+/// Why a sticky replica on a `Dead` node does not move (D9.4).
+pub(crate) fn waiting_for_node(name: &str) -> String {
+    format!("waiting for node {name}")
+}
+
 /// The replicas below each container's `replicas` in the live deployments
 /// in `space` (and the spaces below it; all with `None`), sorted by
 /// container path and replica. Pure.
 ///
 /// A replica's node comes from its resolved placement; its status and
 /// message from that node's report, if the report names the placement's
-/// fencing token or a newer one. Without a node the message says why.
+/// fencing token or a newer one. Without a node the message says why; a
+/// sticky replica whose node is `Dead` says it waits for that node (D9.4).
 pub(crate) fn entries(
     snapshot: &Snapshot,
     placements: &[Placement],
@@ -29,6 +35,7 @@ pub(crate) fn entries(
     names: &BTreeMap<PublicKey, String>,
     space: Option<&SpacePath>,
     unplaced_reason: &dyn Fn(&Container) -> String,
+    liveness: &dyn Fn(PublicKey) -> Liveness,
 ) -> Vec<ContainerEntry> {
     let placed: BTreeMap<(&ContainerPath, u32), &Placement> = placements
         .iter()
@@ -54,6 +61,15 @@ pub(crate) fn entries(
                 let message = match (placement, node) {
                     (None, _) => Some(NOT_PLACED_YET.to_owned()),
                     (Some(_), None) => Some(unplaced_reason(container)),
+                    (Some(placement), Some(node))
+                        if placement.sticky && liveness(node) == Liveness::Dead =>
+                    {
+                        let name = names
+                            .get(&node)
+                            .cloned()
+                            .unwrap_or_else(|| node.to_string());
+                        Some(waiting_for_node(&name))
+                    }
                     (Some(_), Some(_)) => report.and_then(|report| report.message.clone()),
                 };
                 entries.push(ContainerEntry {
@@ -160,9 +176,15 @@ mod tests {
         )]);
         let names = BTreeMap::from([(node(1), "node1".to_owned())]);
 
-        let entries = entries(&snapshot, &placements, &reports, &names, None, &|_| {
-            NOT_ENOUGH_NODES.to_owned()
-        });
+        let entries = entries(
+            &snapshot,
+            &placements,
+            &reports,
+            &names,
+            None,
+            &|_| NOT_ENOUGH_NODES.to_owned(),
+            &|_| Liveness::Alive,
+        );
 
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].node_name.as_deref(), Some("node1"));
@@ -198,6 +220,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             &|_| String::new(),
+            &|_| Liveness::Alive,
         );
 
         assert_eq!(entries[0].status, None);
@@ -218,11 +241,65 @@ mod tests {
                 &BTreeMap::new(),
                 Some(&space.parse().unwrap()),
                 &|_| String::new(),
+                &|_| Liveness::Alive,
             )
         };
 
         assert_eq!(only("my-app").len(), 1);
         assert_eq!(only("my-app-2").len(), 1);
         assert_eq!(only("other").len(), 0);
+    }
+
+    #[test]
+    fn a_sticky_replica_on_a_dead_node_waits_for_it() {
+        let snapshot = snapshot("my-app", "web", 2);
+        let sticky = |replica, node| Placement {
+            sticky: true,
+            ..placement("my-app/web", replica, Some(node), 1)
+        };
+        let placements = [sticky(0, node(1)), sticky(1, node(2))];
+        let names = BTreeMap::from([(node(1), "node1".to_owned())]);
+
+        let entries = entries(
+            &snapshot,
+            &placements,
+            &BTreeMap::new(),
+            &names,
+            None,
+            &|_| String::new(),
+            &|_| Liveness::Dead,
+        );
+
+        assert_eq!(
+            entries[0].message.as_deref(),
+            Some("waiting for node node1")
+        );
+        assert_eq!(
+            entries[1].message,
+            Some(format!("waiting for node {}", node(2)))
+        );
+
+        // Not while the node is alive or suspect, nor for a replica that is
+        // not sticky.
+        let alive = self::entries(
+            &snapshot,
+            &[
+                sticky(0, node(1)),
+                placement("my-app/web", 1, Some(node(2)), 1),
+            ],
+            &BTreeMap::new(),
+            &names,
+            None,
+            &|_| String::new(),
+            &|node| {
+                if node == self::node(1) {
+                    Liveness::Suspect
+                } else {
+                    Liveness::Dead
+                }
+            },
+        );
+        assert_eq!(alive[0].message, None);
+        assert_eq!(alive[1].message, None);
     }
 }

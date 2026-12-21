@@ -254,3 +254,9 @@ Format:
 - Options: (a) every 10 s a node probes each member on `orchester/net/0` (an open connection it dialled, or one made within 5 s) and gossips the members it reached; a node whose own set is not known yet sends directly; the next hop must be in A's own set as well as report reaching B; sets of non-members and sets not heard for 35 s are dropped; the forwarder sends only on connections it dialled; (b) reachability from gossip neighbours or heartbeats, which go over several hops. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q60 — D9.4 — The sticky wait already existed, and what `ps` shows for it
+- Context: D9.4's named test `a_sticky_replica_waits_for_its_node` passes before the task: D8.4's owner already keeps a sticky placement on a `Dead` node. The spec also says the reason is reported in `ps` (`waiting for node <name>`) without saying what happens to the status the dead node last reported.
+- Options: (a) keep the test as written (it fails with the sticky rule removed) and add the `ps` message as the task's new behaviour, with its own unit test; the message replaces the dead node's last message, the status stays as last reported; a node without a name is shown by id; (b) block the task as "passes before the change". I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

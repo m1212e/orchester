@@ -265,6 +265,12 @@ impl Cluster for Node {
             &names,
             space,
             &unplaced_reason,
+            &|node| {
+                self.health
+                    .lock()
+                    .expect("tracker lock is not poisoned")
+                    .liveness(node)
+            },
         );
         for entry in &mut entries {
             entry.address_v6 = entry

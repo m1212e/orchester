@@ -15,9 +15,10 @@ use crate::placement::{FENCING_STEP, Placement};
 ///
 /// Nothing without a majority (§13 rule 2). For every container this node
 /// owns, each replica below `replicas` whose placement is missing, unplaced
-/// or on a node that is no member (or a `Dead` one, until D9.4 heals it)
-/// gets a node chosen by `score::choose`; a placement on a `Suspect` member
-/// stays. Replicas above `replicas`, and those of containers no longer
+/// or on a node that is no member or `Dead` gets a node chosen by
+/// `score::choose`; a placement on a `Suspect` member stays, and so does a
+/// sticky one (`Pin::Auto`, Q11) on a `Dead` member: it waits for its node
+/// (D9.4). Replicas above `replicas`, and those of containers no longer
 /// deployed, are unplaced. Each rewrite raises the fencing token.
 ///
 /// A container pinned to a node (the operator's pin, else the one in
@@ -615,6 +616,70 @@ mod tests {
                     Liveness::Alive
                 }
             },
+            &capacity(&members),
+            &members,
+            own,
+            true,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+
+        assert_eq!(written, Vec::new());
+    }
+
+    /// `liveness` with `dead` as the only `Dead` member.
+    fn dead_one(dead: PublicKey) -> impl Fn(PublicKey) -> Liveness {
+        move |node| {
+            if node == dead {
+                Liveness::Dead
+            } else {
+                Liveness::Alive
+            }
+        }
+    }
+
+    #[test]
+    fn a_replica_on_a_dead_node_moves() {
+        let (members, own) = members();
+        let dead = *members.iter().find(|m| **m != own).unwrap();
+        let placements = vec![placed(0, dead, 3, own)];
+
+        let written = plan(
+            &snapshot(1),
+            &placements,
+            &dead_one(dead),
+            &capacity(&members),
+            &members,
+            own,
+            true,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert_eq!(written[0].replica, 0);
+        assert!(written[0].fencing > 3, "{written:?}");
+        let node = written[0].node_id().expect("placed on a node");
+        assert!(members.contains(&node) && node != dead, "{written:?}");
+    }
+
+    #[test]
+    fn a_sticky_replica_waits_for_its_node() {
+        let (members, own) = members();
+        let dead = *members.iter().find(|m| **m != own).unwrap();
+        let mut snapshot = snapshot(1);
+        snapshot.deployments.values_mut().next().unwrap().containers[0]
+            .spec
+            .pin = Some(Pin::Auto);
+        let placements = vec![Placement {
+            sticky: true,
+            ..placed(0, dead, 3, own)
+        }];
+
+        let written = plan(
+            &snapshot,
+            &placements,
+            &dead_one(dead),
             &capacity(&members),
             &members,
             own,

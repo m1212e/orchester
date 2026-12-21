@@ -927,7 +927,7 @@ keeps_passing = [
     "cargo test -p daemon scheduler::owner::tests::a_replica_on_a_suspect_node_stays",
     "cargo test -p daemon scheduler::owner::tests::without_a_majority_the_owner_writes_nothing",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D9.5"
