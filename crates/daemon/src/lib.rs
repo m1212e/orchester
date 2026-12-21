@@ -17,6 +17,7 @@ mod peers;
 mod relay;
 pub mod removal;
 pub mod rotation;
+pub mod runtime;
 pub mod signed;
 #[cfg(test)]
 mod test_support;
@@ -50,6 +51,7 @@ use removal::RemovalNotices;
 use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::Notify;
+use types::ContainerRuntime;
 
 /// ALPN identifying the orchester peer protocol. Bumping the version breaks
 /// compatibility with nodes running an older/newer daemon.
@@ -79,10 +81,29 @@ pub async fn run(db: &Db, config: &AppConfig) -> anyhow::Result<()> {
 }
 
 /// Runs the daemon until `shutdown` completes or the node is removed from
-/// the cluster.
+/// the cluster, with the container runtime the config names.
 pub async fn run_until(
     db: &Db,
     config: &AppConfig,
+    shutdown: impl Future<Output = ()>,
+) -> anyhow::Result<()> {
+    let runtime: Arc<dyn ContainerRuntime> = match config.runtime {
+        orchester_config::Runtime::Containerd => {
+            Arc::new(runtime::HelperRuntime::new(helper::SOCKET))
+        }
+        orchester_config::Runtime::Podman => {
+            anyhow::bail!("The podman runtime is not supported yet")
+        }
+    };
+    run_until_with(db, config, runtime, shutdown).await
+}
+
+/// Runs the daemon until `shutdown` completes or the node is removed from
+/// the cluster, running containers with `runtime`.
+pub async fn run_until_with(
+    db: &Db,
+    config: &AppConfig,
+    runtime: Arc<dyn ContainerRuntime>,
     shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
     let cluster_id = ClusterId::load(db)?.ok_or_else(|| {
@@ -177,6 +198,7 @@ pub async fn run_until(
         lookup: lookup.clone(),
         topics,
         health: health.clone(),
+        runtime,
     };
     tokio::spawn(health::run(
         node.topics.clone(),

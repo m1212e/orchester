@@ -1049,6 +1049,7 @@ dependencies = [
  "data-encoding",
  "db",
  "ed25519-dalek 2.2.0",
+ "helper",
  "iroh",
  "iroh-blobs",
  "iroh-docs",

@@ -635,7 +635,7 @@ done_when = [
     "cargo test -p daemon runtime::tests::helper_runtime_translates_calls",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D8.1"

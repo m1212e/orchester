@@ -379,3 +379,13 @@ delete earlier entries. Format:
 - Verified: `scripts/done-when D7.3` passes, including `just check` and the full `just e2e` (29 passed).
 - Ruling: pull namespace, image normalization, numeric users, hash, log files, Delete's cleanup, protoc on CI (docs/questions.md Q43) — the spec leaves them open or S3 requires them — named users fail until the helper reads the image's passwd.
 - Ruling: `prost-types`, `serde_json` and `sha2` added to the helper next to `containerd-client` and `oci-spec` (S3's set) — `Any` for the spec, JSON for specs and image configs, the chain id — none.
+
+## 2026-12-22 01:50 UTC — D7.4 — done
+- `types`: `ContainerRuntime` is object-safe (every method returns `BoxFuture`, re-exported from `futures-core`); `create_container(&ContainerId, &RunSpec)` returns `()`; new `RunSpec { space, name, replica, image, command, env, memory_mb, cpu_millicores, network, resolv_conf }` with `container_id()`, and `ContainerId::of` (`<space>/<name>/<replica>`). `testkit::MockContainerRuntime` follows (`Call::Create(ContainerId, RunSpec)`; its test now creates with an id).
+- New `daemon::runtime::HelperRuntime { socket }`: each call one helper request (`PullImage`, `CreateContainer` with the id from the spec, `Start`, `Stop` with 10 s, `Status`, `Logs` turned into a `LogStream` through a channel); errors: no helper → `Unavailable`, helper `Error` → `Other`, unparsable id → `ContainerNotFound`.
+- `daemon::run_until_with(db, config, Arc<dyn ContainerRuntime>, shutdown)`; `run_until` picks `HelperRuntime` on `/run/orchester/helper.sock` for containerd and fails with "The podman runtime is not supported yet" for podman; `Node::runtime` holds it (`allow(dead_code)` until D8); `testkit` starts nodes with `MockContainerRuntime`.
+- Tests: `runtime::tests::helper_runtime_translates_calls` (a recording helper on a temp socket), red first with `--red` (the runtime stubbed by `todo!`); plus `container_ids_name_space_name_and_replica`, `an_unreachable_helper_makes_the_runtime_unavailable`. testkit `cluster.rs` passes with the mock.
+- Verified: `scripts/done-when D7.4` passes (`just check`), and the full `just e2e` passes (29 passed) before this last commit of the batch.
+- Ruling: id format, `()` from create, 10 s stop timeout, error mapping, `BoxFuture` re-export, hand-written `Debug` for `Node` (docs/questions.md Q44) — the spec leaves them open — D8 may want a per-container stop timeout.
+- Ruling: the daemon depends on the `helper` crate for the protocol and client — none.
+- Note: `target/` passed 40 GB during this batch; `cargo clean` was run.

@@ -22,6 +22,7 @@ use orchester_config::AppConfig;
 use std::future::Future;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -116,9 +117,14 @@ impl TestNode {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(daemon::run_until(&db, &daemon_config, async {
-                    let _ = stop.await;
-                }))
+                .block_on(daemon::run_until_with(
+                    &db,
+                    &daemon_config,
+                    Arc::new(MockContainerRuntime::default()),
+                    async {
+                        let _ = stop.await;
+                    },
+                ))
         });
 
         let socket = config.control_socket_path();

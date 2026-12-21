@@ -13,6 +13,7 @@ orchester-config = { path = "../config" }
 db        = { path = "../db" }
 types     = { path = "../types" }
 state     = { path = "../state" }
+helper    = { path = "../helper" }
 ssh-key   = { workspace = true, features = ["crypto"] }
 data-encoding = "2"
 blake3 = "1"

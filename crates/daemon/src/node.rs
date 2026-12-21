@@ -3,8 +3,10 @@
 
 use crate::cluster_state::ClusterState;
 use crate::node_registry::NodeRegistry;
+use std::sync::Arc;
+use types::ContainerRuntime;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct Node {
     pub(crate) registry: NodeRegistry,
     pub(crate) state: ClusterState,
@@ -14,6 +16,21 @@ pub(crate) struct Node {
     pub(crate) topics: crate::gossip::Topics,
     /// The members' liveness, from their heartbeats (D9.1).
     pub(crate) health: crate::health::SharedTracker,
+    /// Runs this node's containers (D7.4).
+    #[allow(dead_code)] // D8 runs containers with it.
+    pub(crate) runtime: Arc<dyn ContainerRuntime>,
+}
+
+impl std::fmt::Debug for Node {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Node")
+            .field("registry", &self.registry)
+            .field("state", &self.state)
+            .field("lookup", &self.lookup)
+            .field("topics", &self.topics)
+            .field("health", &self.health)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Node {
