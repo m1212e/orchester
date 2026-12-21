@@ -448,6 +448,58 @@ pub async fn delete_container_network(id: &HelperContainerId) -> anyhow::Result<
     Ok(())
 }
 
+/// The ports the helper binds for the daemon (D11.2): DNS.
+pub const BINDABLE_PORTS: [u16; 1] = [53];
+
+/// Whether the daemon may have `port` on `address` bound: a port of
+/// [`BINDABLE_PORTS`] on one of `orch0`'s addresses (`node_addresses`).
+pub fn validate_bind_port(
+    address: Ipv4Addr,
+    port: u16,
+    node_addresses: &[Ipv4Addr],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        BINDABLE_PORTS.contains(&port),
+        "the helper binds only port 53, not {port}"
+    );
+    anyhow::ensure!(
+        node_addresses.contains(&address),
+        "{address} is not this node's address on {TUN}"
+    );
+    Ok(())
+}
+
+/// The IPv4 addresses of `orch0`.
+fn tun_addresses() -> anyhow::Result<Vec<Ipv4Addr>> {
+    Ok(nix::ifaddrs::getifaddrs()?
+        .filter(|interface| interface.interface_name == TUN)
+        .filter_map(|interface| {
+            let address = interface.address?;
+            Some(address.as_sockaddr_in()?.ip())
+        })
+        .collect())
+}
+
+/// Binds `port` on `address` for the daemon (D11.2); a TCP socket also
+/// listens.
+pub fn bind_port(
+    address: Ipv4Addr,
+    port: u16,
+    protocol: crate::protocol::Protocol,
+) -> anyhow::Result<std::os::fd::OwnedFd> {
+    use anyhow::Context as _;
+    validate_bind_port(address, port, &tun_addresses()?)?;
+    let at = std::net::SocketAddr::from((address, port));
+    Ok(match protocol {
+        crate::protocol::Protocol::Udp => std::net::UdpSocket::bind(at)
+            .with_context(|| format!("Could not bind UDP {at}"))?
+            .into(),
+        crate::protocol::Protocol::Tcp => std::net::TcpListener::bind(at)
+            .with_context(|| format!("Could not listen on TCP {at}"))?
+            .into(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +510,16 @@ mod tests {
             name: name.into(),
             replica,
         }
+    }
+
+    #[test]
+    fn binds_only_dns_on_the_nodes_own_address() {
+        let own = [Ipv4Addr::new(10, 213, 4, 1)];
+        assert!(validate_bind_port(own[0], 53, &own).is_ok());
+        assert!(validate_bind_port(own[0], 22, &own).is_err());
+        assert!(validate_bind_port(Ipv4Addr::new(10, 213, 5, 1), 53, &own).is_err());
+        assert!(validate_bind_port(Ipv4Addr::UNSPECIFIED, 53, &own).is_err());
+        assert!(validate_bind_port(own[0], 53, &[]).is_err());
     }
 
     #[test]

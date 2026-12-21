@@ -459,6 +459,11 @@ impl Reconciler {
                 .await
                 .map_err(|e| types::RuntimeError::Other(format!("{e:#}")))?;
                 spec.network = true;
+                // The node's resolver answers on its address (D11.2).
+                spec.resolv_conf = Some(crate::dns::zone::resolv_conf(
+                    *gateway,
+                    &desired.container.space,
+                ));
                 spec.labels
                     .insert(ADDRESS_LABEL.to_owned(), address.to_string());
             }

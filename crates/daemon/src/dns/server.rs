@@ -1,0 +1,364 @@
+//! The resolver on every node (D11.2): answers names under `internal.`
+//! from the zone, only those a container may reach, and forwards every
+//! other name to the host's resolvers.
+
+use super::SharedZone;
+use super::zone::{ZONE, normalize};
+use hickory_server::proto::op::{Metadata, ResponseCode};
+use hickory_server::proto::rr::rdata::{A, AAAA};
+use hickory_server::proto::rr::{Name, RData, Record, RecordType};
+use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
+use hickory_server::zone_handler::MessageResponseBuilder;
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::Arc;
+use types::{BoxFuture, SpacePath};
+
+/// How long a client may cache an answer from the zone, in seconds:
+/// replicas move (D9.5), so not long.
+const TTL: u32 = 5;
+
+/// What the resolver answers to one question.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Answer {
+    /// `NOERROR` with these records (none: the name exists, but has no
+    /// record of the asked type).
+    Records(Vec<Record>),
+    /// Any other response code, e.g. `NXDOMAIN` or `SERVFAIL`.
+    Code(ResponseCode),
+}
+
+/// Where names outside `internal.` are looked up.
+pub(crate) trait Upstream: Send + Sync + 'static {
+    fn lookup(&self, name: Name, record_type: RecordType) -> BoxFuture<'_, Answer>;
+}
+
+/// The space of the container with an address, if it is one.
+pub(crate) type Sources = Arc<dyn Fn(IpAddr) -> Option<SpacePath> + Send + Sync>;
+
+/// Answers DNS questions for the containers of this node.
+#[derive(Clone)]
+pub(crate) struct DnsHandler {
+    pub(crate) zone: SharedZone,
+    pub(crate) sources: Sources,
+    pub(crate) upstream: Arc<dyn Upstream>,
+    /// The cluster's IPv6 /48, for the AAAA records (D6.9).
+    pub(crate) v6_prefix: Ipv6Addr,
+}
+
+impl DnsHandler {
+    /// The answer to `name` (`record_type`) asked from `source`.
+    pub(crate) async fn answer(
+        &self,
+        source: IpAddr,
+        name: &Name,
+        record_type: RecordType,
+    ) -> Answer {
+        let asked = normalize(&name.to_ascii());
+        if !in_zone(&asked) {
+            return self.upstream.lookup(name.clone(), record_type).await;
+        }
+        // A name of the zone exists only for a container that may reach it.
+        let Some(space) = (self.sources)(source) else {
+            return Answer::Code(ResponseCode::NXDomain);
+        };
+        let found = match super::zone::container_of(&asked) {
+            Some(container) if crate::net::isolation::related(&space, &container.space) => {
+                super::lock(&self.zone).lookup(&asked)
+            }
+            _ => Vec::new(),
+        };
+        if found.is_empty() {
+            return Answer::Code(ResponseCode::NXDomain);
+        }
+        let record = |data| Record::from_rdata(name.clone(), TTL, data);
+        Answer::Records(match record_type {
+            RecordType::A => found.into_iter().map(|a| record(RData::A(A(a)))).collect(),
+            RecordType::AAAA => found
+                .into_iter()
+                .map(|a| record(RData::AAAA(AAAA(crate::net::v6::mirror(self.v6_prefix, a)))))
+                .collect(),
+            _ => Vec::new(),
+        })
+    }
+
+    /// Answers one request on `handle`.
+    async fn respond<R: ResponseHandler>(&self, request: &Request, mut handle: R) -> ResponseInfo {
+        let builder = MessageResponseBuilder::from_message_request(request);
+        let failed = |metadata: &Metadata| {
+            let mut metadata = Metadata::response_from_request(metadata);
+            metadata.response_code = ResponseCode::ServFail;
+            ResponseInfo::from(hickory_server::proto::op::Header {
+                metadata,
+                counts: Default::default(),
+            })
+        };
+        let info = match request.request_info() {
+            Ok(info) => info,
+            Err(_) => {
+                let response = builder.error_msg(&request.metadata, ResponseCode::FormErr);
+                return handle
+                    .send_response(response)
+                    .await
+                    .unwrap_or_else(|_| failed(&request.metadata));
+            }
+        };
+        let name: Name = info.query.name().clone().into();
+        let record_type = info.query.query_type();
+        let answer = self.answer(info.src.ip(), &name, record_type).await;
+        let sent = match answer {
+            Answer::Records(records) => {
+                let mut metadata = Metadata::response_from_request(&request.metadata);
+                metadata.recursion_available = true;
+                metadata.authoritative = in_zone(&normalize(&name.to_ascii()));
+                let response = builder.build(metadata, records.iter(), [], [], []);
+                handle.send_response(response).await
+            }
+            Answer::Code(code) => {
+                let response = builder.error_msg(&request.metadata, code);
+                handle.send_response(response).await
+            }
+        };
+        sent.unwrap_or_else(|e| {
+            tracing::debug!(error = %e, "could not answer a dns request");
+            failed(&request.metadata)
+        })
+    }
+}
+
+/// Whether a normalized name lies in `internal.`.
+fn in_zone(name: &str) -> bool {
+    name == ZONE || name.ends_with(&format!(".{ZONE}"))
+}
+
+// `RequestHandler` is an `async_trait`; this is its expansion.
+impl RequestHandler for DnsHandler {
+    fn handle_request<'life0, 'life1, 'async_trait, R, T>(
+        &'life0 self,
+        request: &'life1 Request,
+        response_handle: R,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ResponseInfo> + Send + 'async_trait>>
+    where
+        R: 'async_trait + ResponseHandler,
+        T: 'async_trait + hickory_server::net::runtime::Time,
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(self.respond(request, response_handle))
+    }
+}
+
+/// The host's resolvers, from `/etc/resolv.conf`.
+pub(crate) struct HostUpstream(hickory_resolver::TokioResolver);
+
+impl HostUpstream {
+    pub(crate) fn from_system() -> anyhow::Result<Self> {
+        Ok(Self(
+            hickory_resolver::TokioResolver::builder_tokio()?.build()?,
+        ))
+    }
+}
+
+impl Upstream for HostUpstream {
+    fn lookup(&self, name: Name, record_type: RecordType) -> BoxFuture<'_, Answer> {
+        Box::pin(async move {
+            use hickory_resolver::net::{DnsError, NetError};
+            match self.0.lookup(name, record_type).await {
+                Ok(lookup) => Answer::Records(lookup.answers().to_vec()),
+                Err(NetError::Dns(DnsError::NoRecordsFound(none))) => match none.response_code {
+                    ResponseCode::NoError => Answer::Records(Vec::new()),
+                    code => Answer::Code(code),
+                },
+                Err(e) => {
+                    tracing::debug!(error = %e, "the host's resolvers did not answer");
+                    Answer::Code(ResponseCode::ServFail)
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::zone::Zone;
+    use std::collections::BTreeMap;
+    use std::net::Ipv4Addr;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    use types::ContainerPath;
+
+    const WEB: Ipv4Addr = Ipv4Addr::new(10, 213, 1, 2);
+    const API: Ipv4Addr = Ipv4Addr::new(10, 213, 1, 3);
+    const WORKER: Ipv4Addr = Ipv4Addr::new(10, 213, 2, 2);
+
+    fn path(space: &str, name: &str) -> ContainerPath {
+        ContainerPath::new(space.parse().unwrap(), name)
+    }
+
+    fn name(text: &str) -> Name {
+        Name::from_ascii(text).unwrap()
+    }
+
+    /// Asks no one; counts the questions and answers `example.com.` only.
+    #[derive(Default)]
+    struct FakeUpstream {
+        asked: Mutex<Vec<(Name, RecordType)>>,
+    }
+
+    impl Upstream for FakeUpstream {
+        fn lookup(&self, asked: Name, record_type: RecordType) -> BoxFuture<'_, Answer> {
+            Box::pin(async move {
+                self.asked
+                    .lock()
+                    .unwrap()
+                    .push((asked.clone(), record_type));
+                if asked == name("example.com.") && record_type == RecordType::A {
+                    Answer::Records(vec![Record::from_rdata(
+                        asked,
+                        300,
+                        RData::A(A(Ipv4Addr::new(93, 184, 216, 34))),
+                    )])
+                } else {
+                    Answer::Code(ResponseCode::NXDomain)
+                }
+            })
+        }
+    }
+
+    fn handler(upstream: Arc<FakeUpstream>) -> DnsHandler {
+        let mut zone = Zone::default();
+        zone.announce(
+            iroh::SecretKey::from_bytes(&[1; 32]).public(),
+            vec![
+                (path("my-app", "web"), 0, WEB),
+                (path("my-app/api", "api"), 0, API),
+                (path("my-app/workers", "worker"), 0, WORKER),
+            ],
+            Instant::now(),
+        );
+        let sources: BTreeMap<IpAddr, SpacePath> = [
+            (IpAddr::V4(WEB), "my-app".parse().unwrap()),
+            (IpAddr::V4(API), "my-app/api".parse().unwrap()),
+            (IpAddr::V4(WORKER), "my-app/workers".parse().unwrap()),
+        ]
+        .into();
+        DnsHandler {
+            zone: Arc::new(Mutex::new(zone)),
+            sources: Arc::new(move |source| sources.get(&source).cloned()),
+            upstream,
+            v6_prefix: "fd12:3456:789a::".parse().unwrap(),
+        }
+    }
+
+    fn addresses(answer: &Answer) -> Vec<IpAddr> {
+        match answer {
+            Answer::Records(records) => records
+                .iter()
+                .filter_map(|record| match record.data {
+                    RData::A(A(a)) => Some(IpAddr::V4(a)),
+                    RData::AAAA(AAAA(a)) => Some(IpAddr::V6(a)),
+                    _ => None,
+                })
+                .collect(),
+            Answer::Code(code) => panic!("answered {code}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn answers_a_name_in_the_same_space_and_hides_a_sibling() {
+        let upstream = Arc::new(FakeUpstream::default());
+        let handler = handler(upstream.clone());
+        let api = IpAddr::V4(API);
+
+        // Its parent space, its own, in any case and without the final dot.
+        let web = handler
+            .answer(api, &name("web.my-app.internal."), RecordType::A)
+            .await;
+        assert_eq!(addresses(&web), [IpAddr::V4(WEB)]);
+        let own = handler
+            .answer(api, &name("API.api.my-app.internal"), RecordType::A)
+            .await;
+        assert_eq!(addresses(&own), [IpAddr::V4(API)]);
+        // The AAAA record mirrors the A one.
+        let web_v6 = handler
+            .answer(api, &name("web.my-app.internal."), RecordType::AAAA)
+            .await;
+        assert_eq!(
+            addresses(&web_v6),
+            [IpAddr::V6(crate::net::v6::mirror(handler.v6_prefix, WEB))]
+        );
+        // A parent sees its child.
+        let child = handler
+            .answer(
+                IpAddr::V4(WEB),
+                &name("api.api.my-app.internal."),
+                RecordType::A,
+            )
+            .await;
+        assert_eq!(addresses(&child), [IpAddr::V4(API)]);
+
+        // The sibling space does not exist for it.
+        assert_eq!(
+            handler
+                .answer(api, &name("worker.workers.my-app.internal."), RecordType::A)
+                .await,
+            Answer::Code(ResponseCode::NXDomain)
+        );
+        // Nor does anything for an address that is no container's.
+        assert_eq!(
+            handler
+                .answer(
+                    IpAddr::V4(Ipv4Addr::new(10, 213, 9, 9)),
+                    &name("web.my-app.internal."),
+                    RecordType::A
+                )
+                .await,
+            Answer::Code(ResponseCode::NXDomain)
+        );
+        // A name of the zone that no replica has.
+        assert_eq!(
+            handler
+                .answer(api, &name("db.my-app.internal."), RecordType::A)
+                .await,
+            Answer::Code(ResponseCode::NXDomain)
+        );
+        // A known name has no record of another type.
+        assert_eq!(
+            handler
+                .answer(api, &name("web.my-app.internal."), RecordType::MX)
+                .await,
+            Answer::Records(Vec::new())
+        );
+        // Names of the zone never leave the node.
+        assert!(upstream.asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn forwards_other_names() {
+        let upstream = Arc::new(FakeUpstream::default());
+        let handler = handler(upstream.clone());
+
+        let answer = handler
+            .answer(IpAddr::V4(API), &name("example.com."), RecordType::A)
+            .await;
+
+        assert_eq!(
+            addresses(&answer),
+            [IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]
+        );
+        assert_eq!(
+            handler
+                .answer(IpAddr::V4(API), &name("nothing.example."), RecordType::A)
+                .await,
+            Answer::Code(ResponseCode::NXDomain)
+        );
+        assert_eq!(
+            *upstream.asked.lock().unwrap(),
+            [
+                (name("example.com."), RecordType::A),
+                (name("nothing.example."), RecordType::A)
+            ]
+        );
+    }
+}

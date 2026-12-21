@@ -125,6 +125,22 @@ pub enum HelperRequest {
         allowed: BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>,
         allowed_v6: BTreeMap<Ipv6Addr, BTreeSet<Ipv6Addr>>,
     },
+    /// Binds a privileged port and passes the socket (D11.2): answered by
+    /// `HelperResponse::Socket` with the file descriptor attached
+    /// (`SCM_RIGHTS`). Allowed only for port 53 on an address of `orch0`.
+    BindPort {
+        address: Ipv4Addr,
+        port: u16,
+        protocol: Protocol,
+    },
+}
+
+/// The transport of a socket the helper binds (D11.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Protocol {
+    Udp,
+    /// A listening TCP socket.
+    Tcp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +170,9 @@ pub enum HelperResponse {
     WireGuardStatus {
         peers: Vec<([u8; 32], Option<u64>, u64, u64)>,
     },
+    /// The socket `BindPort` asked for travels with this response as an
+    /// `SCM_RIGHTS` file descriptor (D11.2).
+    Socket,
 }
 
 /// A WireGuard private key. Serialized as its 32 bytes; its `Debug` never
@@ -379,6 +398,11 @@ mod tests {
                     BTreeSet::from(["fd12:3456:789a:5::2".parse().unwrap()]),
                 )]),
             },
+            HelperRequest::BindPort {
+                address: Ipv4Addr::new(10, 213, 4, 1),
+                port: 53,
+                protocol: Protocol::Tcp,
+            },
         ] {
             let bytes = postcard::to_allocvec(&request).unwrap();
             assert_eq!(
@@ -394,6 +418,7 @@ mod tests {
                 message: "no".into(),
             },
             HelperResponse::Done,
+            HelperResponse::Socket,
             HelperResponse::Status {
                 status: ContainerStatus::Running,
             },

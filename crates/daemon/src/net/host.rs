@@ -64,6 +64,15 @@ pub(crate) trait NetHost: Send + Sync + std::fmt::Debug + 'static {
         subnet_v6: Ipv6Net,
         path: PeerPath,
     ) -> BoxFuture<'_, anyhow::Result<()>>;
+
+    /// A socket the helper bound for this node: port 53 on its address
+    /// (D11.2).
+    fn bind_port(
+        &self,
+        address: Ipv4Addr,
+        port: u16,
+        protocol: helper::protocol::Protocol,
+    ) -> BoxFuture<'_, anyhow::Result<std::os::fd::OwnedFd>>;
 }
 
 /// A peer of `orchwg0` as the helper reports it: key, last handshake (s
@@ -215,5 +224,19 @@ impl NetHost for HelperNet {
             })
             .await
         })
+    }
+
+    fn bind_port(
+        &self,
+        address: Ipv4Addr,
+        port: u16,
+        protocol: helper::protocol::Protocol,
+    ) -> BoxFuture<'_, anyhow::Result<std::os::fd::OwnedFd>> {
+        Box::pin(helper::client::bind_port(
+            &self.socket,
+            address,
+            port,
+            protocol,
+        ))
     }
 }

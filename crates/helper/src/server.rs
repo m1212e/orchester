@@ -6,6 +6,7 @@ use crate::protocol::{HelperRequest, HelperResponse, MAX_MESSAGE_BYTES};
 use anyhow::Context;
 use std::future::Future;
 use std::io::ErrorKind;
+use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
@@ -109,6 +110,25 @@ async fn connection(
         Ok(request) => request,
         Err(message) => return send(&mut stream, &HelperResponse::Error { message }).await,
     };
+    // The socket travels next to the response, which a handler's channel
+    // cannot carry (D11.2).
+    if let HelperRequest::BindPort {
+        address,
+        port,
+        protocol,
+    } = request
+    {
+        return match crate::net::bind_port(address, port, protocol) {
+            Ok(socket) => {
+                tracing::info!(%address, port, ?protocol, "bound a port for the daemon");
+                send_with_fd(&stream, &HelperResponse::Socket, socket.as_fd()).await
+            }
+            Err(e) => {
+                let message = format!("{e:#}");
+                send(&mut stream, &HelperResponse::Error { message }).await
+            }
+        };
+    }
 
     let (responses, mut outgoing) = mpsc::channel(16);
     let writer = async {
@@ -131,6 +151,44 @@ pub(crate) async fn send(stream: &mut UnixStream, response: &HelperResponse) -> 
         .await?;
     stream.write_all(&bytes).await?;
     Ok(())
+}
+
+/// Writes one framed response with `fd` attached (`SCM_RIGHTS`).
+pub(crate) async fn send_with_fd(
+    stream: &UnixStream,
+    response: &HelperResponse,
+    fd: std::os::fd::BorrowedFd<'_>,
+) -> anyhow::Result<()> {
+    use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
+    use std::os::fd::AsRawFd;
+    let bytes = postcard::to_allocvec(response)?;
+    let mut frame = (bytes.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(&bytes);
+    let fds = [fd.as_raw_fd()];
+    loop {
+        stream.writable().await?;
+        let sent = stream.try_io(tokio::io::Interest::WRITABLE, || {
+            sendmsg::<()>(
+                stream.as_raw_fd(),
+                &[std::io::IoSlice::new(&frame)],
+                &[ControlMessage::ScmRights(&fds)],
+                MsgFlags::empty(),
+                None,
+            )
+            .map_err(std::io::Error::from)
+        });
+        match sent {
+            Ok(written) => {
+                anyhow::ensure!(
+                    written == frame.len(),
+                    "the helper's response was cut short"
+                );
+                return Ok(());
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 #[cfg(test)]

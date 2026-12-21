@@ -28,6 +28,45 @@ pub(crate) fn fqdn(container: &ContainerPath) -> String {
     labels.join(".")
 }
 
+/// The container a fully qualified name of the zone names (the inverse
+/// of [`fqdn`]), if it names one.
+pub(crate) fn container_of(name: &str) -> Option<ContainerPath> {
+    let name = normalize(name);
+    let inner = name.strip_suffix(&format!(".{ZONE}"))?;
+    let mut labels: Vec<&str> = inner.split('.').collect();
+    let container = labels.remove(0);
+    labels.reverse();
+    let space = labels.join("/").parse().ok()?;
+    types::is_valid_segment(container).then(|| ContainerPath::new(space, container))
+}
+
+/// The search list of a container in `space`: its space and each
+/// ancestor, the nearest first, then `internal`
+/// (`api.my-app.internal my-app.internal internal`).
+pub(crate) fn search_list(space: &types::SpacePath) -> Vec<String> {
+    let segments: Vec<&str> = space.segments().collect();
+    let zone = ZONE.trim_end_matches('.');
+    let mut list: Vec<String> = (1..=segments.len())
+        .rev()
+        .map(|depth| {
+            let mut labels: Vec<&str> = segments[..depth].iter().rev().copied().collect();
+            labels.push(zone);
+            labels.join(".")
+        })
+        .collect();
+    list.push(zone.to_owned());
+    list
+}
+
+/// The `resolv.conf` of a container in `space` whose node answers on
+/// `nameserver` (D11.2).
+pub(crate) fn resolv_conf(nameserver: Ipv4Addr, space: &types::SpacePath) -> String {
+    format!(
+        "nameserver {nameserver}\nsearch {}\noptions ndots:2\n",
+        search_list(space).join(" ")
+    )
+}
+
 /// `name` in the form `fqdn` writes it: lowercase, with the final dot.
 pub(crate) fn normalize(name: &str) -> String {
     let mut name = name.to_ascii_lowercase();
@@ -96,6 +135,27 @@ mod tests {
         assert_eq!(
             fqdn(&path("my-app/api/v2", "web")),
             "web.v2.api.my-app.internal."
+        );
+        for container in [path("my-app", "db"), path("my-app/api/v2", "web")] {
+            assert_eq!(container_of(&fqdn(&container)), Some(container));
+        }
+        assert_eq!(
+            container_of("WEB.my-app.internal"),
+            Some(path("my-app", "web"))
+        );
+        assert_eq!(container_of("my-app.internal."), None);
+        assert_eq!(container_of("example.com."), None);
+    }
+
+    #[test]
+    fn a_container_searches_its_space_its_ancestors_then_the_zone() {
+        assert_eq!(
+            resolv_conf(Ipv4Addr::new(10, 213, 1, 1), &"my-app/api".parse().unwrap()),
+            "nameserver 10.213.1.1\nsearch api.my-app.internal my-app.internal internal\noptions ndots:2\n"
+        );
+        assert_eq!(
+            search_list(&"my-app".parse().unwrap()),
+            ["my-app.internal", "internal"]
         );
     }
 

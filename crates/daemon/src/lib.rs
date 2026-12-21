@@ -241,6 +241,7 @@ async fn run_until_on(
         zone: Arc::default(),
     };
     tokio::spawn(dns::run(node.clone()));
+    tokio::spawn(dns::serve(node.clone()));
     tokio::spawn(secrets::run(
         node.secrets.clone(),
         node_registry.clone(),

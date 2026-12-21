@@ -9,7 +9,7 @@ serde    = { workspace = true, features = ["derive"] }
 postcard = { workspace = true, features = ["alloc"] }
 anyhow   = { workspace = true }
 tracing  = { workspace = true }
-nix      = { version = "0.31", features = ["socket", "user"] }
+nix      = { version = "0.31", features = ["socket", "user", "uio", "net"] }
 toml     = "1"
 types    = { path = "../types" }
 containerd-client = "0.9.0"

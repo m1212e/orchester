@@ -1293,6 +1293,8 @@ dependencies = [
  "db",
  "ed25519-dalek 2.2.0",
  "helper",
+ "hickory-resolver",
+ "hickory-server",
  "ipnet",
  "iroh",
  "iroh-blobs",
@@ -2538,6 +2540,7 @@ dependencies = [
  "prefix-trie",
  "rand 0.10.2",
  "ring",
+ "serde",
  "thiserror 2.0.18",
  "tinyvec",
  "tracing",
@@ -2569,6 +2572,29 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
+name = "hickory-server"
+version = "0.26.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc612071fc85d6eda57193a56961e25768159afcf859085dee44827f19a960c8"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "cfg-if",
+ "data-encoding",
+ "futures-util",
+ "hickory-net",
+ "hickory-proto",
+ "ipnet",
+ "prefix-trie",
+ "serde",
+ "thiserror 2.0.18",
+ "time",
+ "tokio",
+ "tokio-util",
  "tracing",
 ]
 
