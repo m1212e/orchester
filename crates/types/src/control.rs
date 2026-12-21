@@ -150,4 +150,6 @@ pub struct ContainerEntry {
     /// `None` while the node has not reported the replica.
     pub status: Option<ContainerStatus>,
     pub message: Option<String>,
+    /// Its overlay address, as its node reports it (D6.4).
+    pub address: Option<std::net::Ipv4Addr>,
 }

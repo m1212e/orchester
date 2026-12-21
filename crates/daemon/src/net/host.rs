@@ -13,7 +13,6 @@ pub(crate) trait NetHost: Send + Sync + std::fmt::Debug + 'static {
     fn create_tun(&self, address: Ipv4Addr, prefix_len: u8) -> BoxFuture<'_, anyhow::Result<()>>;
 
     /// Makes a container's network namespace and veth pair.
-    #[allow(dead_code)] // The reconciler asks for it from D6.4 on.
     fn container_network<'a>(
         &'a self,
         id: &'a HelperContainerId,
@@ -22,7 +21,6 @@ pub(crate) trait NetHost: Send + Sync + std::fmt::Debug + 'static {
     ) -> BoxFuture<'a, anyhow::Result<PathBuf>>;
 
     /// Removes what `container_network` made.
-    #[allow(dead_code)] // The reconciler asks for it from D6.4 on.
     fn delete_container_network<'a>(
         &'a self,
         id: &'a HelperContainerId,

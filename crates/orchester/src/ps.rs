@@ -58,23 +58,37 @@ fn render(containers: &[ContainerEntry]) -> String {
 }
 
 /// [`render`], with the full node id instead of the name if `ids`.
+/// The ADDRESS column (D6.4) comes last, and only once some replica has
+/// an address.
 fn render_with(containers: &[ContainerEntry], ids: bool) -> String {
     let mut rows: Vec<&ContainerEntry> = containers.iter().collect();
     rows.sort_by(|a, b| (&a.container, a.replica).cmp(&(&b.container, b.replica)));
+    let addresses = rows.iter().any(|entry| entry.address.is_some());
+    let statuses: Vec<String> = rows.iter().map(|entry| status_column(entry)).collect();
+    let width = statuses.iter().map(String::len).max().unwrap_or(0).max(6);
 
-    let mut table = format!(
-        "{:<32}  {:>7}  {:<16}  STATUS\n",
-        "CONTAINER", "REPLICA", "NODE"
-    );
-    for entry in rows {
+    let mut table = format!("{:<32}  {:>7}  {:<16}  ", "CONTAINER", "REPLICA", "NODE");
+    if addresses {
+        table.push_str(&format!("{:<width$}  ADDRESS\n", "STATUS"));
+    } else {
+        table.push_str("STATUS\n");
+    }
+    for (entry, status) in rows.into_iter().zip(statuses) {
         let node = node_column(entry, ids);
         table.push_str(&format!(
-            "{:<32}  {:>7}  {:<16}  {}\n",
+            "{:<32}  {:>7}  {:<16}  ",
             entry.container.to_string(),
             entry.replica,
             node,
-            status_column(entry)
         ));
+        if addresses {
+            let address = entry
+                .address
+                .map_or_else(|| "-".to_owned(), |address| address.to_string());
+            table.push_str(&format!("{status:<width$}  {address}\n"));
+        } else {
+            table.push_str(&format!("{status}\n"));
+        }
     }
     table
 }
@@ -134,6 +148,7 @@ mod tests {
             node_name: node.map(|(_, name)| name.to_owned()),
             status,
             message: message.map(str::to_owned),
+            address: None,
         }
     }
 
@@ -173,6 +188,40 @@ mod tests {
         assert_eq!(
             lines[4],
             ["zeta/db", "0", "-", "unplaced:", "not", "enough", "nodes"]
+        );
+    }
+
+    #[test]
+    fn the_address_column_comes_last_once_a_replica_has_an_address() {
+        let mut running = entry(
+            "a/web",
+            0,
+            Some((1, "node1")),
+            Some(ContainerStatus::Running),
+            None,
+        );
+        running.address = Some("10.213.7.2".parse().unwrap());
+        let failed = entry(
+            "a/web",
+            1,
+            Some((2, "node2")),
+            Some(ContainerStatus::Failed),
+            Some("pull failed"),
+        );
+        let table = render(&[running, failed]);
+        let lines: Vec<Vec<&str>> = table
+            .lines()
+            .map(|line| line.split_whitespace().collect())
+            .collect();
+
+        assert_eq!(
+            lines[0],
+            ["CONTAINER", "REPLICA", "NODE", "STATUS", "ADDRESS"]
+        );
+        assert_eq!(lines[1], ["a/web", "0", "node1", "Running", "10.213.7.2"]);
+        assert_eq!(
+            lines[2],
+            ["a/web", "1", "node2", "Failed:", "pull", "failed", "-"]
         );
     }
 

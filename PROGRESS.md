@@ -494,3 +494,11 @@ delete earlier entries. Format:
 - Tests: the three named `net::forward::tests` (two and more in-process endpoints with fake devices), red first with `--red` (`todo!` stubs).
 - Verified: `scripts/done-when D6.3` passes. The iroh path between real nodes is proven by D6.4's e2e test.
 - Ruling (docs/questions.md Q53): per-peer queues of 256 packets while a connection is dialled, no new dial for 1 s after a failure, each node dials its own connection; `bytes` as a direct dependency, `tun-rs` without default features — the spec says only "a cached connection" — packets are lost while a peer is unreachable, as on any IP path.
+
+## 2026-12-21 18:41 UTC — D6.4 — done
+- `reconciler::AddressBook` (lowest free from `.2`, kept while the replica runs, freed on stop). The reconciler, once `orch0` is up, gives each replica it starts an address, asks the helper for `ContainerNetwork` (gateway: the node's `.1`), sets `RunSpec::network` and the label `orchester.address`; on stop or a failed start it sends `DeleteContainerNetwork`. Running replicas without an address in the node's subnet restart. `ContainerReport::address` carries it; `types::ContainerEntry::address` (appended) brings it to `ps`, which shows `ADDRESS` last once some replica has one.
+- e2e: `Cluster::netns`, `Cluster::in_netns`; the test image serves `/index.html`.
+- Tests: `reconciler::tests::addresses_are_unique_and_reused_after_stop` and e2e `containers_on_two_nodes_reach_each_other` (replica 0 fetches `/` from replica 1 on the other node over the iroh path), red first with `--red --e2e` (`todo!` stubs, no network); plus `ps::tests::the_address_column_comes_last_once_a_replica_has_an_address`. `ps`'s test fixture only gained `address: None`.
+- Verified: `scripts/done-when D6.4 --skip-just`, `just check`, e2e `network.rs`, `scheduler.rs`, `runtime.rs` (10 passed).
+- Ruling (docs/questions.md Q54): ADDRESS is the last column and appears only once a replica has an address; `ContainerEntry` gains an appended field — the spec does not place the column, and STATUS has several words — a script must read ADDRESS as the last column.
+- Ruling (docs/questions.md Q54): the address lives in the container label `orchester.address` across daemon restarts; replicas whose address does not fit the node's subnet restart — none.

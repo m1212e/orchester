@@ -4,6 +4,7 @@
 
 use iroh::PublicKey;
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 use types::{ContainerId, ContainerPath, ContainerSpec, ContainerStatus, RunSpec};
 
@@ -25,6 +26,8 @@ pub(crate) const FENCING_LABEL: &str = "orchester.fencing";
 pub(crate) const SPEC_HASH_LABEL: &str = "orchester.spec-hash";
 /// The label holding the deployment's restart count.
 pub(crate) const RESTARTS_LABEL: &str = "orchester.restarts";
+/// The label holding the replica's overlay address (D6.4).
+pub(crate) const ADDRESS_LABEL: &str = "orchester.address";
 
 /// A replica placed on this node: a resolved placement naming it, joined
 /// with the snapshot.
@@ -157,7 +160,66 @@ fn container_id(container: &ContainerPath, replica: u32) -> ContainerId {
     ContainerId::of(&container.space, &container.name, replica)
 }
 
+fn helper_id(container: &ContainerPath, replica: u32) -> helper::protocol::HelperContainerId {
+    helper::protocol::HelperContainerId {
+        space: container.space.clone(),
+        name: container.name.clone(),
+        replica,
+    }
+}
+
+/// The host's network and this node's address in it, while it has one.
+type Network = (
+    std::sync::Arc<dyn crate::net::host::NetHost>,
+    /* the node's address, the containers' gateway */ Ipv4Addr,
+);
+
 type Key = (ContainerPath, u32);
+
+/// The overlay addresses of the replicas this node runs (D6.4): each gets
+/// the lowest free one from `.2` in the node's subnet, and keeps it while
+/// it runs.
+#[derive(Debug, Default)]
+pub(crate) struct AddressBook {
+    addresses: BTreeMap<Key, Ipv4Addr>,
+}
+
+impl AddressBook {
+    /// The address of the replica `key` in `subnet`: the one it has, else
+    /// the lowest free one; `None` when all of `.2`–`.254` are taken.
+    pub(crate) fn assign(&mut self, key: &Key, subnet: [u8; 3]) -> Option<Ipv4Addr> {
+        let address = |last: u8| Ipv4Addr::new(subnet[0], subnet[1], subnet[2], last);
+        if let Some(&kept) = self.addresses.get(key)
+            && kept.octets()[..3] == subnet
+        {
+            return Some(kept);
+        }
+        let taken: std::collections::BTreeSet<Ipv4Addr> = self
+            .addresses
+            .iter()
+            .filter(|(other, _)| *other != key)
+            .map(|(_, address)| *address)
+            .collect();
+        let free = (2..=254).map(address).find(|a| !taken.contains(a))?;
+        self.addresses.insert(key.clone(), free);
+        Some(free)
+    }
+
+    /// The replica's address, if it has one.
+    pub(crate) fn get(&self, key: &Key) -> Option<Ipv4Addr> {
+        self.addresses.get(key).copied()
+    }
+
+    /// Records an address read back from a running container.
+    pub(crate) fn insert(&mut self, key: Key, address: Ipv4Addr) {
+        self.addresses.insert(key, address);
+    }
+
+    /// Frees the replica's address once it stopped.
+    pub(crate) fn release(&mut self, key: &Key) {
+        self.addresses.remove(key);
+    }
+}
 
 /// What the reconciling task keeps between rounds.
 struct Reconciler {
@@ -167,6 +229,8 @@ struct Reconciler {
     /// Replicas that failed to start, and when to try again.
     failed: BTreeMap<Key, (String, Instant)>,
     last_report: Option<Instant>,
+    /// The running replicas' overlay addresses (D6.4).
+    addresses: AddressBook,
 }
 
 /// Runs what is placed on this node: rebuilds what runs from the runtime's
@@ -186,6 +250,7 @@ pub(crate) async fn run(node: Node) {
         running: BTreeMap::new(),
         failed: BTreeMap::new(),
         last_report: None,
+        addresses: AddressBook::default(),
     };
     reconciler.rebuild().await;
     let mut every = tokio::time::interval(RECONCILE_EVERY);
@@ -222,8 +287,15 @@ impl Reconciler {
         for container in listed {
             match running_from(&container.id, &container.labels) {
                 Some(running) => {
-                    self.running
-                        .insert((running.container.clone(), running.replica), running);
+                    let key = (running.container.clone(), running.replica);
+                    if let Some(address) = container
+                        .labels
+                        .get(ADDRESS_LABEL)
+                        .and_then(|a| a.parse().ok())
+                    {
+                        self.addresses.insert(key.clone(), address);
+                    }
+                    self.running.insert(key, running);
                 }
                 None => {
                     tracing::info!(id = %container.id.0, "removing a container without orchester's labels");
@@ -270,12 +342,39 @@ impl Reconciler {
             .collect())
     }
 
+    /// The host's network, once `orch0` is up (D6.2).
+    fn network(&self) -> Option<Network> {
+        let host = self.node.net_host.clone()?;
+        let gateway = (*self.node.tun.borrow())?;
+        Some((host, gateway))
+    }
+
     /// One round; returns whether anything changed.
     async fn round(&mut self) -> anyhow::Result<bool> {
         let desired = self.desired().await?;
+        let network = self.network();
+        let mut changed = false;
+        // Replicas started before the network was up, or in a subnet this
+        // node lost (D6.1), start again with an address in its subnet.
+        if let Some((_, gateway)) = &network {
+            let misfits: Vec<Key> = self
+                .running
+                .keys()
+                .filter(|key| {
+                    self.addresses
+                        .get(key)
+                        .is_none_or(|address| address.octets()[..3] != gateway.octets()[..3])
+                })
+                .cloned()
+                .collect();
+            for (container, replica) in misfits {
+                tracing::info!(%container, replica, "restarting a replica to give it an overlay address");
+                self.stop(&container, replica).await;
+                changed = true;
+            }
+        }
         let running: Vec<RunningReplica> = self.running.values().cloned().collect();
         let now = Instant::now();
-        let mut changed = false;
         for action in actions(&desired, &running) {
             match action {
                 Action::Stop(container, replica) => {
@@ -290,7 +389,7 @@ impl Reconciler {
                     if self.running.contains_key(&key) {
                         self.stop(&desired.container, desired.replica).await;
                     }
-                    self.start(&desired).await;
+                    self.start(&desired, network.as_ref()).await;
                     changed = true;
                 }
             }
@@ -307,14 +406,31 @@ impl Reconciler {
         Ok(changed)
     }
 
-    async fn start(&mut self, desired: &DesiredReplica) {
+    async fn start(&mut self, desired: &DesiredReplica, network: Option<&Network>) {
         let key = (desired.container.clone(), desired.replica);
         let id = container_id(&desired.container, desired.replica);
-        let spec = run_spec(desired);
+        let mut spec = run_spec(desired);
         tracing::info!(id = %id.0, fencing = desired.fencing, "starting a replica");
         let runtime = &self.node.runtime;
+        let addresses = &mut self.addresses;
         let started = async {
             runtime.pull_image(&spec.image).await?;
+            if let Some((host, gateway)) = network {
+                let subnet = gateway.octets();
+                let address = addresses
+                    .assign(&key, [subnet[0], subnet[1], subnet[2]])
+                    .ok_or_else(|| {
+                        types::RuntimeError::Other(
+                            "every address of this node's subnet is taken".to_owned(),
+                        )
+                    })?;
+                host.container_network(&helper_id(&key.0, key.1), address, *gateway)
+                    .await
+                    .map_err(|e| types::RuntimeError::Other(format!("{e:#}")))?;
+                spec.network = true;
+                spec.labels
+                    .insert(ADDRESS_LABEL.to_owned(), address.to_string());
+            }
             runtime.create_container(&id, &spec).await?;
             runtime.start_container(&id).await
         }
@@ -337,6 +453,7 @@ impl Reconciler {
                 tracing::warn!(id = %id.0, error = %e, "could not start a replica");
                 // What was made of it goes, so the next try starts afresh.
                 let _ = runtime.delete_container(&id).await;
+                self.release_network(&key).await;
                 self.failed
                     .insert(key, (e.to_string(), Instant::now() + RETRY_AFTER));
             }
@@ -351,10 +468,27 @@ impl Reconciler {
         }
         match self.node.runtime.delete_container(&id).await {
             Ok(()) => {
-                self.running.remove(&(container.clone(), replica));
+                let key = (container.clone(), replica);
+                self.running.remove(&key);
+                self.release_network(&key).await;
             }
             Err(e) => tracing::warn!(id = %id.0, error = %e, "could not delete a replica"),
         }
+    }
+
+    /// Removes a replica's network and frees its address (D6.4).
+    async fn release_network(&mut self, key: &Key) {
+        if self.addresses.get(key).is_none() {
+            return;
+        }
+        if let Some(host) = &self.node.net_host
+            && let Err(e) = host
+                .delete_container_network(&helper_id(&key.0, key.1))
+                .await
+        {
+            tracing::warn!(container = %key.0, replica = key.1, error = %e, "could not remove a replica's network");
+        }
+        self.addresses.release(key);
     }
 
     /// What the running replicas take, for the heartbeats (D9.1).
@@ -391,7 +525,7 @@ impl Reconciler {
                 fencing: running.fencing,
                 status,
                 message,
-                address: None,
+                address: self.addresses.get(&(container.clone(), *replica)),
             });
         }
         for ((container, replica), (message, _)) in &self.failed {
@@ -526,6 +660,38 @@ mod tests {
             .iter()
             .position(|a| *a == Action::Start(back.clone()));
         assert!(start.is_none_or(|start| start > stop), "{actions:?}");
+    }
+
+    #[test]
+    fn addresses_are_unique_and_reused_after_stop() {
+        let subnet = [10, 213, 7];
+        let mut book = AddressBook::default();
+        let key = |name: &str, replica| (path(name), replica);
+
+        let web0 = book.assign(&key("web", 0), subnet).unwrap();
+        let web1 = book.assign(&key("web", 1), subnet).unwrap();
+        let api0 = book.assign(&key("api", 0), subnet).unwrap();
+
+        assert_eq!(web0, Ipv4Addr::new(10, 213, 7, 2), "the lowest from .2");
+        assert_eq!(web1, Ipv4Addr::new(10, 213, 7, 3));
+        assert_eq!(api0, Ipv4Addr::new(10, 213, 7, 4));
+        assert_eq!(
+            book.assign(&key("web", 1), subnet),
+            Some(web1),
+            "stable while it runs"
+        );
+        assert_eq!(book.get(&key("web", 1)), Some(web1));
+
+        book.release(&key("web", 1));
+        assert_eq!(book.get(&key("web", 1)), None);
+        let db0 = book.assign(&key("db", 0), subnet).unwrap();
+        assert_eq!(db0, web1, "a stopped replica's address is reused");
+
+        let mut full = AddressBook::default();
+        for replica in 0..253 {
+            assert!(full.assign(&key("web", replica), subnet).is_some());
+        }
+        assert_eq!(full.assign(&key("web", 253), subnet), None, ".2–.254 only");
     }
 
     #[test]

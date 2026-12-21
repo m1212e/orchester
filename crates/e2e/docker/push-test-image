@@ -8,6 +8,8 @@ registry=$1 name=$2 tag=$3
 work=$(mktemp -d)
 mkdir -p "$work/root/bin"
 cp /bin/busybox "$work/root/bin/busybox"
+# What `busybox httpd` serves at / (it runs in /).
+echo "orchester-test" >"$work/root/index.html"
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$work/root" -cf "$work/layer.tar" .
 gzip -n -c "$work/layer.tar" >"$work/layer.tar.gz"
 sha() { sha256sum "$1" | cut -d' ' -f1; }

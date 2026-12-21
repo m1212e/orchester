@@ -63,6 +63,7 @@ pub(crate) fn entries(
                     node_name: node.and_then(|node| names.get(&node).cloned()),
                     status: report.map(|report| report.status),
                     message,
+                    address: report.and_then(|report| report.address),
                 });
             }
         }

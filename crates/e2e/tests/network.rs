@@ -1,7 +1,8 @@
 //! End-to-end tests of the container network (D6): the helper's devices,
 //! containers' overlay addresses and space isolation.
 
-use e2e::{Cluster, eventually};
+use e2e::{Cluster, eventually, eventually_within};
+use std::time::Duration;
 
 #[test]
 #[ignore = "needs Docker; run with `just e2e`"]
@@ -32,4 +33,118 @@ fn helper_creates_the_tun_device_for_the_daemon_user() {
         address.contains("10.213."),
         "orch0 has no overlay address: {address}"
     );
+}
+
+const IMAGE: &str = "registry:5000/orchester-test:1";
+
+/// Pulling and starting containers takes longer than a sync.
+const PATIENCE: Duration = Duration::from_secs(120);
+
+/// A cluster of `nodes` nodes with `compose` deployed as `/tmp/my-app`.
+fn deployed(name: &str, nodes: usize, files: &[(&str, &str)]) -> Cluster {
+    let cluster = Cluster::start(name, nodes);
+    cluster.init();
+    for n in 2..=nodes {
+        cluster.join(n);
+    }
+    for (path, text) in files {
+        let dir = std::path::Path::new(path)
+            .parent()
+            .expect("a file has a directory")
+            .display()
+            .to_string();
+        cluster
+            .exec(
+                "admin",
+                &["sh", "-c", &format!("mkdir -p {dir} && cat > {path}")],
+                Some(text),
+            )
+            .expect_success();
+    }
+    cluster.admin(&["deploy", "/tmp/my-app"]).expect_success();
+    cluster
+}
+
+/// A running replica as `orchester ps` shows it.
+#[derive(Debug, Clone)]
+struct Replica {
+    container: String,
+    replica: String,
+    node: String,
+    address: String,
+}
+
+/// The running replicas that have an overlay address.
+fn addressed(cluster: &Cluster) -> Vec<Replica> {
+    let listed = cluster.admin(&["ps"]);
+    if !listed.success || !listed.stdout.starts_with("CONTAINER") {
+        return Vec::new();
+    }
+    listed
+        .stdout
+        .lines()
+        .skip(1)
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .filter(|row| row.len() == 5 && row[3] == "Running" && row[4].starts_with("10.213."))
+        .map(|row| Replica {
+            container: row[0].to_owned(),
+            replica: row[1].to_owned(),
+            node: row[2].to_owned(),
+            address: row[4].to_owned(),
+        })
+        .collect()
+}
+
+/// The number of the machine a node name from `ps` names (`nodeN`).
+fn machine_number(node: &str) -> usize {
+    node.strip_prefix("node")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{node} is not an e2e machine"))
+}
+
+/// Whether the container at `from` (on its node) fetches `/` from
+/// `address`, trying each of the node's container namespaces.
+fn reaches(cluster: &Cluster, from: &Replica, address: &str) -> bool {
+    let n = machine_number(&from.node);
+    let url = format!("http://{address}:8080/");
+    cluster.netns(n).iter().any(|netns| {
+        // The namespace of `from`: its eth0 has its address.
+        let own = cluster.in_netns(n, netns, &["ip", "-br", "-4", "addr", "show", "eth0"]);
+        own.success
+            && own.stdout.contains(&format!("{}/", from.address))
+            && cluster
+                .in_netns(
+                    n,
+                    netns,
+                    &["busybox", "wget", "-q", "-T", "5", "-O", "-", &url],
+                )
+                .stdout
+                .contains("orchester-test")
+    })
+}
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn containers_on_two_nodes_reach_each_other() {
+    let compose = format!("let web = container(#{{ image: \"{IMAGE}\", replicas: 2 }});\n");
+    let cluster = deployed(
+        "net-two-nodes",
+        2,
+        &[("/tmp/my-app/compose.rhai", &compose)],
+    );
+
+    let mut replicas = Vec::new();
+    eventually_within(PATIENCE, "both replicas run with addresses", || {
+        replicas = addressed(&cluster);
+        replicas.len() == 2
+    });
+    replicas.sort_by(|a, b| a.replica.cmp(&b.replica));
+    let (first, second) = (&replicas[0], &replicas[1]);
+    assert_eq!(first.container, "my-app/web");
+    assert_ne!(first.node, second.node, "the replicas run on two nodes");
+    assert_ne!(first.address, second.address);
+
+    eventually("replica 0 reaches replica 1 across the nodes", || {
+        reaches(&cluster, first, &second.address)
+    });
 }

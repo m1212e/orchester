@@ -204,6 +204,27 @@ impl Cluster {
         assert!(stopped.success, "{}", stopped.stderr);
     }
 
+    /// The network namespaces on the machine `nodeN` (`ip netns list`),
+    /// by name.
+    #[track_caller]
+    pub fn netns(&self, n: usize) -> Vec<String> {
+        self.exec(&machine(n), &["ip", "netns", "list"], None)
+            .expect_success()
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Runs `command` on the machine `nodeN` inside the network namespace
+    /// `netns` (`nsenter --net`).
+    pub fn in_netns(&self, n: usize, netns: &str, command: &[&str]) -> Output {
+        let path = format!("--net=/run/netns/{netns}");
+        let mut args = vec!["nsenter", path.as_str()];
+        args.extend(command);
+        self.exec(&machine(n), &args, None)
+    }
+
     #[track_caller]
     fn node_info(&self, n: usize, key: &str) -> Option<String> {
         let info = self.node(n, &["id"]).expect_success();
