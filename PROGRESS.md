@@ -409,3 +409,14 @@ delete earlier entries. Format:
 - Tests: the four named `scheduler::score::tests`, red first with `--red` (`todo!` stub).
 - Verified: `scripts/done-when D8.3` passes.
 - Ruling: scores tie only when exactly equal as `f64` — the spec says "ties" — two nodes a rounding apart are not tied.
+
+## 2026-12-22 03:40 UTC — D8.4 — done
+- `scheduler::owner::plan` (pure): nothing without a majority; for each container this node owns (rendezvous over the `Alive` members), replicas `0..replicas` keep a placement on a member that is not `Dead` (a `Suspect` one included), else get `score::choose` over the `Alive` members (anti-affinity against the kept and newly chosen replicas, capacity reduced by what this plan placed) with `fencing + 1` and `sticky` for `Pin::Auto`; no candidate leaves it unplaced; replicas `>= replicas` are unplaced.
+- `scheduler::run`, spawned in `run_until` after the state is folded: plans every second from the snapshot, `PlacementStore::all`, the tracker's liveness and capacity (this node: `Node::own_capacity`) and writes the result. `Node` gains `placements: PlacementStore`.
+- Tests: the six named `scheduler::owner::tests`, red first with `--red` (`todo!` stub).
+- Verified: `scripts/done-when D8.4` passes.
+- Ruling: the loop plans every second instead of watching each input — capacity changes with every heartbeat anyway, and `plan` writes nothing while nothing changes — one registry read per second.
+- Ruling: a replica that finds no node is written unplaced once (`fencing + 1`), not again while it stays unplaced — "the rest stay unplaced" — none.
+- Ruling: placements of containers no longer deployed are unplaced by their owner, but only when the snapshot knows their deployment root (live or tombstoned) — a node that has not synced a deployment must not unplace it — stale placements under unknown roots stay.
+- Ruling: a sticky (`Pin::Auto`) placement on a `Dead` member stays (Q11: it waits through a node failure); other `Dead` placements move as if the node were no member until D9.4 — none.
+- Ruling: a member without a reported capacity counts with zero free resources — none.

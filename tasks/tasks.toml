@@ -697,7 +697,7 @@ done_when = [
     "cargo test -p daemon scheduler::owner::tests::a_replica_on_a_suspect_node_stays",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D8.5"

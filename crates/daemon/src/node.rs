@@ -19,6 +19,8 @@ pub(crate) struct Node {
     /// Runs this node's containers (D7.4).
     #[allow(dead_code)] // D8 runs containers with it.
     pub(crate) runtime: Arc<dyn ContainerRuntime>,
+    /// The placements in the registry (D8.2).
+    pub(crate) placements: crate::placement::PlacementStore,
 }
 
 impl std::fmt::Debug for Node {
@@ -29,6 +31,7 @@ impl std::fmt::Debug for Node {
             .field("lookup", &self.lookup)
             .field("topics", &self.topics)
             .field("health", &self.health)
+            .field("placements", &self.placements)
             .finish_non_exhaustive()
     }
 }
@@ -36,7 +39,7 @@ impl std::fmt::Debug for Node {
 impl Node {
     /// Whether this node sees a majority of the members alive (D9.2), which
     /// it needs before it places or reschedules anything (§13).
-    #[allow(dead_code)] // D8's owners ask it.
+    #[allow(dead_code)] // The scheduler asks the tracker itself.
     pub(crate) async fn sees_majority(&self) -> anyhow::Result<bool> {
         let members = crate::health::member_ids(&self.registry).await?;
         Ok(self
@@ -44,5 +47,10 @@ impl Node {
             .lock()
             .expect("tracker lock is not poisoned")
             .sees_majority(&members))
+    }
+
+    /// What this node can take on now (D9.1; D8.5 counts running replicas).
+    pub(crate) fn own_capacity(&self) -> crate::health::Capacity {
+        crate::health::capacity_now()
     }
 }

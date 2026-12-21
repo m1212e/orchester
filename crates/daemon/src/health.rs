@@ -219,7 +219,6 @@ impl Tracker {
     }
 
     /// The capacity a node last reported.
-    #[allow(dead_code)] // D8's owners read it.
     pub(crate) fn capacity(&self, node: PublicKey) -> Option<Capacity> {
         self.peers.get(&node).and_then(|peer| peer.capacity)
     }

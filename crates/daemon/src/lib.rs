@@ -201,6 +201,7 @@ pub async fn run_until_with(
         topics,
         health: health.clone(),
         runtime,
+        placements: placement::PlacementStore::new(node_registry.clone()),
     };
     tokio::spawn(health::run(
         node.topics.clone(),
@@ -297,6 +298,8 @@ pub async fn run_until_with(
         deployments = node.state.snapshot().deployments.len(),
         "folded the cluster state"
     );
+    // Only once the state is folded: owners plan from it (D8.4).
+    tokio::spawn(scheduler::run(node.clone()));
 
     tracing::info!(
         nodes = ?node_registry.list_nodes().await?,

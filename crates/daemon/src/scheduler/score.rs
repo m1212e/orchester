@@ -2,8 +2,6 @@
 //! first, then fixed weights over free CPU, free memory and the number of
 //! containers.
 
-#![allow(dead_code)] // D8.4's `plan` chooses with it.
-
 use iroh::PublicKey;
 use types::{ContainerPath, ContainerSpec};
 

@@ -6,7 +6,7 @@
 //! entry with the highest fencing token among those a member wrote as
 //! itself; a tie goes to the higher `blake3(container path ‖ written_by)`.
 
-#![allow(dead_code)] // D8.4's owner loop and D8.5's reconciler use it.
+#![allow(dead_code)] // D8.5's reconciler and D8.6 read the rest.
 
 use iroh::PublicKey;
 use iroh_docs::AuthorId;
