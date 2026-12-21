@@ -215,6 +215,7 @@ async fn run_until_on(
     let (subnet_tx, subnet_rx) = tokio::sync::watch::channel(None);
     let (tun_tx, tun_rx) = tokio::sync::watch::channel(None);
     let (subnets_tx, subnets_rx) = tokio::sync::watch::channel(Default::default());
+    let net_protocol = net::forward::NetProtocol::default();
     let node = Node {
         registry: node_registry.clone(),
         state,
@@ -229,6 +230,8 @@ async fn run_until_on(
         net_host,
         tun: tun_rx,
         net_paths: Arc::default(),
+        net_relay: Arc::default(),
+        forwarder: net_protocol.forwarder.clone(),
     };
     tokio::spawn(health::run(
         node.topics.clone(),
@@ -279,7 +282,6 @@ async fn run_until_on(
         registry_key.clone(),
     ));
 
-    let net_protocol = net::forward::NetProtocol::default();
     let router = Router::builder(endpoint.clone())
         .accept(
             join::ALPN,
@@ -355,6 +357,7 @@ async fn run_until_on(
     tokio::spawn(reconciler::run(node.clone()));
     tokio::spawn(net::keep_firewall(node.clone()));
     tokio::spawn(net::wireguard::keep_wireguard(node.clone(), wg_private));
+    tokio::spawn(net::path::watch_relays(node.clone()));
 
     tracing::info!(
         nodes = ?node_registry.list_nodes().await?,

@@ -1,6 +1,6 @@
 use clap::Args;
 use orchester_config::AppConfig;
-use types::{Liveness, NodeRegistryEntry, NodeState, NodeStatusEntry};
+use types::{Liveness, NodeRegistryEntry, NodeState, NodeStatusEntry, PeerPath};
 
 use crate::iroh_client;
 use crate::known_nodes;
@@ -45,7 +45,12 @@ pub async fn handle(args: &NodesArgs, config: &AppConfig) -> anyhow::Result<()> 
 /// know `NodeStatus` yet, the members alone.
 async fn table_of(node: &impl NodeApi) -> anyhow::Result<String> {
     match node.node_status().await {
-        Ok(nodes) => Ok(render_status(&nodes)),
+        // A node without a network, or one that does not know `NetPaths`
+        // yet, gets no NET column.
+        Ok(nodes) => Ok(match node.net_paths().await {
+            Ok(paths) if !paths.0.is_empty() => render_with_paths(&nodes, &paths),
+            _ => render_status(&nodes),
+        }),
         Err(status_error) => match node.nodes().await {
             Ok(nodes) => Ok(render(&nodes)),
             Err(_) => Err(status_error),
@@ -109,7 +114,36 @@ fn render_status(nodes: &[NodeStatusEntry]) -> String {
     render_rows(nodes)
 }
 
+/// [`render_status`] with a NET column last (D6.7): the path the asked
+/// node's overlay traffic takes to each node.
+fn render_with_paths(nodes: &[NodeStatusEntry], paths: &types::NetPaths) -> String {
+    let (paths, relayed) = paths;
+    let net = |id: &[u8; 32]| -> String {
+        match paths
+            .iter()
+            .find(|(peer, _)| peer == id)
+            .map(|(_, path)| path)
+        {
+            None => "-".to_owned(),
+            Some(PeerPath::WireGuard) => "wireguard".to_owned(),
+            Some(PeerPath::Iroh) => match relayed.iter().find(|(peer, _)| peer == id) {
+                None => "iroh".to_owned(),
+                Some((_, false)) => "iroh (relay)".to_owned(),
+                Some((_, true)) => "iroh (relay)!".to_owned(),
+            },
+        }
+    };
+    render_rows_with(nodes, Some(&net))
+}
+
 fn render_rows(nodes: &[impl NodeRow]) -> String {
+    render_rows_with(nodes, None)
+}
+
+/// The NET column's text for a node id.
+type NetOf<'a> = &'a dyn Fn(&[u8; 32]) -> String;
+
+fn render_rows_with(nodes: &[impl NodeRow], net: Option<NetOf<'_>>) -> String {
     let list = |items: Vec<String>| {
         if items.is_empty() {
             "-".to_owned()
@@ -117,10 +151,11 @@ fn render_rows(nodes: &[impl NodeRow]) -> String {
             items.join(",")
         }
     };
-    let mut rows: Vec<(String, String, String, String, String)> = nodes
+    let mut rows: Vec<(String, String, String, String, String, String)> = nodes
         .iter()
         .map(|node| {
             let entry = node.entry();
+            let path = net.map(|net| net(&entry.node_id)).unwrap_or_default();
             let id = iroh::PublicKey::from_bytes(&entry.node_id)
                 .map_or_else(|_| "(invalid node id)".to_owned(), |id| id.to_string());
             let addrs = entry.addrs.iter().map(ToString::to_string).collect();
@@ -130,19 +165,37 @@ fn render_rows(nodes: &[impl NodeRow]) -> String {
                 node.status(),
                 list(addrs),
                 list(entry.capabilities.clone()),
+                path,
             )
         })
         .collect();
     rows.sort();
 
     let mut table = format!(
-        "{:<64}  {:<16}  {:<7}  {:<30}  CAPABILITIES\n",
+        "{:<64}  {:<16}  {:<7}  {:<30}  CAPABILITIES",
         "NODE ID", "NAME", "STATUS", "ADDRESSES"
     );
-    for (id, name, status, addrs, capabilities) in rows {
-        table.push_str(&format!(
-            "{id:<64}  {name:<16}  {status:<7}  {addrs:<30}  {capabilities}\n"
-        ));
+    // NET starts after the longest capabilities.
+    let width = rows
+        .iter()
+        .map(|row| row.4.len())
+        .chain([14])
+        .max()
+        .unwrap_or(14);
+    if net.is_some() {
+        table.push_str(&format!("{:<1$}NET", "", width + 2 - "CAPABILITIES".len()));
+    }
+    table.push('\n');
+    for (id, name, status, addrs, capabilities, path) in rows {
+        let line = if net.is_some() {
+            format!(
+                "{id:<64}  {name:<16}  {status:<7}  {addrs:<30}  {capabilities:<width$}  {path}"
+            )
+        } else {
+            format!("{id:<64}  {name:<16}  {status:<7}  {addrs:<30}  {capabilities}")
+        };
+        table.push_str(line.trim_end());
+        table.push('\n');
     }
     table
 }
@@ -233,5 +286,41 @@ mod tests {
 
         assert!(table.contains("  alive, draining  "), "{table}");
         assert!(table.contains("  alive, cordoned  "), "{table}");
+    }
+
+    #[test]
+    fn the_net_column_shows_the_path_to_each_peer() {
+        let status = |seed: u8| NodeStatusEntry {
+            entry: entry(seed, &["containerd"], &["10.0.0.1:11204"]),
+            name: Some(format!("node{seed}")),
+            liveness: Liveness::Alive,
+            state: NodeState::Active,
+        };
+        let id = |seed: u8| *iroh::SecretKey::from_bytes(&[seed; 32]).public().as_bytes();
+        let paths = (
+            vec![
+                (id(2), PeerPath::WireGuard),
+                (id(3), PeerPath::Iroh),
+                (id(4), PeerPath::Iroh),
+                (id(5), PeerPath::Iroh),
+            ],
+            vec![(id(4), false), (id(5), true)],
+        );
+
+        let table = render_with_paths(&(1..=5).map(status).collect::<Vec<_>>(), &paths);
+        let lines: Vec<&str> = table.lines().collect();
+
+        let header = lines[0];
+        assert!(header.ends_with("CAPABILITIES    NET"), "{header}");
+        let net = |seed: u8| {
+            let id = iroh::PublicKey::from_bytes(&id(seed)).unwrap().to_string();
+            let line = lines.iter().find(|line| line.starts_with(&id)).unwrap();
+            line[header.find("NET").unwrap()..].trim().to_owned()
+        };
+        assert_eq!(net(1), "-", "the asked node itself");
+        assert_eq!(net(2), "wireguard");
+        assert_eq!(net(3), "iroh");
+        assert_eq!(net(4), "iroh (relay)");
+        assert_eq!(net(5), "iroh (relay)!");
     }
 }

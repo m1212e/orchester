@@ -211,7 +211,8 @@ pub fn access(request: &ControlRequest) -> Access {
         | ControlRequest::RootSequence
         | ControlRequest::NodeStatus
         | ControlRequest::Containers { .. }
-        | ControlRequest::Pin { .. } => Access::AnySession,
+        | ControlRequest::Pin { .. }
+        | ControlRequest::NetPaths => Access::AnySession,
         // Container output can hold secrets.
         ControlRequest::Logs { container, .. } => Access::Right {
             right: "deploy",

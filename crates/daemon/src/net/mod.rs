@@ -4,6 +4,7 @@
 pub(crate) mod forward;
 pub(crate) mod host;
 pub(crate) mod isolation;
+pub(crate) mod path;
 pub(crate) mod subnets;
 pub(crate) mod wireguard;
 

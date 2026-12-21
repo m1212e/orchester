@@ -275,3 +275,73 @@ fn two_nodes_on_one_network_use_wireguard() {
         reaches(&cluster, &on_node1, &on_node2.address)
     });
 }
+
+/// The NET column of `nodes --local` on machine `n` for the node `peer`.
+fn net_path(cluster: &Cluster, n: usize, peer: &str) -> String {
+    let listed = cluster.node(n, &["nodes", "--local"]);
+    let Some(header) = listed.stdout.lines().next() else {
+        return String::new();
+    };
+    let Some(column) = header.find("NET") else {
+        return String::new();
+    };
+    listed
+        .stdout
+        .lines()
+        .find(|line| line.starts_with(peer))
+        .and_then(|line| line.get(column..))
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn blocked_udp_falls_back_to_iroh() {
+    let block = ["-p", "udp", "--dport", "51820", "-j", "DROP"];
+    let iptables = |action: &'static str| {
+        let mut command = vec!["iptables", action, "INPUT"];
+        command.extend(block);
+        command
+    };
+    let cluster = Cluster::start("net-blocked-udp", 2);
+    // Before any handshake could happen.
+    cluster
+        .exec("node2", &iptables("-A"), None)
+        .expect_success();
+    cluster.init();
+    cluster.join(2);
+    let compose = format!("let web = container(#{{ image: \"{IMAGE}\", replicas: 2 }});\n");
+    cluster
+        .exec(
+            "admin",
+            &[
+                "sh",
+                "-c",
+                "mkdir -p /tmp/my-app && cat > /tmp/my-app/compose.rhai",
+            ],
+            Some(&compose),
+        )
+        .expect_success();
+    cluster.admin(&["deploy", "/tmp/my-app"]).expect_success();
+    let (on_node1, on_node2) = web_on_two_nodes(&cluster);
+    let node2 = cluster.node_id(2);
+
+    eventually("the containers reach each other without WireGuard", || {
+        reaches(&cluster, &on_node1, &on_node2.address)
+    });
+    eventually("nodes shows iroh for the pair", || {
+        net_path(&cluster, 1, &node2) == "iroh"
+    });
+    assert_eq!(route_device(&cluster, 1, &on_node2.address), "orch0");
+
+    cluster
+        .exec("node2", &iptables("-D"), None)
+        .expect_success();
+    eventually_within(PATIENCE, "the pair moves to wireguard", || {
+        net_path(&cluster, 1, &node2) == "wireguard"
+    });
+    eventually("the containers still reach each other", || {
+        reaches(&cluster, &on_node1, &on_node2.address)
+    });
+}

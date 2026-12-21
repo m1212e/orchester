@@ -136,6 +136,16 @@ struct Inner {
     subnets: watch::Receiver<BTreeMap<PublicKey, [u8; 3]>>,
     peers: Mutex<HashMap<PublicKey, mpsc::Sender<Bytes>>>,
     dropped: Dropped,
+    /// Per peer: bytes sent and received, and the connection to it
+    /// (D6.7's relay warning asks it which path it takes).
+    traffic: Mutex<HashMap<PublicKey, Traffic>>,
+}
+
+/// What the forwarder knows about the traffic to one peer.
+#[derive(Default)]
+struct Traffic {
+    bytes: u64,
+    connection: Option<Connection>,
 }
 
 impl std::fmt::Debug for Forwarder {
@@ -161,6 +171,7 @@ impl Forwarder {
                 subnets,
                 peers: Mutex::new(HashMap::new()),
                 dropped: Dropped::default(),
+                traffic: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -168,6 +179,25 @@ impl Forwarder {
     #[cfg(test)]
     pub(crate) fn dropped(&self) -> &Dropped {
         &self.inner.dropped
+    }
+
+    /// Per peer: the bytes sent and received so far, and whether its
+    /// connection goes through a relay now.
+    pub(crate) fn traffic(&self) -> Vec<(PublicKey, u64, bool)> {
+        let traffic = self.inner.traffic.lock().expect("traffic lock");
+        traffic
+            .iter()
+            .map(|(peer, traffic)| {
+                let relayed = traffic.connection.as_ref().is_some_and(|connection| {
+                    connection.close_reason().is_none()
+                        && connection
+                            .paths()
+                            .iter()
+                            .any(|path| path.is_selected() && path.is_relay())
+                });
+                (*peer, traffic.bytes, relayed)
+            })
+            .collect()
     }
 
     /// Reads packets from the device and sends each to its node, until
@@ -235,12 +265,36 @@ impl Forwarder {
     /// Writes the packets a peer sends on `connection` to the device.
     async fn serve(&self, connection: Connection) {
         let from = connection.remote_id();
+        self.inner.connected(from, &connection, false);
         while let Ok(datagram) = connection.read_datagram().await {
+            self.inner.count(from, datagram.len());
             if let Some(packet) = self.accept(from, &datagram)
                 && let Err(e) = self.inner.device.write(packet).await
             {
                 tracing::debug!(error = %e, "could not write a packet to the overlay device");
             }
+        }
+    }
+}
+
+impl Inner {
+    /// Adds `bytes` to the traffic of `peer`.
+    fn count(&self, peer: PublicKey, bytes: usize) {
+        let mut traffic = self.traffic.lock().expect("traffic lock");
+        traffic.entry(peer).or_default().bytes += bytes as u64;
+    }
+
+    /// Remembers a connection to `peer`: the one this node made always,
+    /// one the peer made while there is no open one.
+    fn connected(&self, peer: PublicKey, connection: &Connection, outgoing: bool) {
+        let mut traffic = self.traffic.lock().expect("traffic lock");
+        let known = &mut traffic.entry(peer).or_default().connection;
+        if outgoing
+            || known
+                .as_ref()
+                .is_none_or(|known| known.close_reason().is_some())
+        {
+            *known = Some(connection.clone());
         }
     }
 }
@@ -263,6 +317,7 @@ async fn send_to_peer(inner: Arc<Inner>, peer: PublicKey, mut queue: mpsc::Recei
             match tokio::time::timeout(CONNECT_TIMEOUT, inner.endpoint.connect(peer, ALPN)).await {
                 Ok(Ok(made)) => {
                     failed_at = None;
+                    inner.connected(peer, &made, true);
                     connection = Some(made);
                 }
                 Ok(Err(e)) => {
@@ -286,9 +341,13 @@ async fn send_to_peer(inner: Arc<Inner>, peer: PublicKey, mut queue: mpsc::Recei
             inner.dropped.too_large.fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        if let Err(e) = open.send_datagram(datagram) {
-            tracing::debug!(%peer, error = %e, "could not send a datagram");
-            inner.dropped.unreachable.fetch_add(1, Ordering::Relaxed);
+        let len = datagram.len();
+        match open.send_datagram(datagram) {
+            Ok(()) => inner.count(peer, len),
+            Err(e) => {
+                tracing::debug!(%peer, error = %e, "could not send a datagram");
+                inner.dropped.unreachable.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }

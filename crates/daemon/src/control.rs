@@ -85,9 +85,40 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
         replica: u32,
         lines: u32,
     ) -> impl Future<Output = anyhow::Result<Vec<String>>> + Send;
+    /// The path this node's overlay traffic takes to each peer (D6.7).
+    fn net_paths(&self) -> anyhow::Result<types::NetPaths>;
 }
 
 impl Cluster for Node {
+    fn net_paths(&self) -> anyhow::Result<types::NetPaths> {
+        let own = self.registry.own_id()?;
+        let paths = if self.tun.borrow().is_some() {
+            let chosen = self.net_paths.lock().expect("paths lock").clone();
+            self.subnets
+                .borrow()
+                .keys()
+                .filter(|id| **id != own)
+                .map(|id| {
+                    (
+                        *id.as_bytes(),
+                        chosen.get(id).copied().unwrap_or(types::PeerPath::Iroh),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let relayed = self
+            .net_relay
+            .lock()
+            .expect("relay lock")
+            .iter()
+            .filter(|(_, state)| state.relayed)
+            .map(|(id, state)| (*id.as_bytes(), state.warning))
+            .collect();
+        Ok((paths, relayed))
+    }
+
     fn verify_removal(&self, removal: &AnyRemoval) -> anyhow::Result<PublicKey> {
         self.registry.verify_new_removal(removal)
     }
@@ -496,6 +527,12 @@ pub(crate) async fn respond(
                 message: e.to_string(),
             },
         },
+        ControlRequest::NetPaths => match cluster.net_paths() {
+            Ok((paths, relayed)) => ControlResponse::NetPaths { paths, relayed },
+            Err(e) => ControlResponse::Error {
+                message: e.to_string(),
+            },
+        },
     }
 }
 
@@ -616,6 +653,15 @@ pub async fn containers(
 ) -> anyhow::Result<Vec<ContainerEntry>> {
     match request(path, &ControlRequest::Containers { space }).await? {
         ControlResponse::Containers { containers } => Ok(containers),
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` which path its overlay traffic
+/// takes to each peer (D6.7).
+pub async fn net_paths(path: &Path) -> anyhow::Result<types::NetPaths> {
+    match request(path, &ControlRequest::NetPaths).await? {
+        ControlResponse::NetPaths { paths, relayed } => Ok((paths, relayed)),
         response => unexpected(response),
     }
 }
@@ -882,6 +928,10 @@ pub(crate) mod tests {
             _lines: u32,
         ) -> anyhow::Result<Vec<String>> {
             anyhow::bail!("not in this test")
+        }
+
+        fn net_paths(&self) -> anyhow::Result<types::NetPaths> {
+            Ok((Vec::new(), Vec::new()))
         }
     }
 

@@ -36,6 +36,11 @@ pub enum PeerPath {
     Iroh,
 }
 
+/// What a node reports about its overlay paths (D6.7): the path to each
+/// peer, and the peers reached through a relay with whether the relay
+/// warning holds.
+pub type NetPaths = (Vec<([u8; 32], PeerPath)>, Vec<([u8; 32], bool)>);
+
 /// A request from the CLI to the daemon on the same machine, sent over the
 /// daemon's control socket.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -83,6 +88,9 @@ pub enum ControlRequest {
         replica: u32,
         lines: u32,
     },
+    /// Asks which path this node's overlay traffic takes to each peer
+    /// (D6.7).
+    NetPaths,
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -143,6 +151,13 @@ pub enum ControlResponse {
     },
     Logs {
         lines: Vec<String>,
+    },
+    /// `paths`: the path to each peer that owns a subnet while this node
+    /// has a network; `relayed`: the peers whose iroh connection goes
+    /// through a relay now, and whether the relay warning holds (D6.7).
+    NetPaths {
+        paths: Vec<([u8; 32], PeerPath)>,
+        relayed: Vec<([u8; 32], bool)>,
     },
 }
 

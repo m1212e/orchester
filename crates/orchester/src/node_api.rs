@@ -34,6 +34,8 @@ pub(crate) trait NodeApi {
         replica: u32,
         lines: u32,
     ) -> anyhow::Result<Vec<String>>;
+    /// The path the node's overlay traffic takes to each peer (D6.7).
+    async fn net_paths(&self) -> anyhow::Result<types::NetPaths>;
 }
 
 /// The daemon on this machine, through its control socket.
@@ -83,6 +85,10 @@ impl NodeApi for ControlSocket {
         lines: u32,
     ) -> anyhow::Result<Vec<String>> {
         control::logs(&self.0, container, replica, lines).await
+    }
+
+    async fn net_paths(&self) -> anyhow::Result<types::NetPaths> {
+        control::net_paths(&self.0).await
     }
 }
 
@@ -185,6 +191,13 @@ impl NodeApi for IrohClient {
         };
         match self.request(&request).await? {
             ControlResponse::Logs { lines } => Ok(lines),
+            response => unexpected(response),
+        }
+    }
+
+    async fn net_paths(&self) -> anyhow::Result<types::NetPaths> {
+        match self.request(&ControlRequest::NetPaths).await? {
+            ControlResponse::NetPaths { paths, relayed } => Ok((paths, relayed)),
             response => unexpected(response),
         }
     }

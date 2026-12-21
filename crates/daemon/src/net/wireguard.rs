@@ -1,7 +1,7 @@
 //! The direct path (D6.6, Q12): this node's side of `orchwg0`. It keeps
 //! the helper's WireGuard configuration in step with the members' `net/`
 //! and `nodes/` reports, and routes each peer's /24 over WireGuard once a
-//! handshake proved the path.
+//! handshake proved the path (D6.7, `path::choose`).
 
 use super::host::{NetHost, WgPeerStatus};
 use helper::protocol::{PeerPath, WgPeer};
@@ -87,21 +87,7 @@ struct PeerState {
     subnet: [u8; 3],
 }
 
-/// The path a peer's subnet takes now: WireGuard while its handshake is
-/// fresh, else iroh.
-fn choose(
-    _previous: PeerPath,
-    last_handshake: Option<u64>,
-    _configured_at: u64,
-    now: u64,
-) -> PeerPath {
-    match last_handshake {
-        Some(at) if now.saturating_sub(at) < STALE_SECS => PeerPath::WireGuard,
-        _ => PeerPath::Iroh,
-    }
-}
-
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
@@ -109,7 +95,7 @@ fn now_secs() -> u64 {
 
 /// Keeps `orchwg0` configured with the members as peers once `orch0` is
 /// up (D6.6), and every 5 s routes each peer's subnet over the path its
-/// handshakes call for. Without WireGuard on this host every peer
+/// handshakes call for (D6.7). Without WireGuard on this host every peer
 /// stays on the iroh path.
 pub(crate) async fn keep_wireguard(node: crate::node::Node, private_key: [u8; 32]) {
     use n0_future::StreamExt;
@@ -245,7 +231,7 @@ async fn round(
             .iter()
             .find(|(key, ..)| *key == candidate.public_key)
             .and_then(|(_, handshake, ..)| *handshake);
-        let path = choose(state.path, handshake, state.configured_at, now);
+        let path = super::path::choose(state.path, handshake, state.configured_at, now);
         if path != state.path {
             host.set_peer_route(candidate.subnet, path).await?;
             tracing::info!(

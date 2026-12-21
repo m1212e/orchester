@@ -33,6 +33,10 @@ pub(crate) struct Node {
     pub(crate) tun: tokio::sync::watch::Receiver<Option<std::net::Ipv4Addr>>,
     /// The path each peer's subnet is routed over (D6.6).
     pub(crate) net_paths: crate::net::wireguard::NetPaths,
+    /// Which peers the iroh path reaches through a relay (D6.7).
+    pub(crate) net_relay: crate::net::path::RelayStates,
+    /// The iroh path, once it runs (D6.3).
+    pub(crate) forwarder: Arc<std::sync::OnceLock<crate::net::forward::Forwarder>>,
 }
 
 impl std::fmt::Debug for Node {

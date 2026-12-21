@@ -235,3 +235,9 @@ Format:
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Note: this session's host has no WireGuard in its kernel, so `two_nodes_on_one_network_use_wireguard` could only be seen failing (gracefully) here; CI has to prove it.
 - Answer: (Felix)
+
+## Q57 — D6.7 — What `NetPaths` carries, and where `nodes` shows NET
+- Context: D6.7 asks for `ControlResponse::NetPaths { paths: Vec<([u8; 32], PeerPath)> }`, but `PeerPath` is `WireGuard` or `Iroh` and the `NET` column must also show `iroh (relay)` and the warning's trailing `!`. It does not say where the column goes; `nodes::tests::render_shows_name_and_status` fixes the header of a node without network information.
+- Options: (a) `NetPaths { paths, relayed: Vec<([u8; 32], bool /* warning */)> }`: the spec's field plus the peers whose iroh connection's selected path is a relay; NET is the last column, shown only when the asked node reports paths (it has `orch0`), so tables without a network are unchanged; the forwarder counts each peer's bytes sent and received and samples them every 5 s, keeping relayed samples of 24 h; (b) append `IrohRelay`/`IrohRelayWarning` to `PeerPath` (which `SetPeerRoute` also takes), or a separate request. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)
