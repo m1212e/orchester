@@ -198,7 +198,7 @@ fn is_ed25519(key: &PublicKey) -> bool {
 }
 
 /// The root key must be Ed25519 (`ssh-ed25519` or `sk-ssh-ed25519`).
-fn ensure_ed25519(key: PublicKey) -> anyhow::Result<PublicKey> {
+pub(crate) fn ensure_ed25519(key: PublicKey) -> anyhow::Result<PublicKey> {
     if !is_ed25519(&key) {
         anyhow::bail!(
             "Only Ed25519 keys (ssh-ed25519 or sk-ssh-ed25519) can be the root key, but this is a {} key. Create one with `ssh-keygen -t ed25519`.",

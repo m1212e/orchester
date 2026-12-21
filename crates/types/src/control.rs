@@ -41,6 +41,11 @@ pub enum ControlRequest {
     /// Stores a root key rotation (a postcard `RootRotation`) and follows it
     /// (D4.6).
     RotateRoot { rotation: Vec<u8> },
+    /// Asks for the applied operations signed by the current root key
+    /// (D4.7), answered with `KeptOperations`.
+    RootSignedOperations,
+    /// Asks for the sequence of the last root rotation followed (D4.7).
+    RootSequence,
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -83,5 +88,8 @@ pub enum ControlResponse {
     },
     RootRotated {
         sequence: u64,
+    },
+    RootSequence {
+        last: u64,
     },
 }

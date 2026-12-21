@@ -68,6 +68,18 @@ impl RootRotation {
     pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
         postcard::from_bytes(bytes).context("Not a valid root rotation")
     }
+
+    /// The rotation as one line of text, to pass it over SSH.
+    pub fn encode(&self) -> anyhow::Result<String> {
+        Ok(data_encoding::BASE64URL_NOPAD.encode(&self.to_bytes()?))
+    }
+
+    pub fn decode(text: &str) -> anyhow::Result<Self> {
+        let bytes = data_encoding::BASE64URL_NOPAD
+            .decode(text.trim().as_bytes())
+            .context("Not a valid root rotation")?;
+        Self::from_bytes(&bytes)
+    }
 }
 
 impl RootRotationClaims {

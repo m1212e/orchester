@@ -18,6 +18,7 @@ mod pin;
 mod redeploy;
 mod remote;
 mod root_key;
+mod root_key_cmd;
 mod secrets;
 mod status;
 mod token;
@@ -42,6 +43,7 @@ use crate::nodes::NodesArgs;
 use crate::op::OpCommand;
 use crate::pin::PinCommand;
 use crate::redeploy::RedeployArgs;
+use crate::root_key_cmd::RootKeyCommand;
 use crate::secrets::SecretsCommand;
 use crate::token::TokenCommand;
 use crate::undeploy::UndeployArgs;
@@ -242,6 +244,11 @@ enum Commands {
         #[command(subcommand)]
         command: KeysCommand,
     },
+    /// manage the cluster's root key.
+    RootKey {
+        #[command(subcommand)]
+        command: RootKeyCommand,
+    },
     /// manage the cluster as a whole.
     Cluster {
         #[command(subcommand)]
@@ -302,6 +309,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Pin { command } => pin::handle(command)?,
         Commands::Secrets { command } => secrets::handle(command)?,
         Commands::Keys { command } => keys::handle(command, &config).await?,
+        Commands::RootKey { command } => root_key_cmd::handle(command, &config).await?,
         Commands::Cluster { command } => cluster::handle(command)?,
         Commands::Op { command } => op::handle(command, &config).await?,
     }

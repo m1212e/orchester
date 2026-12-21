@@ -60,7 +60,12 @@ pub fn read_token(path: &Path) -> anyhow::Result<Vec<u8>> {
 /// leaves the agent.
 pub fn sign<C: Claims>(args: &RootKeyArgs, claims: &C) -> anyhow::Result<Signed<C>> {
     let key = init::root_key_from_agent(args.pubkey.as_deref())?;
-    let signature = sshsig(&key, C::NAMESPACE, &claims.to_bytes()?)?;
+    sign_as(&key, claims)
+}
+
+/// Signs claims with `key`, held in the SSH agent.
+pub fn sign_as<C: Claims>(key: &PublicKey, claims: &C) -> anyhow::Result<Signed<C>> {
+    let signature = sshsig(key, C::NAMESPACE, &claims.to_bytes()?)?;
     Signed::new(claims, &signature)
 }
 

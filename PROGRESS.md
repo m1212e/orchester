@@ -222,3 +222,13 @@ delete earlier entries. Format:
 - Verified: `scripts/done-when D4.6` passes.
 - Ruling: the retired-key check runs before the authorizer, the revocation check after it — the hash is needed for the keep list, and a kept operation must still be authorized — none.
 - Ruling: `remove` (recording a removal) accepts a removal of any root key of the chain, while `verify_removal`, which the control socket's `RemoveNode` runs first, accepts only the current key — "removals count if signed by the current key or any retired key", but D4.7 expects a new removal by the old key to fail — none.
+
+## 2026-12-21 15:05 UTC — D4.7 — done
+- New `orchester root-key rotate --new-pubkey <file> [--via|--local] [--pubkey]` (`root_key_cmd.rs`): both keys must be in the agent; reads the members (`nodes`), the operations to keep and the last sequence from one node, signs the claims with the old and the new key (`root_key::sign_as`) and stores them on that node (`--local`: control socket; SSH: hidden `orchester root-key store --local --rotation-file -`). Output `The root key is now {fingerprint}. Reissue delegation tokens with keys add.`
+- `ControlRequest::RootSignedOperations` (answered with `KeptOperations`) and `ControlRequest::RootSequence` / `ControlResponse::RootSequence { last }` appended; `ClusterState::root_signed_operations` (applied, tokenless, signed by the current root key). Hidden `orchester op root --local` prints `sequence <n>` and the hashes for SSH. `RootRotation::encode`/`decode`.
+- The control socket's `RemoveNode` error now carries its causes (`{e:#}`), so the CLI shows "The node removal is not valid: It was not signed by the cluster's root key".
+- Tests: e2e `after_root_rotation_only_the_new_key_signs` (new `crates/e2e/tests/rotation.rs`), red first with `--red --e2e` (rotate stubbed), plus `root_key_cmd::tests::members_are_read_from_the_nodes_table` and `op::tests::root_states_round_trip`.
+- Verified: `just check` and the full `just e2e` (24 passed).
+- Ruling: `root-key rotate` takes the root-only `--pubkey` (`RootPubkeyArgs`), not `RootKeyArgs` with `--token`; without `--pubkey` the old key is the one agent key that is not the new one — only the root key rotates (§7), and the agent holds both keys — none.
+- Ruling: hidden `orchester op root --local` for the SSH reads — the spec names the control requests but no SSH plumbing for them — none.
+- Ruling: `RemoveNode` errors are sent with their causes — the spec's e2e text "not signed by the cluster's root key" is the cause of "The node removal is not valid", which an existing e2e test also expects — longer error messages.

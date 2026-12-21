@@ -334,6 +334,24 @@ impl ClusterState {
         self.inner.snapshot.subscribe()
     }
 
+    /// The applied operations the current root key signed without a token:
+    /// what a root rotation keeps (D4.7).
+    pub(crate) fn root_signed_operations(&self) -> Vec<OpHash> {
+        let snapshot = self.snapshot();
+        let root = self.inner.registry.root_key();
+        let ops = self.inner.ops.lock().expect("ops lock is not poisoned");
+        ops.iter()
+            .filter(|(hash, _)| snapshot.outcomes.get(hash) == Some(&Outcome::Applied))
+            .filter(|(_, op)| {
+                op.token.is_empty()
+                    && op
+                        .signer()
+                        .is_ok_and(|signer| signer.key_data() == root.key_data())
+            })
+            .map(|(hash, _)| *hash)
+            .collect()
+    }
+
     /// What the fold trusts: the registry's current root key and the
     /// retired ones with their keep lists (D4.6).
     fn authority(&self) -> Authority {

@@ -33,6 +33,12 @@ pub enum OpCommand {
         #[arg(value_parser = parse_object, help = "The object, e.g. deployment:my-app")]
         object: ObjectKey,
     },
+    /// print what a root rotation needs: `sequence <last>`, then the applied
+    /// operations the root key signed, one hash per line.
+    Root {
+        #[arg(long, required = true, help = "Ask the daemon on this machine")]
+        local: bool,
+    },
     /// print what a revocation of a key names: `revocation <hex id>`, then
     /// the applied operations signed with its token, one hash per line.
     Revocation {
@@ -57,12 +63,51 @@ pub async fn handle(command: &OpCommand, config: &AppConfig) -> anyhow::Result<(
             let (seq, live) = control::object_version(&socket, object.clone()).await?;
             println!("{}", format_version(seq, live));
         }
+        OpCommand::Root { .. } => {
+            let root = RootState {
+                sequence: control::root_sequence(&socket).await?,
+                keep: control::root_signed_operations(&socket).await?,
+            };
+            print!("{}", root.format());
+        }
         OpCommand::Revocation { name, .. } => {
             let revocation = Revocation::local(&socket, name).await?;
             print!("{}", revocation.format());
         }
     }
     Ok(())
+}
+
+/// What `root-key rotate` needs from a node: the sequence of the last
+/// rotation and the operations of the root key that stay valid.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RootState {
+    pub(crate) sequence: u64,
+    pub(crate) keep: Vec<OpHash>,
+}
+
+impl RootState {
+    pub(crate) fn format(&self) -> String {
+        let mut text = format!("sequence {}\n", self.sequence);
+        for hash in &self.keep {
+            text.push_str(&format!("{hash}\n"));
+        }
+        text
+    }
+
+    pub(crate) fn parse(text: &str) -> anyhow::Result<Self> {
+        let mut lines = text.lines();
+        let first = lines.next().unwrap_or_default();
+        let sequence = first
+            .strip_prefix("sequence ")
+            .and_then(|n| n.trim().parse().ok())
+            .with_context(|| format!("Not a root state: `{first}`"))?;
+        let keep = lines
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| line.trim().parse())
+            .collect::<anyhow::Result<Vec<OpHash>>>()?;
+        Ok(Self { sequence, keep })
+    }
 }
 
 /// What `keys revoke` needs from a node: the key's revocation id, whether it
@@ -240,6 +285,16 @@ mod tests {
         }
         assert!(parse_status("applied twice").is_err());
         assert!(parse_status("conflict nothex").is_err());
+    }
+
+    #[test]
+    fn root_states_round_trip() {
+        let root = RootState {
+            sequence: 3,
+            keep: vec![OpHash([4; 32])],
+        };
+        assert_eq!(RootState::parse(&root.format()).unwrap(), root);
+        assert!(RootState::parse("revocation 00 live\n").is_err());
     }
 
     #[test]

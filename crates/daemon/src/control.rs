@@ -61,6 +61,10 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
         &self,
         rotation: &RootRotation,
     ) -> impl Future<Output = anyhow::Result<u64>> + Send;
+    /// The applied operations the current root key signed without a token.
+    fn root_signed_operations(&self) -> Vec<OpHash>;
+    /// The sequence of the last root rotation followed; 0 without one.
+    fn root_sequence(&self) -> u64;
 }
 
 impl Cluster for Node {
@@ -151,6 +155,14 @@ impl Cluster for Node {
         let sequence = self.registry.add_rotation(rotation).await?;
         self.state.refold();
         Ok(sequence)
+    }
+
+    fn root_signed_operations(&self) -> Vec<OpHash> {
+        self.state.root_signed_operations()
+    }
+
+    fn root_sequence(&self) -> u64 {
+        self.registry.root_chain().sequence
     }
 }
 
@@ -243,8 +255,10 @@ async fn serve(
                 Ok(node_id) => ControlResponse::NodeRemoved {
                     node_id: *node_id.as_bytes(),
                 },
+                // With its causes: "… not valid: It was not signed by the
+                // cluster's root key".
                 Err(e) => ControlResponse::Error {
-                    message: e.to_string(),
+                    message: format!("{e:#}"),
                 },
             }
         }
@@ -299,6 +313,16 @@ async fn serve(
                 },
             }
         }
+        ControlRequest::RootSignedOperations => ControlResponse::KeptOperations {
+            hashes: cluster
+                .root_signed_operations()
+                .into_iter()
+                .map(|hash| hash.0)
+                .collect(),
+        },
+        ControlRequest::RootSequence => ControlResponse::RootSequence {
+            last: cluster.root_sequence(),
+        },
     };
 
     stream.write_all(&postcard::to_stdvec(&response)?).await?;
@@ -436,6 +460,24 @@ pub async fn rotate_root(path: &Path, rotation: &RootRotation) -> anyhow::Result
     }
 }
 
+/// Asks the daemon listening on `path` for the applied operations the
+/// current root key signed.
+pub async fn root_signed_operations(path: &Path) -> anyhow::Result<Vec<OpHash>> {
+    match request(path, &ControlRequest::RootSignedOperations).await? {
+        ControlResponse::KeptOperations { hashes } => Ok(hashes.into_iter().map(OpHash).collect()),
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` for the sequence of the last root
+/// rotation it follows.
+pub async fn root_sequence(path: &Path) -> anyhow::Result<u64> {
+    match request(path, &ControlRequest::RootSequence).await? {
+        ControlResponse::RootSequence { last } => Ok(last),
+        response => unexpected(response),
+    }
+}
+
 fn unexpected<T>(response: ControlResponse) -> anyhow::Result<T> {
     match response {
         ControlResponse::Error { message } => Err(anyhow::anyhow!(message)),
@@ -561,6 +603,14 @@ mod tests {
             _rotation: &crate::rotation::RootRotation,
         ) -> anyhow::Result<u64> {
             anyhow::bail!("not in this test")
+        }
+
+        fn root_signed_operations(&self) -> Vec<OpHash> {
+            Vec::new()
+        }
+
+        fn root_sequence(&self) -> u64 {
+            0
         }
     }
 

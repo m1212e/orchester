@@ -159,6 +159,22 @@ impl Remote {
         op::parse_version(&self.run(&command, None)?)
     }
 
+    /// Asks the remote node what a root rotation needs.
+    pub fn root_state(&self) -> anyhow::Result<op::RootState> {
+        op::RootState::parse(&self.run(&format!("{} op root --local", self.bin), None)?)
+    }
+
+    /// Hands an encoded root rotation to the remote node and returns its
+    /// sequence.
+    pub fn store_rotation(&self, encoded: &str) -> anyhow::Result<u64> {
+        let command = format!("{} root-key store --local --rotation-file -", self.bin);
+        let output = self.run(&command, Some(encoded))?;
+        output
+            .trim()
+            .parse()
+            .with_context(|| format!("Unexpected answer: `{}`", output.trim()))
+    }
+
     /// Asks the remote node what a revocation of the key `name` names.
     pub fn revocation(&self, name: &str) -> anyhow::Result<op::Revocation> {
         let command = format!("{} op revocation --local '{name}'", self.bin);
