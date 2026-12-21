@@ -817,6 +817,14 @@ impl NodeRegistry {
             .or(self.events_under(NODES_PREFIX).await?))
     }
 
+    /// Fires whenever a container report (`status/`) arrives or is written
+    /// here (D6.5).
+    pub(crate) async fn status_report_events(
+        &self,
+    ) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
+        self.events_under(STATUS_PREFIX).await
+    }
+
     /// Every entry under `prefix` whose content is here, by every author:
     /// `(author, key, content)`. Node-written values (Part III) check the
     /// author themselves.

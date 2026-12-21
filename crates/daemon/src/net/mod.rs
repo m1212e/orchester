@@ -3,6 +3,7 @@
 
 pub(crate) mod forward;
 pub(crate) mod host;
+pub(crate) mod isolation;
 pub(crate) mod subnets;
 
 use std::net::Ipv4Addr;
@@ -16,15 +17,20 @@ pub(crate) fn node_address(subnet: [u8; 3]) -> Ipv4Addr {
     Ipv4Addr::new(subnet[0], subnet[1], subnet[2], 1)
 }
 
+/// How long `keep_tun` waits before it asks an unreachable helper again.
+const TUN_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Sets up `orch0` with this node's address once it owns a subnet, and
 /// again when its subnet changes (D6.2). `tun` carries the node's address
 /// while `orch0` has it. Without a reachable helper it logs one warning
-/// and the node runs without a network.
+/// and the node runs without a network, asking again every 5 s (the
+/// helper may start after the daemon).
 pub(crate) async fn keep_tun(
     host: Arc<dyn host::NetHost>,
     mut subnet: tokio::sync::watch::Receiver<Option<[u8; 3]>>,
     tun: tokio::sync::watch::Sender<Option<Ipv4Addr>>,
 ) {
+    let mut warned = false;
     loop {
         let owned = *subnet.borrow_and_update();
         if let Some(owned) = owned {
@@ -35,9 +41,17 @@ pub(crate) async fn keep_tun(
                     tun.send_replace(Some(address));
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "could not set up the overlay network; running without one");
+                    if warned {
+                        tracing::debug!(error = %e, "the overlay network is still not set up");
+                    } else {
+                        tracing::warn!(error = %e, "could not set up the overlay network; running without one until the helper answers");
+                        warned = true;
+                    }
                     tun.send_replace(None);
-                    return;
+                    tokio::select! {
+                        () = tokio::time::sleep(TUN_RETRY) => continue,
+                        changed = subnet.changed() => if changed.is_err() { return } else { continue },
+                    }
                 }
             }
         }
@@ -211,4 +225,69 @@ pub(crate) async fn start_forwarder(
     let _ = protocol.forwarder.set(forwarder.clone());
     tracing::info!("forwarding overlay packets over iroh");
     forwarder.run().await;
+}
+
+/// How often the isolation rules are recomputed without a report change.
+const FIREWALL_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Keeps the isolation rules (D6.5) in step with the containers' addresses
+/// in the `status/` reports: recomputes them on every change of a report
+/// and applies them when they differ from the last applied ones.
+pub(crate) async fn keep_firewall(node: crate::node::Node) {
+    use n0_future::StreamExt;
+    let Some(host) = node.net_host.clone() else {
+        return;
+    };
+    let mut tun = node.tun.clone();
+    if tun.wait_for(Option::is_some).await.is_err() {
+        return;
+    }
+    let events = match node.registry.status_report_events().await {
+        Ok(events) => events,
+        Err(e) => {
+            tracing::error!(error = %e, "cannot watch the container reports");
+            return;
+        }
+    };
+    let mut events = std::pin::pin!(events);
+    let mut applied: Option<host::Allowed> = None;
+    loop {
+        match firewall_rules(&node.registry).await {
+            Ok(allowed) if applied.as_ref() != Some(&allowed) => {
+                match host.apply_firewall(allowed.clone()).await {
+                    Ok(()) => {
+                        tracing::debug!(containers = allowed.len(), "applied the isolation rules");
+                        applied = Some(allowed);
+                    }
+                    Err(e) => tracing::warn!(error = %e, "could not apply the isolation rules"),
+                }
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "could not compute the isolation rules"),
+        }
+        tokio::select! {
+            event = events.next() => if event.is_none() { return },
+            () = tokio::time::sleep(FIREWALL_EVERY) => {}
+        }
+    }
+}
+
+/// The isolation rules for this node's containers, from every member's
+/// `status/` report.
+async fn firewall_rules(
+    registry: &crate::node_registry::NodeRegistry,
+) -> anyhow::Result<host::Allowed> {
+    let own = registry.own_id()?;
+    let reports = registry.container_reports().await?;
+    let addressed =
+        |report: &crate::node_registry::NodeContainers| -> Vec<(Ipv4Addr, types::SpacePath)> {
+            report
+                .containers
+                .iter()
+                .filter_map(|c| Some((c.address?, c.container.space.clone())))
+                .collect()
+        };
+    let local = reports.get(&own).map(addressed).unwrap_or_default();
+    let all: Vec<_> = reports.values().flat_map(addressed).collect();
+    Ok(isolation::allowed_sources(&local, &all))
 }

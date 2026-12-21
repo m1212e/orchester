@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -66,6 +66,11 @@ pub enum HelperRequest {
     /// Removes what `ContainerNetwork` made (D6.2).
     DeleteContainerNetwork {
         id: HelperContainerId,
+    },
+    /// Replaces the `inet orchester` nftables table (D6.5): each local
+    /// container's address with the addresses that may reach it.
+    ApplyFirewall {
+        allowed: BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>,
     },
 }
 
@@ -217,6 +222,12 @@ mod tests {
                 gateway: Ipv4Addr::new(10, 213, 4, 1),
             },
             HelperRequest::DeleteContainerNetwork { id: id() },
+            HelperRequest::ApplyFirewall {
+                allowed: BTreeMap::from([(
+                    Ipv4Addr::new(10, 213, 4, 2),
+                    BTreeSet::from([Ipv4Addr::new(10, 213, 5, 2)]),
+                )]),
+            },
         ] {
             let bytes = postcard::to_allocvec(&request).unwrap();
             assert_eq!(

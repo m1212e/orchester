@@ -148,3 +148,49 @@ fn containers_on_two_nodes_reach_each_other() {
         reaches(&cluster, first, &second.address)
     });
 }
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn a_container_reaches_its_parent_space_but_not_its_sibling() {
+    let one = |name: &str| format!("let {name} = container(#{{ image: \"{IMAGE}\" }});\n");
+    let cluster = deployed(
+        "net-isolation",
+        2,
+        &[
+            ("/tmp/my-app/compose.rhai", &one("web")),
+            ("/tmp/my-app/api/compose.rhai", &one("api")),
+            ("/tmp/my-app/workers/compose.rhai", &one("worker")),
+        ],
+    );
+
+    let mut replicas = Vec::new();
+    eventually_within(PATIENCE, "the three containers run with addresses", || {
+        replicas = addressed(&cluster);
+        replicas.len() == 3
+    });
+    let find = |container: &str| {
+        replicas
+            .iter()
+            .find(|replica| replica.container == container)
+            .unwrap_or_else(|| panic!("{container} runs: {replicas:?}"))
+            .clone()
+    };
+    let (web, api, worker) = (
+        find("my-app/web"),
+        find("my-app/api/api"),
+        find("my-app/workers/worker"),
+    );
+
+    eventually("api reaches web in its parent space", || {
+        reaches(&cluster, &api, &web.address)
+    });
+    eventually("web reaches api in its child space", || {
+        reaches(&cluster, &web, &api.address)
+    });
+    eventually("api cannot reach worker in its sibling space", || {
+        !reaches(&cluster, &api, &worker.address)
+    });
+    // Still so once the rules settled.
+    assert!(!reaches(&cluster, &api, &worker.address));
+    assert!(reaches(&cluster, &api, &web.address));
+}

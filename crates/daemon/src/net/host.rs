@@ -25,7 +25,14 @@ pub(crate) trait NetHost: Send + Sync + std::fmt::Debug + 'static {
         &'a self,
         id: &'a HelperContainerId,
     ) -> BoxFuture<'a, anyhow::Result<()>>;
+
+    /// Replaces the isolation rules (D6.5).
+    fn apply_firewall(&self, allowed: Allowed) -> BoxFuture<'_, anyhow::Result<()>>;
 }
+
+/// Each local container's address with the addresses that may reach it.
+pub(crate) type Allowed =
+    std::collections::BTreeMap<Ipv4Addr, std::collections::BTreeSet<Ipv4Addr>>;
 
 /// [`NetHost`] by way of the helper listening on `socket`.
 #[derive(Debug, Clone)]
@@ -93,6 +100,13 @@ impl NetHost for HelperNet {
     ) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             self.ask_done(&HelperRequest::DeleteContainerNetwork { id: id.clone() })
+                .await
+        })
+    }
+
+    fn apply_firewall(&self, allowed: Allowed) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            self.ask_done(&HelperRequest::ApplyFirewall { allowed })
                 .await
         })
     }

@@ -108,6 +108,10 @@ impl Service {
                 crate::net::delete_container_network(&id).await?;
                 HelperResponse::Done
             }
+            HelperRequest::ApplyFirewall { allowed } => {
+                crate::firewall::apply(allowed).await?;
+                HelperResponse::Done
+            }
         })
     }
 }

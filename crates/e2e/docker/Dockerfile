@@ -27,7 +27,7 @@ ENTRYPOINT ["builder"]
 # busybox-static and curl build and push the test image (push-test-image).
 FROM ubuntu:24.04 AS machine
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends openssh-server openssh-client iproute2 iptables \
+    && apt-get install -y --no-install-recommends openssh-server openssh-client iproute2 iptables nftables \
        containerd runc busybox-static curl ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /run/sshd /root/.ssh \

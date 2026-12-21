@@ -352,6 +352,7 @@ async fn run_until_on(
     // node runs what is placed on it (D8.5).
     tokio::spawn(scheduler::run(node.clone()));
     tokio::spawn(reconciler::run(node.clone()));
+    tokio::spawn(net::keep_firewall(node.clone()));
 
     tracing::info!(
         nodes = ?node_registry.list_nodes().await?,
