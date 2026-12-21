@@ -7,8 +7,8 @@ use daemon::removal::AnyRemoval;
 use state::{OpHash, SignedOperation};
 use std::path::PathBuf;
 use types::{
-    ControlRequest, ControlResponse, DeploymentInfo, NodeRegistryEntry, NodeStatusEntry, ObjectKey,
-    OperationStatus,
+    ContainerEntry, ControlRequest, ControlResponse, DeploymentInfo, NodeRegistryEntry,
+    NodeStatusEntry, ObjectKey, OperationStatus, SpacePath,
 };
 
 /// A node that answers control requests.
@@ -22,6 +22,8 @@ pub(crate) trait NodeApi {
     /// Sorted by root.
     async fn deployments(&self) -> anyhow::Result<Vec<DeploymentInfo>>;
     async fn remove_node(&self, removal: &AnyRemoval) -> anyhow::Result<iroh::PublicKey>;
+    /// Where the replicas in `space` run (D8.6).
+    async fn containers(&self, space: Option<SpacePath>) -> anyhow::Result<Vec<ContainerEntry>>;
 }
 
 /// The daemon on this machine, through its control socket.
@@ -54,6 +56,10 @@ impl NodeApi for ControlSocket {
 
     async fn remove_node(&self, removal: &AnyRemoval) -> anyhow::Result<iroh::PublicKey> {
         control::remove_node_any(&self.0, removal).await
+    }
+
+    async fn containers(&self, space: Option<SpacePath>) -> anyhow::Result<Vec<ContainerEntry>> {
+        control::containers(&self.0, space).await
     }
 }
 
@@ -125,6 +131,13 @@ impl NodeApi for IrohClient {
         };
         match self.request(&request).await? {
             ControlResponse::NodeRemoved { node_id } => Ok(iroh::PublicKey::from_bytes(&node_id)?),
+            response => unexpected(response),
+        }
+    }
+
+    async fn containers(&self, space: Option<SpacePath>) -> anyhow::Result<Vec<ContainerEntry>> {
+        match self.request(&ControlRequest::Containers { space }).await? {
+            ControlResponse::Containers { containers } => Ok(containers),
             response => unexpected(response),
         }
     }

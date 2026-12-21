@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 
-use crate::{DeploymentInfo, KeyEntry, Liveness, ObjectKey, OperationStatus};
+use crate::{
+    ContainerPath, ContainerStatus, DeploymentInfo, KeyEntry, Liveness, ObjectKey, OperationStatus,
+    SpacePath,
+};
 
 /// A single node's record in the node registry document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,6 +61,9 @@ pub enum ControlRequest {
     RootSequence,
     /// Asks for the members with their names and liveness (D9.3).
     NodeStatus,
+    /// Asks where the replicas of the live deployments run, in `space` and
+    /// the spaces below it, or everywhere (D8.6).
+    Containers { space: Option<SpacePath> },
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -107,4 +113,21 @@ pub enum ControlResponse {
     NodeStatus {
         nodes: Vec<NodeStatusEntry>,
     },
+    Containers {
+        containers: Vec<ContainerEntry>,
+    },
+}
+
+/// One replica of a live deployment as `orchester ps` shows it (D8.6): its
+/// placement joined with the report of the node it is placed on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContainerEntry {
+    pub container: ContainerPath,
+    pub replica: u32,
+    /// `None`: unplaced, and `message` says why.
+    pub node: Option<[u8; 32]>,
+    pub node_name: Option<String>,
+    /// `None` while the node has not reported the replica.
+    pub status: Option<ContainerStatus>,
+    pub message: Option<String>,
 }

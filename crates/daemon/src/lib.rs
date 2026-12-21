@@ -3,6 +3,7 @@
 pub mod client;
 pub mod cluster_id;
 mod cluster_state;
+mod containers;
 mod content;
 pub mod control;
 mod gate;

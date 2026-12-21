@@ -49,6 +49,11 @@ pub enum HelperCommand {
             help = "Also pull this image, run it for 2 s and remove it again"
         )]
         image: Option<String>,
+        #[arg(
+            long,
+            help = "Also list the containers the helper runs for orchester, one `<space>/<name>/<replica> <status>` per line"
+        )]
+        list: bool,
     },
 }
 
@@ -60,7 +65,13 @@ pub async fn handle(args: &HelperArgs) -> anyhow::Result<()> {
             println!("Installed the orchester helper for {user}");
             Ok(())
         }
-        Some(HelperCommand::Check { image }) => check(image.as_deref()).await,
+        Some(HelperCommand::Check { image, list }) => {
+            check(image.as_deref()).await?;
+            if *list {
+                print!("{}", list_containers().await?);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -139,6 +150,27 @@ async fn check(image: Option<&str>) -> anyhow::Result<()> {
     deleted?;
     println!("ran {image}");
     Ok(())
+}
+
+/// The containers the helper runs, one `<space>/<name>/<replica> <status>`
+/// per line, sorted.
+async fn list_containers() -> anyhow::Result<String> {
+    let containers = match ask(HelperRequest::List).await? {
+        HelperResponse::Containers { containers } => containers,
+        other => anyhow::bail!("The helper answered {other:?} to List"),
+    };
+    let mut lines: Vec<String> = containers
+        .iter()
+        .map(|container| {
+            let id = &container.id;
+            format!(
+                "{}/{}/{} {:?}\n",
+                id.space, id.name, id.replica, container.status
+            )
+        })
+        .collect();
+    lines.sort();
+    Ok(lines.concat())
 }
 
 /// Starts the check's container, sees it running after 2 s and stops it.
@@ -266,11 +298,14 @@ mod tests {
         ));
         assert!(matches!(
             Cli::parse_from(["helper", "check"]).args.command,
-            Some(HelperCommand::Check { image: None })
+            Some(HelperCommand::Check {
+                image: None,
+                list: false
+            })
         ));
         assert!(matches!(
             Cli::parse_from(["helper", "check", "--image", "busybox"]).args.command,
-            Some(HelperCommand::Check { image: Some(image) }) if image == "busybox"
+            Some(HelperCommand::Check { image: Some(image), .. }) if image == "busybox"
         ));
     }
 }

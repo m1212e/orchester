@@ -11,8 +11,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 use types::{
-    ControlRequest, ControlResponse, DeploymentInfo, KeyEntry, NodeRegistryEntry, NodeStatusEntry,
-    ObjectKey, OperationStatus,
+    ContainerEntry, ControlRequest, ControlResponse, DeploymentInfo, KeyEntry, NodeRegistryEntry,
+    NodeStatusEntry, ObjectKey, OperationStatus, SpacePath,
 };
 
 use crate::cluster_id::ClusterId;
@@ -68,6 +68,12 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     fn root_signed_operations(&self) -> Vec<OpHash>;
     /// The sequence of the last root rotation followed; 0 without one.
     fn root_sequence(&self) -> u64;
+    /// Where the replicas of the live deployments in `space` run (D8.6),
+    /// sorted by container path and replica.
+    fn containers(
+        &self,
+        space: Option<&SpacePath>,
+    ) -> impl Future<Output = anyhow::Result<Vec<ContainerEntry>>> + Send;
 }
 
 impl Cluster for Node {
@@ -183,6 +189,21 @@ impl Cluster for Node {
 
     fn root_sequence(&self) -> u64 {
         self.registry.root_chain().sequence
+    }
+
+    async fn containers(&self, space: Option<&SpacePath>) -> anyhow::Result<Vec<ContainerEntry>> {
+        let snapshot = self.state.snapshot();
+        let placements = self.placements.all().await?;
+        let reports = self.registry.container_reports().await?;
+        let names = self.registry.names().await?;
+        Ok(crate::containers::entries(
+            &snapshot,
+            &placements,
+            &reports,
+            &names,
+            space,
+            &|_| crate::containers::NOT_ENOUGH_NODES.to_owned(),
+        ))
     }
 }
 
@@ -360,6 +381,12 @@ pub(crate) async fn respond(
                 message: e.to_string(),
             },
         },
+        ControlRequest::Containers { space } => match cluster.containers(space.as_ref()).await {
+            Ok(containers) => ControlResponse::Containers { containers },
+            Err(e) => ControlResponse::Error {
+                message: e.to_string(),
+            },
+        },
     }
 }
 
@@ -468,6 +495,18 @@ pub async fn deployments(path: &Path) -> anyhow::Result<Vec<DeploymentInfo>> {
             deployments.sort_by(|a, b| a.root.cmp(&b.root));
             Ok(deployments)
         }
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` where the replicas in `space` run
+/// (D8.6).
+pub async fn containers(
+    path: &Path,
+    space: Option<SpacePath>,
+) -> anyhow::Result<Vec<ContainerEntry>> {
+    match request(path, &ControlRequest::Containers { space }).await? {
+        ControlResponse::Containers { containers } => Ok(containers),
         response => unexpected(response),
     }
 }
@@ -676,6 +715,13 @@ pub(crate) mod tests {
 
         fn root_sequence(&self) -> u64 {
             0
+        }
+
+        async fn containers(
+            &self,
+            _space: Option<&types::SpacePath>,
+        ) -> anyhow::Result<Vec<types::ContainerEntry>> {
+            Ok(Vec::new())
         }
     }
 

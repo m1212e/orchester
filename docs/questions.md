@@ -174,3 +174,9 @@ Format:
 - Options: (a) `ContainerRuntime::delete_container` (missing containers are no error) next to `list_containers`; a failed start deletes what was made, reports the replica `Failed` with the error as `message` (fencing 0) and tries again after 10 s; only replicas below the deployment's `replicas` are desired; `NodeContainers`/`ContainerReport` live in `daemon::node_registry` (`report_containers`, `container_reports`, author- and member-checked like `names/`); the reconciler rounds every second and also the owner's; (b) stop without deleting, retry each second, follow placements only. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q47 — D8.6 — What `ps` shows for unplaced replicas and messages, and a hidden `--ids`
+- Context: D8.6 names `ps`'s columns, `pending` and `unplaced: <reason>`, but not what a replica that has no placement record yet shows, whether a report's message is shown, what NODE shows for a node without a name, whether `ps <space>` includes the spaces below, or how `logs` (D8.9) learns a replica's node id from `ps` data over SSH, where only text comes back.
+- Options: (a) a replica without any placement shows `unplaced: waiting for its owner`, an unplaced one `unplaced: not enough nodes` (pins add their own reasons in D8.7); STATUS is the runtime status followed by `: <message>` when the report has one; NODE is the reported name, else the first 16 characters of the node id; `ps <space>` lists that space and the spaces below; only a report under the placement's fencing token or a newer one counts; a hidden `ps --ids` prints the full node id in NODE for `logs` over SSH; `helper check --list` prints `<space>/<name>/<replica> <status>` lines; (b) a structured hidden plumbing command for `logs`, or only the status word. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

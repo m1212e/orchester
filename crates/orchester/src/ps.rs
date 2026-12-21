@@ -1,0 +1,188 @@
+//! `orchester ps [<space>]` (D8.6): where the replicas of the live
+//! deployments run, and how they are.
+
+use clap::Args;
+use orchester_config::AppConfig;
+use types::{ContainerEntry, ContainerStatus, SpacePath};
+
+use crate::iroh_client;
+use crate::known_nodes;
+use crate::node_api::{ControlSocket, NodeApi};
+use crate::remote::{TargetArgs, on_any_node};
+use crate::root_key::RootKeyArgs;
+
+#[derive(Args, Debug)]
+pub struct PsArgs {
+    #[arg(help = "Only the containers in this space and the spaces below it")]
+    pub space: Option<SpacePath>,
+    #[command(flatten)]
+    pub target: TargetArgs,
+    // The full node id in the NODE column, for `logs` over SSH (D8.9).
+    #[arg(long, hide = true)]
+    pub ids: bool,
+    /// Signs the session with --iroh.
+    #[command(flatten)]
+    pub root_key: RootKeyArgs,
+}
+
+pub async fn handle(args: &PsArgs, config: &AppConfig) -> anyhow::Result<()> {
+    if args.target.local {
+        let containers = ControlSocket(config.control_socket_path())
+            .containers(args.space.clone())
+            .await?;
+        print!("{}", render_with(&containers, args.ids));
+        return Ok(());
+    }
+    if args.target.iroh {
+        let (_, known) = known_nodes::load_in_use(config)?;
+        let signer = args.root_key.resolve(config)?;
+        let client = iroh_client::connect_any(config, &known, None, &signer).await?;
+        let containers = client.containers(args.space.clone()).await;
+        client.close().await;
+        print!("{}", render_with(&containers?, args.ids));
+        return Ok(());
+    }
+
+    let (_, known) = known_nodes::load_in_use(config)?;
+    let table = on_any_node(&args.target, &known, None, |remote| {
+        remote.ps(args.space.as_ref(), args.ids)
+    })?;
+    print!("{table}");
+    Ok(())
+}
+
+/// The replicas as a table, sorted by container path and replica.
+#[cfg(test)]
+fn render(containers: &[ContainerEntry]) -> String {
+    render_with(containers, false)
+}
+
+/// [`render`], with the full node id instead of the name if `ids`.
+fn render_with(containers: &[ContainerEntry], ids: bool) -> String {
+    let mut rows: Vec<&ContainerEntry> = containers.iter().collect();
+    rows.sort_by(|a, b| (&a.container, a.replica).cmp(&(&b.container, b.replica)));
+
+    let mut table = format!(
+        "{:<32}  {:>7}  {:<16}  STATUS\n",
+        "CONTAINER", "REPLICA", "NODE"
+    );
+    for entry in rows {
+        let node = node_column(entry, ids);
+        table.push_str(&format!(
+            "{:<32}  {:>7}  {:<16}  {}\n",
+            entry.container.to_string(),
+            entry.replica,
+            node,
+            status_column(entry)
+        ));
+    }
+    table
+}
+
+/// The node's name, else the start of its id; `-` while unplaced.
+fn node_column(entry: &ContainerEntry, ids: bool) -> String {
+    let Some(node) = entry.node else {
+        return "-".to_owned();
+    };
+    let id = iroh::PublicKey::from_bytes(&node)
+        .map_or_else(|_| "(invalid node id)".to_owned(), |id| id.to_string());
+    match &entry.node_name {
+        Some(name) if !ids => name.clone(),
+        _ if ids => id,
+        _ => id.chars().take(16).collect(),
+    }
+}
+
+/// The runtime status (with its message), `pending` without a report,
+/// `unplaced: <reason>` without a node.
+fn status_column(entry: &ContainerEntry) -> String {
+    let message = entry.message.as_deref();
+    if entry.node.is_none() {
+        return format!("unplaced: {}", message.unwrap_or("unknown reason"));
+    }
+    let Some(status) = entry.status else {
+        return "pending".to_owned();
+    };
+    let status = match status {
+        ContainerStatus::Running => "Running",
+        ContainerStatus::Stopped => "Stopped",
+        ContainerStatus::Failed => "Failed",
+        ContainerStatus::Unknown => "Unknown",
+    };
+    match message {
+        Some(message) => format!("{status}: {message}"),
+        None => status.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(
+        path: &str,
+        replica: u32,
+        node: Option<(u8, &str)>,
+        status: Option<ContainerStatus>,
+        message: Option<&str>,
+    ) -> ContainerEntry {
+        ContainerEntry {
+            container: path.parse().unwrap(),
+            replica,
+            node: node
+                .map(|(seed, _)| *iroh::SecretKey::from_bytes(&[seed; 32]).public().as_bytes()),
+            node_name: node.map(|(_, name)| name.to_owned()),
+            status,
+            message: message.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn render_lists_containers_sorted_by_path_and_replica() {
+        let table = render(&[
+            entry("zeta/db", 0, None, None, Some("not enough nodes")),
+            entry(
+                "alpha/web",
+                1,
+                Some((2, "node2")),
+                Some(ContainerStatus::Running),
+                None,
+            ),
+            entry("alpha/web", 0, Some((1, "node1")), None, None),
+            entry(
+                "alpha/api",
+                0,
+                Some((3, "node3")),
+                Some(ContainerStatus::Failed),
+                Some("pull failed"),
+            ),
+        ]);
+        let lines: Vec<Vec<&str>> = table
+            .lines()
+            .map(|line| line.split_whitespace().collect())
+            .collect();
+
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0], ["CONTAINER", "REPLICA", "NODE", "STATUS"]);
+        assert_eq!(
+            lines[1],
+            ["alpha/api", "0", "node3", "Failed:", "pull", "failed"]
+        );
+        assert_eq!(lines[2], ["alpha/web", "0", "node1", "pending"]);
+        assert_eq!(lines[3], ["alpha/web", "1", "node2", "Running"]);
+        assert_eq!(
+            lines[4],
+            ["zeta/db", "0", "-", "unplaced:", "not", "enough", "nodes"]
+        );
+    }
+
+    #[test]
+    fn without_a_name_the_node_shows_the_start_of_its_id() {
+        let mut entry = entry("a/web", 0, Some((1, "x")), None, None);
+        entry.node_name = None;
+        let id = iroh::SecretKey::from_bytes(&[1; 32]).public().to_string();
+
+        assert!(render(&[entry.clone()]).contains(&id[..16]));
+        assert!(render_with(&[entry], true).contains(&id));
+    }
+}

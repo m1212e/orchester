@@ -18,6 +18,7 @@ mod nodes;
 mod op;
 mod ops;
 mod pin;
+mod ps;
 mod redeploy;
 mod remote;
 mod root_key;
@@ -46,6 +47,7 @@ use crate::node::NodeCommand;
 use crate::nodes::NodesArgs;
 use crate::op::OpCommand;
 use crate::pin::PinCommand;
+use crate::ps::PsArgs;
 use crate::redeploy::RedeployArgs;
 use crate::root_key_cmd::RootKeyCommand;
 use crate::secrets::SecretsCommand;
@@ -229,6 +231,11 @@ enum Commands {
         #[command(flatten)]
         deployments_args: DeploymentsArgs,
     },
+    /// list where the containers of the deployments run.
+    Ps {
+        #[command(flatten)]
+        ps_args: PsArgs,
+    },
     /// check the compose.rhai files in a directory without deploying them.
     Validate {
         #[command(flatten)]
@@ -331,6 +338,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Deployments { deployments_args } => {
             deployments::handle(deployments_args, &config).await?
         }
+        Commands::Ps { ps_args } => ps::handle(ps_args, &config).await?,
         Commands::Validate { validate_args } => validate::handle(validate_args)?,
         Commands::Undeploy { undeploy_args } => undeploy::handle(undeploy_args, &config).await?,
         Commands::Redeploy { redeploy_args } => redeploy::handle(redeploy_args, &config).await?,

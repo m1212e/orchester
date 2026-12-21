@@ -1,0 +1,116 @@
+//! End-to-end tests of placement (D8): deployed containers run on the
+//! nodes, through the helper and containerd.
+
+use e2e::{Cluster, eventually_within};
+use std::time::Duration;
+
+const IMAGE: &str = "registry:5000/orchester-test:1";
+
+/// Pulling and starting a container takes longer than a sync.
+const PATIENCE: Duration = Duration::from_secs(90);
+
+/// Writes `/tmp/my-app/compose.rhai` on the admin's machine with one
+/// container `web` of the test image.
+fn write_app(cluster: &Cluster, fields: &str) {
+    let compose = format!("let web = container(#{{ image: \"{IMAGE}\"{fields} }});\n");
+    cluster
+        .exec(
+            "admin",
+            &[
+                "sh",
+                "-c",
+                "mkdir -p /tmp/my-app && cat > /tmp/my-app/compose.rhai",
+            ],
+            Some(&compose),
+        )
+        .expect_success();
+}
+
+/// A cluster of `nodes` nodes with `my-app` deployed.
+fn deployed(name: &str, nodes: usize, fields: &str) -> Cluster {
+    let cluster = Cluster::start(name, nodes);
+    cluster.init();
+    for n in 2..=nodes {
+        cluster.join(n);
+    }
+    write_app(&cluster, fields);
+    cluster.admin(&["deploy", "/tmp/my-app"]).expect_success();
+    cluster
+}
+
+/// The rows of `orchester ps` on the admin's machine, split into columns,
+/// without the header; nothing while no node answers.
+fn ps(cluster: &Cluster) -> Option<Vec<Vec<String>>> {
+    let listed = cluster.admin(&["ps"]);
+    if !listed.success || !listed.stdout.starts_with("CONTAINER") {
+        return None;
+    }
+    Some(
+        listed
+            .stdout
+            .lines()
+            .skip(1)
+            .map(|line| line.split_whitespace().map(str::to_owned).collect())
+            .collect(),
+    )
+}
+
+/// The nodes `ps` shows running a replica of `my-app/web`, by replica.
+fn running_on(cluster: &Cluster) -> Vec<String> {
+    ps(cluster)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row[0] == "my-app/web" && row.get(3).map(String::as_str) == Some("Running"))
+        .map(|row| row[2].clone())
+        .collect()
+}
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn a_deployed_container_runs_on_a_node() {
+    let cluster = deployed("ps-runs", 2, "");
+
+    eventually_within(PATIENCE, "ps shows my-app/web running", || {
+        running_on(&cluster).len() == 1
+    });
+    let rows = ps(&cluster).expect("ps answers");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0][1], "0");
+    assert!(
+        ["node1", "node2"].contains(&rows[0][2].as_str()),
+        "{rows:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn replicas_spread_over_nodes() {
+    let cluster = deployed("ps-spread", 3, ", replicas: 2");
+
+    eventually_within(PATIENCE, "ps shows two replicas running", || {
+        running_on(&cluster).len() == 2
+    });
+    let nodes = running_on(&cluster);
+    assert_ne!(nodes[0], nodes[1], "two replicas on one node: {nodes:?}");
+}
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn undeploy_stops_the_containers() {
+    let cluster = deployed("ps-undeploy", 2, "");
+    eventually_within(PATIENCE, "ps shows my-app/web running", || {
+        running_on(&cluster).len() == 1
+    });
+
+    cluster.admin(&["undeploy", "my-app"]).expect_success();
+
+    eventually_within(PATIENCE, "ps no longer lists my-app", || {
+        ps(&cluster).is_some_and(|rows| rows.is_empty())
+    });
+    for n in [1, 2] {
+        eventually_within(PATIENCE, &format!("node{n}'s runtime runs nothing"), || {
+            let listed = cluster.node(n, &["helper", "check", "--list"]);
+            listed.success && !listed.stdout.contains("my-app")
+        });
+    }
+}

@@ -200,6 +200,14 @@ impl Remote {
         self.run(&format!("{} deployments --local", self.bin), None)
     }
 
+    /// Asks the remote node where the replicas in `space` run, as text;
+    /// with the full node ids if `ids`.
+    pub fn ps(&self, space: Option<&types::SpacePath>, ids: bool) -> anyhow::Result<String> {
+        let space = space.map_or_else(String::new, |space| format!(" {space}"));
+        let ids = if ids { " --ids" } else { "" };
+        self.run(&format!("{} ps --local{ids}{space}", self.bin), None)
+    }
+
     /// Joins the remote machine to the cluster through one of the given
     /// peers and returns the new node's id.
     pub fn join(&self, token: &str, peers: &[Peer]) -> anyhow::Result<NodeInfo> {

@@ -745,7 +745,6 @@ impl NodeRegistry {
     /// The containers the members report: each report counts only if the
     /// node it names wrote it and is a member, like
     /// [`NodeRegistry::names`].
-    #[allow(dead_code)] // D8.6's `ps` reads them.
     pub(crate) async fn container_reports(
         &self,
     ) -> anyhow::Result<BTreeMap<PublicKey, NodeContainers>> {

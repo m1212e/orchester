@@ -71,6 +71,21 @@ impl std::fmt::Display for ContainerPath {
     }
 }
 
+impl std::str::FromStr for ContainerPath {
+    type Err = String;
+
+    /// `<space>/<name>`: the last segment is the name.
+    fn from_str(text: &str) -> Result<Self, String> {
+        let invalid = || format!("`{text}` is not a container path (<space>/<name>)");
+        let (space, name) = text.rsplit_once('/').ok_or_else(invalid)?;
+        if !crate::is_valid_segment(name) {
+            return Err(invalid());
+        }
+        let space = space.parse().map_err(|_| invalid())?;
+        Ok(Self::new(space, name))
+    }
+}
+
 impl Container {
     /// The path of this container.
     pub fn path(&self) -> ContainerPath {
