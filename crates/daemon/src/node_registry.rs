@@ -44,6 +44,8 @@ const NAMES_PREFIX: &[u8] = b"names/";
 const RELAY_PREFIX: &[u8] = b"relay/";
 /// The containers each node runs (D8.5), as `NodeContainers`.
 const STATUS_PREFIX: &[u8] = b"status/";
+/// Each node's network report: its overlay subnet and WireGuard key (D6.1).
+const NET_PREFIX: &[u8] = b"net/";
 
 /// The ticket of the state document, written by the founder (D3.3).
 const STATE_DOC_KEY: &[u8] = b"state-doc";
@@ -770,6 +772,49 @@ impl NodeRegistry {
             }
         }
         Ok(reports)
+    }
+
+    /// Records this node's network report (D6.1).
+    pub(crate) async fn report_net(&self, report: &crate::net::NetReport) -> anyhow::Result<()> {
+        let node_id = PublicKey::from_bytes(&report.node_id)?;
+        self.set_own(
+            prefixed_key(NET_PREFIX, &node_id),
+            postcard::to_stdvec(report)?,
+        )
+        .await
+    }
+
+    /// The network reports of the nodes: each counts only if the node it
+    /// names wrote it, like [`NodeRegistry::names`]. Membership is left to
+    /// the caller (`net::subnets::assign`).
+    pub(crate) async fn net_reports(&self) -> anyhow::Result<Vec<crate::net::NetReport>> {
+        let mut reports = Vec::new();
+        for (author, key, bytes) in self.entries_under(NET_PREFIX).await? {
+            let Some(reporter) = node_of_key(NET_PREFIX, &key) else {
+                continue;
+            };
+            if author != author_of(reporter) {
+                tracing::debug!(node_id = %reporter, "ignoring a network report written by another node");
+                continue;
+            }
+            match postcard::from_bytes::<crate::net::NetReport>(&bytes) {
+                Ok(report) if report.node_id == *reporter.as_bytes() => reports.push(report),
+                Ok(_) => {
+                    tracing::debug!(node_id = %reporter, "ignoring a network report about another node")
+                }
+                Err(e) => tracing::debug!(error = %e, "skipping an invalid network report"),
+            }
+        }
+        Ok(reports)
+    }
+
+    /// Fires whenever a network report (`net/`) or a node report
+    /// (`nodes/`, which changes who is a member) arrives or is written here.
+    pub(crate) async fn net_report_events(&self) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
+        Ok(self
+            .events_under(NET_PREFIX)
+            .await?
+            .or(self.events_under(NODES_PREFIX).await?))
     }
 
     /// Every entry under `prefix` whose content is here, by every author:

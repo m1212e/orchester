@@ -22,6 +22,8 @@ pub(crate) struct Node {
     pub(crate) placements: crate::placement::PlacementStore,
     /// What the replicas this node runs take (D8.5).
     pub(crate) usage: crate::health::SharedUsage,
+    /// The overlay /24 this node owns, once it owns one (D6.1).
+    pub(crate) subnet: tokio::sync::watch::Receiver<Option<[u8; 3]>>,
 }
 
 impl std::fmt::Debug for Node {
@@ -34,6 +36,7 @@ impl std::fmt::Debug for Node {
             .field("health", &self.health)
             .field("placements", &self.placements)
             .field("usage", &self.usage)
+            .field("subnet", &*self.subnet.borrow())
             .finish_non_exhaustive()
     }
 }

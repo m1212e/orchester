@@ -10,10 +10,12 @@ mod registry;
 mod root_key;
 mod table;
 mod value;
+mod wg_key;
 pub use cluster_id::ClusterIdStore;
 pub use node_key::NodeKeyStore;
 pub use registry::RegistryStore;
 pub use root_key::RootKeyStore;
+pub use wg_key::WgKeyStore;
 
 pub struct Db {
     inner: Database,
@@ -92,6 +94,11 @@ impl Db {
 
     pub fn node_key(&self) -> NodeKeyStore<'_> {
         NodeKeyStore::new(&self.inner)
+    }
+
+    /// The node's WireGuard private key (D6).
+    pub fn wg_key(&self) -> WgKeyStore<'_> {
+        WgKeyStore::new(&self.inner)
     }
 
     pub fn cluster_id(&self) -> ClusterIdStore<'_> {

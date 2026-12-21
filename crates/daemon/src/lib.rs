@@ -11,6 +11,7 @@ mod gossip;
 mod health;
 pub mod join;
 mod limit;
+mod net;
 mod node;
 pub mod node_identity;
 pub mod node_info;
@@ -121,6 +122,7 @@ pub async fn run_until_with(
         .get()?
         .ok_or_else(|| anyhow::anyhow!("This node has no root key"))?;
     let secret_key = node_identity::load_or_create(db)?;
+    let (_wg_private, wg_public) = net::wg_keys(db)?;
     let registry_key = secret_key.clone();
 
     // Joining is how a node becomes a member, and a removed node can only
@@ -197,6 +199,7 @@ pub async fn run_until_with(
         own_id,
         health::LivenessConfig::default(),
     )));
+    let (subnet_tx, subnet_rx) = tokio::sync::watch::channel(None);
     let node = Node {
         registry: node_registry.clone(),
         state,
@@ -206,6 +209,7 @@ pub async fn run_until_with(
         runtime,
         placements: placement::PlacementStore::new(node_registry.clone()),
         usage: Arc::default(),
+        subnet: subnet_rx,
     };
     tokio::spawn(health::run(
         node.topics.clone(),
@@ -287,6 +291,9 @@ pub async fn run_until_with(
         node_registry.finish_first_sync(db, first_sync).await?;
     }
     node_registry.start_sync(endpoint.id()).await?;
+    // After the first sync, so a joining node claims against the subnets
+    // the others claimed (D6.1).
+    tokio::spawn(net::keep_claim(node_registry.clone(), wg_public, subnet_tx));
     tokio::spawn(content::keep_registry_complete(
         node_registry.clone(),
         endpoint.clone(),

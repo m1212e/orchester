@@ -1,0 +1,140 @@
+//! The container network (D6, §17): subnet claims, the helper's devices,
+//! the iroh path and space isolation.
+
+pub(crate) mod subnets;
+
+use std::net::Ipv4Addr;
+
+/// The overlay prefix every node claims its /24 in (Q13).
+pub(crate) const OVERLAY_PREFIX: (Ipv4Addr, u8) = (Ipv4Addr::new(10, 213, 0, 0), 16);
+
+/// A node's network report under `net/<id>` (postcard, Q10): the /24 it
+/// claims and its WireGuard key and port.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct NetReport {
+    pub(crate) node_id: [u8; 32],
+    /// The first three octets of the claimed /24.
+    pub(crate) subnet: [u8; 3],
+    pub(crate) claimed_at_ms: u64,
+    pub(crate) wg_public: [u8; 32],
+    pub(crate) wg_port: u16,
+}
+
+/// The UDP port WireGuard listens on (configurable in a later phase).
+pub(crate) const WG_PORT: u16 = 51820;
+
+/// The node's WireGuard key pair `(private, public)`: X25519, generated on
+/// first start and kept in `redb`.
+pub(crate) fn wg_keys(db: &db::Db) -> anyhow::Result<([u8; 32], [u8; 32])> {
+    let store = db.wg_key();
+    let private = match store.get()? {
+        Some(private) => private,
+        None => {
+            // 32 random bytes; X25519 clamps them.
+            let private = iroh::SecretKey::generate().to_bytes();
+            store.set(&private)?;
+            private
+        }
+    };
+    let public = curve25519_dalek::MontgomeryPoint::mul_base_clamped(private).to_bytes();
+    Ok((private, public))
+}
+
+/// How often the claim is checked even when no report changes.
+const RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Keeps this node's subnet claim (D6.1): it keeps its last claim while it
+/// still wins, else claims the next free /24 and writes `net/<id>`; it
+/// checks again whenever a `net/` or `nodes/` report changes. `subnet`
+/// carries the /24 this node owns, once it owns one.
+pub(crate) async fn keep_claim(
+    registry: crate::node_registry::NodeRegistry,
+    wg_public: [u8; 32],
+    subnet: tokio::sync::watch::Sender<Option<[u8; 3]>>,
+) {
+    use n0_future::StreamExt;
+    let events = match registry.net_report_events().await {
+        Ok(events) => events,
+        Err(e) => {
+            tracing::error!(error = %e, "cannot watch the network reports");
+            return;
+        }
+    };
+    let mut events = std::pin::pin!(events);
+    loop {
+        match check_claim(&registry, wg_public).await {
+            Ok(owned) => {
+                subnet.send_if_modified(|current| {
+                    let changed = *current != owned;
+                    if changed {
+                        tracing::info!(subnet = ?owned, "this node's overlay subnet");
+                    }
+                    *current = owned;
+                    changed
+                });
+            }
+            Err(e) => tracing::warn!(error = %e, "could not check this node's subnet claim"),
+        }
+        tokio::select! {
+            event = events.next() => if event.is_none() { return },
+            () = tokio::time::sleep(RECHECK) => {}
+        }
+    }
+}
+
+/// One round of [`keep_claim`]: the subnet this node owns after it, if any.
+async fn check_claim(
+    registry: &crate::node_registry::NodeRegistry,
+    wg_public: [u8; 32],
+) -> anyhow::Result<Option<[u8; 3]>> {
+    let own = registry.own_id()?;
+    let members = crate::health::member_ids(registry).await?;
+    let reports = registry.net_reports().await?;
+    let assigned = subnets::assign(&reports, &members);
+    let previous = reports
+        .iter()
+        .find(|report| report.node_id == *own.as_bytes());
+    if let Some(&subnet) = assigned.get(&own) {
+        let report = previous.expect("an assigned subnet has a report");
+        if report.wg_public != wg_public || report.wg_port != WG_PORT {
+            registry
+                .report_net(&NetReport {
+                    wg_public,
+                    wg_port: WG_PORT,
+                    ..report.clone()
+                })
+                .await?;
+        }
+        return Ok(Some(subnet));
+    }
+    // A node that is not listed yet (before its first sync) waits, so it
+    // does not claim against an empty view of the cluster.
+    if !members.contains(&own) {
+        return Ok(None);
+    }
+    let taken = assigned.values().copied().collect();
+    let Some(subnet) = subnets::next_claim(own, &taken) else {
+        tracing::warn!("every subnet of the overlay is taken; this node gets no network");
+        return Ok(None);
+    };
+    if previous.is_some() {
+        tracing::warn!(
+            ?subnet,
+            "another node won this node's subnet; claiming a new one"
+        );
+    }
+    let claimed_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64);
+    registry
+        .report_net(&NetReport {
+            node_id: *own.as_bytes(),
+            subnet,
+            claimed_at_ms,
+            wg_public,
+            wg_port: WG_PORT,
+        })
+        .await?;
+    // It owns the subnet once the next round sees its claim win.
+    Ok(None)
+}

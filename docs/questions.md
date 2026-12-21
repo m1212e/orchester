@@ -198,3 +198,9 @@ Format:
 - Options: (a) `--replica` defaults to 0; a node runs a replica when its runtime lists the container `<space>/<name>/<replica>`; an unplaced replica's error ends "it is not placed on any node"; `--via` (or the cluster file's nodes) answers `ps --ids`, and the logs come from the replica's node through its SSH target in the cluster file; over `--iroh` the CLI asks any node for `Containers`, then dials the replica's node from the cluster file; (b) `--replica` required, or a node forwarding the request to the replica's node itself. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q51 — D6.1 — Generating the WireGuard key, the probe encoding, and when a node claims
+- Context: D6.1's `NetReport` carries `wg_public`, and Part IV says each node generates an X25519 key pair on first start, but names no crate for it; `next_claim` hashes `node id ‖ i` without saying how `i` is encoded; and the spec does not say whether a node that is not yet listed in `nodes/` (a joining node before its first sync) claims.
+- Options: (a) `curve25519-dalek` 5 (already in the dependency tree through iroh) computes the public key (`MontgomeryPoint::mul_base_clamped`) from 32 random bytes stored as `wg_key` in `redb`, generated in D6.1 so the first report carries the real key; `i` is a `u64`, little endian; a node claims only once the registry lists it as a member, and checks again on every `net/` or `nodes/` change and every 30 s; claims outside `10.213.0.0/16` or of `.0` are ignored; (b) `x25519-dalek` or the WireGuard crate of D6.6, or a zero key until D6.6. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)
