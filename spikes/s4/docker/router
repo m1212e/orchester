@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# A home router: forwards its LAN to the public network and masquerades it.
+# NAT=symmetric picks a random source port per destination
+# (endpoint-dependent mapping), which defeats hole punching.
+set -euo pipefail
+public_if=$(ip -o -4 addr show | awk '$4 ~ /^10\.10\./ {print $2}')
+lan_if=$(ip -o -4 addr show | awk '$4 ~ /^10\.[23]0\./ {print $2}')
+# The way out is the public network, as for a router at home.
+ip route replace default via 10.10.0.1 dev "$public_if"
+sysctl -qw net.ipv4.ip_forward=1
+if [ "${NAT:-cone}" = symmetric ]; then
+    iptables -t nat -A POSTROUTING -o "$public_if" -j MASQUERADE --random-fully
+else
+    iptables -t nat -A POSTROUTING -o "$public_if" -j MASQUERADE
+fi
+# Out to the public network only: Docker's host would route on to the other
+# LANs, which the internet would not.
+iptables -A FORWARD -o "$public_if" ! -d 10.10.0.0/24 -j DROP
+iptables -A FORWARD -i "$lan_if" ! -o "$public_if" -j DROP
+# Nothing from the public network reaches the LAN unless it answers
+# something the LAN sent.
+iptables -A FORWARD -i "$public_if" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A FORWARD -i "$public_if" -j DROP
+# Nor does the router itself take anything unsolicited. (Accepting it would
+# also confirm a conntrack entry for the inbound packet, so the router's next
+# outbound packet to that peer could not keep its source port.)
+iptables -A INPUT -i "$public_if" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A INPUT -i "$public_if" -j DROP
+echo "router: masquerading via $public_if (${NAT:-cone})"
+exec sleep infinity

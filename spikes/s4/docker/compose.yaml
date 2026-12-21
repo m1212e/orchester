@@ -1,0 +1,78 @@
+# S4: two nodes behind different NATs and a gateway node on the public
+# network that runs the member relay.
+#
+#   cargo build --release            (in spikes/s4)
+#   NAT=cone      docker compose -f docker/compose.yaml up --abort-on-container-exit node_b
+#   NAT=symmetric docker compose -f docker/compose.yaml up --abort-on-container-exit node_b
+#   QAD=off NAT=cone ...            (nodes do not use QUIC address discovery)
+#   docker compose -f docker/compose.yaml down --volumes
+name: orchester-s4
+
+x-machine: &machine
+  image: orchester-s4-machine
+  build: .
+  cap_add: [NET_ADMIN]
+  volumes:
+    - ${SPIKE_BIN:-../target/release}:/spike:ro
+    - shared:/shared
+
+# Not `internal`, and `nat-unprotected`: Docker (28+) drops packets for a
+# container's address that arrive on another network's bridge ("direct
+# routing protection"), which is every packet a node sends to the public
+# network through its router. The nodes' default route is their router, not
+# Docker's gateway.
+x-network: &network
+  driver_opts:
+    com.docker.network.bridge.gateway_mode_ipv4: nat-unprotected
+
+networks:
+  public:
+    <<: *network
+    ipam: { config: [{ subnet: 10.10.0.0/24 }] }
+  lan_a:
+    <<: *network
+    ipam: { config: [{ subnet: 10.20.0.0/24 }] }
+  lan_b:
+    <<: *network
+    ipam: { config: [{ subnet: 10.30.0.0/24 }] }
+
+volumes:
+  shared:
+
+services:
+  relay:
+    <<: *machine
+    command: ["/spike/spike-s4", "relay", "/shared", "10.10.0.10"]
+    networks: { public: { ipv4_address: 10.10.0.10 } }
+
+  router_a:
+    <<: *machine
+    command: ["router"]
+    environment: { NAT: "${NAT:-cone}" }
+    sysctls: { net.ipv4.ip_forward: 1 }
+    networks:
+      public: { ipv4_address: 10.10.0.2 }
+      lan_a: { ipv4_address: 10.20.0.2 }
+
+  router_b:
+    <<: *machine
+    command: ["router"]
+    environment: { NAT: "${NAT:-cone}" }
+    sysctls: { net.ipv4.ip_forward: 1 }
+    networks:
+      public: { ipv4_address: 10.10.0.3 }
+      lan_b: { ipv4_address: 10.30.0.2 }
+
+  node_a:
+    <<: *machine
+    command: ["node", "node", "/shared", "a"]
+    environment: { GATEWAY: 10.20.0.2, QAD: "${QAD:-on}" }
+    depends_on: [relay, router_a]
+    networks: { lan_a: { ipv4_address: 10.20.0.10 } }
+
+  node_b:
+    <<: *machine
+    command: ["node", "node", "/shared", "b", "a", "--mb-per-s", "${MB_PER_S:-10}"]
+    environment: { GATEWAY: 10.30.0.2, QAD: "${QAD:-on}" }
+    depends_on: [relay, router_b, node_a]
+    networks: { lan_b: { ipv4_address: 10.30.0.10 } }

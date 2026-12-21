@@ -300,3 +300,10 @@ delete earlier entries. Format:
 - Tests: `cluster_state::tests::an_announced_operation_is_fetched_from_the_announcer` (two nodes holding the state document without syncing it, joined only on the gossip topics), red first with `--red` (announcements not followed).
 - Verified: `scripts/done-when D2.4` passes; the full `just e2e` passes (25 passed).
 - Ruling: the announcement goes out after `submit` released its turn lock — a slow broadcast must not hold up reads of the state document — none.
+
+## 2026-12-21 19:40 UTC — S4 — done
+- Spike `spikes/s4/` (scratch crate outside the workspace, `local` mode plus a Docker compose setup with a public network and two masquerading LANs) and `docs/findings/S4.md`. Verdict: works with changes.
+- Findings: `iroh-relay` 1.0.3 (feature `server`) runs in the daemon's process next to the endpoint; HTTPS on TCP can share the endpoint's UDP port number, but QUIC address discovery needs its own UDP port and is required (without it NATed nodes never get online). A self-signed certificate pinned by SHA-256 through `ca_tls_config(CaTlsConfig::custom_server_cert_verifier(..))` works; the relay's node key cannot be used (the relay handshake authenticates only the client); plain HTTP works but leaves the relay connection unauthenticated. With member relays only and no n0 services, two nodes behind cone NAT hole-punch to a direct path within 1 s; behind symmetric NAT they stay relayed (10 MB/s). Relay cost: ~0.2 % CPU and ~19 MiB idle, ~5 % of one core at 10 MB/s relayed. `AccessControl::on_connect` refuses non-members by node id.
+- Changes for D2.5: `RelayReport` needs the QAD port; the reachability check covers both ports; pins live in shared state the verifier reads; the e2e compose networks need `nat-unprotected`, a router default route and a router that drops unsolicited inbound packets.
+- Verified: `scripts/done-when S4` passes; `just check` and the full `just e2e` (25 passed) pass.
+- Ruling: the spike's relay admits node ids from a shared file instead of a real member list — the access hook only sees a node id either way — none.
