@@ -10,4 +10,6 @@ pub(crate) struct Node {
     pub(crate) state: ClusterState,
     /// The members' addresses the endpoint dials them by (D2.1).
     pub(crate) lookup: iroh::address_lookup::MemoryLookup,
+    /// The node's gossip topics (D2.3).
+    pub(crate) topics: crate::gossip::Topics,
 }

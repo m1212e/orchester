@@ -17,6 +17,7 @@ pub(crate) struct TestNode {
     pub(crate) endpoint: iroh::Endpoint,
     pub(crate) blobs: iroh_blobs::store::mem::MemStore,
     pub(crate) docs: Docs,
+    pub(crate) gossip: Gossip,
     pub(crate) _router: iroh::protocol::Router,
 }
 
@@ -71,7 +72,9 @@ pub(crate) async fn test_node_with_lookup(
         .await
         .expect("endpoint should bind");
     let blobs = iroh_blobs::store::mem::MemStore::new();
-    let gossip = Gossip::builder().spawn(endpoint.clone());
+    let gossip = Gossip::builder()
+        .max_message_size(crate::gossip::MAX_GOSSIP_FRAME)
+        .spawn(endpoint.clone());
     let docs = Docs::memory()
         .spawn(endpoint.clone(), (*blobs).clone(), gossip.clone())
         .await
@@ -82,7 +85,7 @@ pub(crate) async fn test_node_with_lookup(
             iroh_blobs::ALPN,
             iroh_blobs::BlobsProtocol::new(&blobs, None),
         )
-        .accept(iroh_gossip::ALPN, gossip)
+        .accept(iroh_gossip::ALPN, gossip.clone())
         .accept(iroh_docs::ALPN, docs.clone())
         .spawn();
 
@@ -93,6 +96,7 @@ pub(crate) async fn test_node_with_lookup(
         endpoint,
         blobs,
         docs,
+        gossip,
         _router: router,
     }
 }

@@ -5,8 +5,6 @@ pub mod cluster_id;
 mod cluster_state;
 pub mod control;
 mod gate;
-// Used by the topics D2.3 joins.
-#[cfg_attr(not(test), allow(dead_code))]
 mod gossip;
 pub mod join;
 mod limit;
@@ -40,6 +38,7 @@ use cluster_id::ClusterId;
 use cluster_state::ClusterState;
 use control::ControlServer;
 use gate::MembershipGate;
+use gossip::Topics;
 use join::JoinProtocol;
 use limit::ConnectionLimit;
 use node::Node;
@@ -123,7 +122,9 @@ pub async fn run_until(
     tracing::info!(node_id = %endpoint.id(), "starting orchester daemon");
 
     let blobs = FsStore::load(config.iroh_blobs_path()).await?;
-    let gossip = Gossip::builder().spawn(endpoint.clone());
+    let gossip = Gossip::builder()
+        .max_message_size(gossip::MAX_GOSSIP_FRAME)
+        .spawn(endpoint.clone());
     std::fs::create_dir_all(config.iroh_docs_path())?;
     let docs = Docs::persistent(config.iroh_docs_path())
         .spawn(endpoint.clone(), (*blobs).clone(), gossip.clone())
@@ -135,10 +136,20 @@ pub async fn run_until(
         anyhow::bail!("{REMOVED}");
     }
     gate.set_members(node_registry.clone());
+    // A joining node lists no members before its first sync; `keep_fresh`
+    // joins them on every topic once they are synced.
+    let topics = Topics::join(
+        &gossip,
+        cluster_id,
+        registry_key.clone(),
+        node_registry.clone(),
+    )
+    .await?;
     let node = Node {
         registry: node_registry.clone(),
         state: ClusterState::new(&node_registry),
         lookup: lookup.clone(),
+        topics,
     };
 
     tokio::spawn(watch_rotations(node_registry.clone(), node.state.clone()));
@@ -200,11 +211,15 @@ pub async fn run_until(
         node_registry.finish_first_sync(db, first_sync).await?;
     }
     node_registry.start_sync(endpoint.id()).await?;
+    let topics = node.topics.clone();
     tokio::spawn(peers::keep_fresh(
         node.lookup.clone(),
         node_registry.clone(),
         own_id,
-        |_| {},
+        move |members| {
+            let topics = topics.clone();
+            tokio::spawn(async move { topics.join_peers(members).await });
+        },
     ));
     // After the first sync, so a joining node folds what it synced.
     node.state.open(db, &docs).await?;

@@ -286,3 +286,11 @@ delete earlier entries. Format:
 - Verified: `scripts/done-when D2.2` passes.
 - Ruling: the 64-byte signature is serialized as postcard bytes (a length prefix, then 64 bytes) — serde has no impls for arrays above 32 — one byte more per message.
 - Ruling: `gossip` is `allow(dead_code)` outside tests until D2.3 uses it — `just check` denies warnings — none.
+
+## 2026-12-21 18:15 UTC — D2.3 — done
+- `gossip::Topics` (`Node::topics`): `join(gossip, cluster_id, key, registry)` subscribes to every `Topic` with the listed members as bootstrap and spawns one receiver per topic, which opens each envelope and hands `(sender, payload)` of other members (`Members::is_member`) to a `tokio::sync::broadcast` channel; invalid, own and non-member messages are dropped with a `debug` log. `broadcast(topic, payload)` seals and broadcasts; `subscribe(topic)`; `join_peers(members)` asks every topic to join members not asked before, called from `peers::keep_fresh`'s callback. The daemon's gossip takes frames up to 64 KiB + 1 KiB (`MAX_GOSSIP_FRAME`); `test_support` nodes expose their `Gossip`.
+- Tests: the three named `gossip::tests`, red first with `--red` (`join` stubbed by `todo!`); the non-member test also fails when the membership check is left out.
+- Verified: `scripts/done-when D2.3` passes, including `just check` and the full `just e2e` (25 passed).
+- Ruling: the topics are joined before the router starts (with the members listed then), not after the first sync — the client protocol on the router takes the `Node` handle, which holds the topics; a joining node lists no members before its first sync, and `keep_fresh` joins them on every topic right after — none.
+- Ruling: gossip frames may be 1 KiB larger than an envelope's 64 KiB — iroh-gossip's 4 KiB default cannot carry the spec's 64 KiB messages, and its frame adds a header — none.
+- Ruling: `broadcast`, `subscribe` and `seal` are `allow(dead_code)` outside tests until D2.4 uses them — none.
