@@ -196,7 +196,10 @@ async fn add(args: &AddArgs, config: &AppConfig) -> anyhow::Result<()> {
         .out
         .clone()
         .unwrap_or_else(|| PathBuf::from(format!("{}.biscuit", args.name)));
-    write_private(&out, token.to_base64()?.as_bytes())?;
+    // The root key goes with the token: a node joined with a token of this
+    // key learns the root key from it (D4.8).
+    let contents = crate::root_key::token_file(&token.to_base64()?, &root)?;
+    write_private(&out, contents.as_bytes())?;
 
     let root_signer = SigningKey {
         key: root,

@@ -382,6 +382,11 @@ impl ClusterState {
             state::fold(&ops, &self.authority())
         };
         self.report(&snapshot);
+        // New delegated joins and removals are refused once their token is
+        // revoked (D4.8).
+        self.inner
+            .registry
+            .set_revoked(snapshot.revoked_ids.clone());
         self.inner.snapshot.send_replace(Arc::new(snapshot));
     }
 

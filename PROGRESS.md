@@ -232,3 +232,16 @@ delete earlier entries. Format:
 - Ruling: `root-key rotate` takes the root-only `--pubkey` (`RootPubkeyArgs`), not `RootKeyArgs` with `--token`; without `--pubkey` the old key is the one agent key that is not the new one — only the root key rotates (§7), and the agent holds both keys — none.
 - Ruling: hidden `orchester op root --local` for the SSH reads — the spec names the control requests but no SSH plumbing for them — none.
 - Ruling: `RemoveNode` errors are sent with their causes — the spec's e2e text "not signed by the cluster's root key" is the cause of "The node removal is not valid", which an existing e2e test also expects — longer error messages.
+
+## 2026-12-21 15:40 UTC — D4.8 — done
+- `signed.rs`: `Endorsable` (the claims' own time for the token's `time` fact), `Endorsed<C> { statement, token }` and `Statement<C>` with `verify(roots, right, revoked)` (`state::auth::check_statement_token`: rooted in one of `roots`, `holder` = signer, `right(<right>)`, `all_spaces(true)`). `Snapshot.revoked_ids` (appended) carries the pre-pass's revocation ids; `ClusterState` hands them to the registry after every fold.
+- Join: `JoinClaims` is `Endorsable` (time = `expires_at`); `EndorsedJoinToken`; `AnyJoinToken` (root or endorsed with its root key) for `join_cluster`; `JoinProtocol` accepts an `EndorsedJoinRequest` and `NodeRegistry::admit_endorsed` stores it under `members-endorsed/` (current root key, snapshot revocations). `is_recorded_member` also reads `members-endorsed/` (current key, no revocations).
+- Removal: `RemovalClaimsV2 { cluster_id, node_id, signed_at }`, `EndorsedRemoval`, `AnyRemoval`; `remove_any` writes `removed-nodes/` or `removed-nodes-endorsed/`; `removal_of`, `removal_candidates` and `RemovalNotices` read both (every chain key, no revocations); the control socket's `RemoveNode` takes either (`verify_new_removal`: current key, snapshot revocations); `control::remove_node_any`.
+- CLI: `token generate`, `join <target>` and `node remove` take `RootKeyArgs` (`--pubkey`, `--token`). `keys add` writes `root <root key>` as the token file's second line; `read_token` reads the first line.
+- Tests: the six named unit tests and e2e `a_delegated_key_joins_and_removes_a_node`, red first with `--red --e2e` (`Endorsed::sign`/`verify` stubbed by `todo!`).
+- Verified: `scripts/done-when D4.8` (`just check` and the full `just e2e`).
+- Ruling: the delegated join token's text carries the root key, taken from the token file (docs/questions.md Q31) — a Biscuit cannot name its root key, and the joining node must not take it from the node that answers — the token file format changes.
+- Ruling: a new removal through `RemoveNode` is a new action: current root key and the snapshot's revocations (docs/questions.md Q32) — like D4.6's new root removals; stored removals stay valid forever — none.
+- Ruling: `join --token-file` (this machine joins) refuses `--token` with a clear error — the delegated token only signs a join token for another machine — none.
+- Ruling: an `EndorsedJoinRequest` is taken only if it uses up every byte, else the bytes are a `JoinRequest`, and `AnyRemoval` the same — the wire layouts of root requests and removals stay as they are — none.
+- Open: a node that joins after a root rotation does not know the retired keys (docs/questions.md Q33).

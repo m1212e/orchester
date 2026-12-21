@@ -88,7 +88,7 @@ impl TestCluster {
             &self.root_key,
             &JoinClaims::new(self.cluster_id, node_id, Duration::from_secs(60)),
         );
-        join_cluster(&db, &config, &token, &[peer]).await?;
+        join_cluster(&db, &config, &token.into(), &[peer]).await?;
 
         self.nodes.push(TestNode::start(dir, config, db).await?);
         Ok(self.nodes.last().expect("a node was just added"))

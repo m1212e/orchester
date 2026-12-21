@@ -1,16 +1,17 @@
 use clap::{Args, Subcommand};
 use daemon::cluster_id::ClusterId;
-use daemon::join::{JoinClaims, JoinToken, MAX_TOKEN_VALIDITY};
+use daemon::join::{AnyJoinToken, JoinClaims, MAX_TOKEN_VALIDITY};
+use daemon::signed::Statement;
 use orchester_config::AppConfig;
 use std::time::Duration;
 
 use crate::join::Peer;
 use crate::known_nodes::{self, KnownNodes};
-use crate::root_key::{self, RootPubkeyArgs};
+use crate::root_key::{self, RootKeyArgs};
 
 #[derive(Subcommand, Debug)]
 pub enum TokenCommand {
-    /// sign a token that lets one node join the cluster, with the root key in the SSH agent.
+    /// sign a token that lets one node join the cluster, with the root key in the SSH agent or a delegated key with the `join` right.
     Generate {
         #[arg(
             long,
@@ -21,7 +22,7 @@ pub enum TokenCommand {
         #[command(flatten)]
         token: TokenArgs,
         #[command(flatten)]
-        root_key: RootPubkeyArgs,
+        root_key: RootKeyArgs,
     },
 }
 
@@ -59,7 +60,7 @@ pub fn handle(command: &TokenCommand, config: &AppConfig) -> anyhow::Result<()> 
 fn generate(
     node: iroh::PublicKey,
     token_args: &TokenArgs,
-    root_key: &RootPubkeyArgs,
+    root_key: &RootKeyArgs,
     config: &AppConfig,
 ) -> anyhow::Result<()> {
     let (known, cluster_id) = known_cluster(config)?;
@@ -95,17 +96,29 @@ pub fn known_cluster(config: &AppConfig) -> anyhow::Result<(KnownNodes, ClusterI
 }
 
 /// Signs a new join token for one node of the given cluster with the root key
-/// in the SSH agent.
+/// in the SSH agent, or with `--token` as a delegated key (D4.8); a
+/// delegated key's join token carries the root key from its token file.
 pub fn sign(
     token: &TokenArgs,
-    root_key: &RootPubkeyArgs,
+    root_key: &RootKeyArgs,
     cluster_id: ClusterId,
     node: iroh::PublicKey,
-) -> anyhow::Result<JoinToken> {
-    root_key::sign(
-        &root_key.args(),
-        &JoinClaims::new(cluster_id, node, token.expires),
-    )
+) -> anyhow::Result<AnyJoinToken> {
+    let signer = root_key.resolve()?;
+    let claims = JoinClaims::new(cluster_id, node, token.expires);
+    match root_key::sign_statement(&signer, &claims)? {
+        Statement::Root(token) => Ok(AnyJoinToken::Root(token)),
+        Statement::Endorsed(token) => {
+            let path = root_key
+                .token
+                .as_deref()
+                .expect("an endorsed statement comes from --token");
+            Ok(AnyJoinToken::Endorsed {
+                root_key: root_key::read_token_root(path)?,
+                token,
+            })
+        }
+    }
 }
 
 #[cfg(test)]

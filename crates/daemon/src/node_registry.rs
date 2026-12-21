@@ -7,7 +7,7 @@ use iroh_docs::engine::LiveEvent;
 use iroh_docs::store::Query;
 use iroh_docs::{AuthorId, ContentStatus, DocTicket, NamespaceId};
 use n0_future::{Stream, StreamExt};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use crate::cluster_id::ClusterId;
 use crate::gate::Members;
-use crate::join::JoinToken;
-use crate::removal::NodeRemoval;
+use crate::join::{EndorsedJoinToken, JoinToken};
+use crate::removal::{AnyRemoval, EndorsedRemoval, NodeRemoval};
 use crate::rotation::{RootChain, RootRotation, current_root};
 use types::NodeRegistryEntry;
 
@@ -27,6 +27,10 @@ const NODES_PREFIX: &[u8] = b"nodes/";
 const MEMBERS_PREFIX: &[u8] = b"members/";
 /// The signed removal of each node that is out of the cluster for good.
 const REMOVED_PREFIX: &[u8] = b"removed-nodes/";
+/// Join tokens and removals signed by delegated keys (D4.8): postcard
+/// `Endorsed<C>`, never read as `Signed<C>`.
+const MEMBERS_ENDORSED_PREFIX: &[u8] = b"members-endorsed/";
+const REMOVED_ENDORSED_PREFIX: &[u8] = b"removed-nodes-endorsed/";
 
 /// Root key rotations, under `root-rotations/<sequence>` (D4.5). Any member
 /// writes them; each counts on its two signatures.
@@ -56,6 +60,8 @@ pub struct NodeRegistry {
     /// The root keys after the stored rotations (D4.6), refreshed when a
     /// rotation arrives.
     chain: Arc<RwLock<RootChain>>,
+    /// The revocation ids of the current snapshot, set by `ClusterState`.
+    revoked: Arc<RwLock<BTreeSet<Vec<u8>>>>,
     cluster_id: ClusterId,
     /// The nodes that let this node join. They count as members until the
     /// first sync brought the registry, which then lists them.
@@ -123,6 +129,7 @@ impl NodeRegistry {
             author: author.id(),
             chain: Arc::new(RwLock::new(current_root(&root_key, cluster_id, &[]))),
             original_root: root_key,
+            revoked: Arc::default(),
             cluster_id,
             bootstrap: Arc::new(Mutex::new(bootstrap)),
         };
@@ -367,6 +374,35 @@ impl NodeRegistry {
         Ok(())
     }
 
+    /// Makes a node a member with a delegated key's join token (D4.8), if
+    /// it lets the node join now: rooted in the current root key, its key
+    /// not revoked in the node's snapshot.
+    pub async fn admit_endorsed(
+        &self,
+        node_id: PublicKey,
+        token: &EndorsedJoinToken,
+    ) -> anyhow::Result<()> {
+        token.verify_join(
+            &[self.root_key()],
+            &self.revoked(),
+            self.cluster_id,
+            node_id,
+        )?;
+        if self.is_removed(node_id).await? {
+            anyhow::bail!(
+                "This node was removed from the cluster. Set it up again so it gets a new node id."
+            );
+        }
+        self.doc
+            .set_bytes(
+                self.author,
+                prefixed_key(MEMBERS_ENDORSED_PREFIX, &node_id),
+                token.to_bytes()?,
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Makes a node a member, if its join token lets it join now.
     pub async fn admit(&self, node_id: PublicKey, token: &JoinToken) -> anyhow::Result<()> {
         token.verify_join(&self.root_key(), self.cluster_id, node_id)?;
@@ -388,36 +424,53 @@ impl NodeRegistry {
 
     /// Checks that the current root key signed a removal for this cluster
     /// and returns the node it removes: what a new removal needs.
+    #[cfg(test)]
     pub fn verify_removal(&self, removal: &NodeRemoval) -> anyhow::Result<PublicKey> {
         removal.verify_for(&self.root_key(), self.cluster_id)
     }
 
-    /// Checks that the current root key or a retired one signed a removal
-    /// for this cluster: a removal is forever, so one signed before a
-    /// rotation still counts.
-    pub(crate) fn verify_stored_removal(&self, removal: &NodeRemoval) -> anyhow::Result<PublicKey> {
-        let chain = self.root_chain();
-        let mut error = None;
-        for key in chain.all_keys() {
-            match removal.verify_for(&key, self.cluster_id) {
-                Ok(node_id) => return Ok(node_id),
-                Err(e) => error = error.or(Some(e)),
-            }
-        }
-        Err(error.expect("the chain holds the current key"))
+    /// Checks a new removal, by the root key or a delegated key (D4.8): the
+    /// current root key only, and an endorsed one must not be revoked.
+    pub fn verify_new_removal(&self, removal: &AnyRemoval) -> anyhow::Result<PublicKey> {
+        removal.verify_for(&[self.root_key()], &self.revoked(), self.cluster_id)
+    }
+
+    /// Checks a removal as stored: by the current root key or a retired
+    /// one, or endorsed by a key whose token any of them minted, revoked or
+    /// not. A removal only takes rights away, so it is forever (D4.8).
+    pub(crate) fn verify_any_stored_removal(
+        &self,
+        removal: &AnyRemoval,
+    ) -> anyhow::Result<PublicKey> {
+        removal.verify_for(
+            &self.root_chain().all_keys(),
+            &BTreeSet::new(),
+            self.cluster_id,
+        )
     }
 
     /// Records a node's removal. Returns false if it is not a member.
+    #[cfg(test)]
     pub async fn remove(&self, removal: &NodeRemoval) -> anyhow::Result<bool> {
-        let node_id = self.verify_stored_removal(removal)?;
+        self.remove_any(&AnyRemoval::Root(removal.clone())).await
+    }
+
+    /// Records a node's removal, by the root key under `removed-nodes/` or
+    /// endorsed under `removed-nodes-endorsed/`. Returns false if it is not
+    /// a member.
+    pub async fn remove_any(&self, removal: &AnyRemoval) -> anyhow::Result<bool> {
+        let node_id = self.verify_any_stored_removal(removal)?;
         if !self.is_member(node_id).await? {
             return Ok(false);
         }
-
+        let prefix = match removal {
+            AnyRemoval::Root(_) => REMOVED_PREFIX,
+            AnyRemoval::Endorsed(_) => REMOVED_ENDORSED_PREFIX,
+        };
         self.doc
             .set_bytes(
                 self.author,
-                prefixed_key(REMOVED_PREFIX, &node_id),
+                prefixed_key(prefix, &node_id),
                 removal.to_bytes()?,
             )
             .await?;
@@ -428,16 +481,41 @@ impl NodeRegistry {
         Ok(self.removal_of(node_id).await?.is_some())
     }
 
-    /// The removal signed by the root key that put the node out of the
-    /// cluster, if it was removed.
-    pub async fn removal_of(&self, node_id: PublicKey) -> anyhow::Result<Option<NodeRemoval>> {
-        self.find_valid(REMOVED_PREFIX, node_id, |bytes| {
-            let removal = NodeRemoval::from_bytes(bytes)?;
-            let removed = self.verify_stored_removal(&removal)?;
+    /// The removal that put the node out of the cluster, if it was removed:
+    /// a root removal under `removed-nodes/` or an endorsed one under
+    /// `removed-nodes-endorsed/`, each read only as its own kind.
+    pub async fn removal_of(&self, node_id: PublicKey) -> anyhow::Result<Option<AnyRemoval>> {
+        let check = |removal: AnyRemoval| {
+            let removed = self.verify_any_stored_removal(&removal)?;
             anyhow::ensure!(removed == node_id, "the removal is for another node");
             Ok(removal)
+        };
+        if let Some(removal) = self
+            .find_valid(REMOVED_PREFIX, node_id, |bytes| {
+                check(AnyRemoval::Root(NodeRemoval::from_bytes(bytes)?))
+            })
+            .await?
+        {
+            return Ok(Some(removal));
+        }
+        self.find_valid(REMOVED_ENDORSED_PREFIX, node_id, |bytes| {
+            check(AnyRemoval::Endorsed(EndorsedRemoval::from_bytes(bytes)?))
         })
         .await
+    }
+
+    /// The token revocation ids of the node's current snapshot (D4.4), for
+    /// new actions of delegated keys.
+    pub(crate) fn revoked(&self) -> BTreeSet<Vec<u8>> {
+        self.revoked
+            .read()
+            .expect("revoked lock is not poisoned")
+            .clone()
+    }
+
+    /// Takes the revocation ids of a new snapshot.
+    pub(crate) fn set_revoked(&self, revoked: BTreeSet<Vec<u8>>) {
+        *self.revoked.write().expect("revoked lock is not poisoned") = revoked;
     }
 
     /// The addresses a node last reported for itself, member or not.
@@ -473,7 +551,10 @@ impl NodeRegistry {
                 LiveEvent::ContentReady { hash } => return pending.remove(&hash),
                 _ => return None,
             };
-            let id = entry.key().strip_prefix(REMOVED_PREFIX)?;
+            let id = entry
+                .key()
+                .strip_prefix(REMOVED_PREFIX)
+                .or_else(|| entry.key().strip_prefix(REMOVED_ENDORSED_PREFIX))?;
             let id: PublicKey = std::str::from_utf8(id).ok()?.parse().ok()?;
             if ready {
                 Some(id)
@@ -613,7 +694,22 @@ impl NodeRegistry {
                 )
             })
             .await?;
-        Ok(token.is_some())
+        if token.is_some() {
+            return Ok(true);
+        }
+        // A node admitted with a delegated token stays a member when that
+        // key is revoked later (D4.8).
+        let endorsed = self
+            .find_valid(MEMBERS_ENDORSED_PREFIX, node_id, |bytes| {
+                EndorsedJoinToken::from_bytes(bytes)?.verify_member(
+                    std::slice::from_ref(&chain.current),
+                    &BTreeSet::new(),
+                    self.cluster_id,
+                    node_id,
+                )
+            })
+            .await?;
+        Ok(endorsed.is_some())
     }
 }
 
@@ -1221,5 +1317,133 @@ mod tests {
         write_as_other_member(&registry, &node.docs, broken, b"\xff".to_vec()).await;
 
         assert_eq!(registry.list_nodes().await.unwrap().len(), 1);
+    }
+
+    const DELEGATED: &str = "right(\"join\");\nright(\"remove-node\");\nall_spaces(true);";
+
+    fn endorsed_token(
+        key: &PrivateKey,
+        token: &[u8],
+        cluster_id: ClusterId,
+        node_id: PublicKey,
+    ) -> EndorsedJoinToken {
+        EndorsedJoinToken::sign(
+            key,
+            token.to_vec(),
+            &JoinClaims::new(cluster_id, node_id, Duration::from_secs(60)),
+        )
+    }
+
+    /// The revocation ids of a delegated token of `root`.
+    fn revocation_ids(root: &PrivateKey, key: &PrivateKey, token: &[u8]) -> BTreeSet<Vec<u8>> {
+        state::auth::check_statement_token(
+            token,
+            &[root.public_key().clone()],
+            key.public_key(),
+            "join",
+            0,
+        )
+        .unwrap()
+        .into_iter()
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn an_endorsed_value_under_the_plain_prefix_is_ignored() {
+        let root = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&root);
+        let registry = node.registry().await;
+        let (key, token) = crate::signed::tests::delegated(&root, DELEGATED);
+        let joining = stranger();
+
+        let endorsed = endorsed_token(&key, &token, cluster_id, joining);
+        write_as_other_member(
+            &registry,
+            &node.docs,
+            prefixed_key(MEMBERS_PREFIX, &joining),
+            endorsed.to_bytes().unwrap(),
+        )
+        .await;
+
+        assert!(!registry.is_member(joining).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_node_admitted_with_a_delegated_token_is_a_member() {
+        let root = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&root);
+        let registry = node.registry().await;
+        let (key, token) = crate::signed::tests::delegated(&root, DELEGATED);
+        let joining = stranger();
+
+        registry
+            .admit_endorsed(joining, &endorsed_token(&key, &token, cluster_id, joining))
+            .await
+            .unwrap();
+        assert!(registry.is_member(joining).await.unwrap());
+
+        // Revoking the key later keeps the node a member.
+        registry.set_revoked(revocation_ids(&root, &key, &token));
+        assert!(registry.is_member(joining).await.unwrap());
+
+        // A token without the right admits nobody.
+        let (other, weak) =
+            crate::signed::tests::delegated(&root, "right(\"deploy\");\nall_spaces(true);");
+        let refused = stranger();
+        assert!(
+            registry
+                .admit_endorsed(refused, &endorsed_token(&other, &weak, cluster_id, refused))
+                .await
+                .is_err()
+        );
+        assert!(!registry.is_member(refused).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_endorsed_removal_survives_the_revocation_of_its_key() {
+        let root = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&root);
+        let registry = node.registry().await;
+        let (key, delegation) = crate::signed::tests::delegated(&root, DELEGATED);
+        let x = stranger();
+        registry
+            .admit(x, &token(&root, cluster_id, x))
+            .await
+            .unwrap();
+
+        let removal = AnyRemoval::Endorsed(EndorsedRemoval::sign(
+            &key,
+            delegation.clone(),
+            &crate::removal::RemovalClaimsV2::new(cluster_id, x),
+        ));
+        assert_eq!(registry.verify_new_removal(&removal).unwrap(), x);
+        assert!(registry.remove_any(&removal).await.unwrap());
+        assert!(!registry.is_member(x).await.unwrap());
+
+        registry.set_revoked(revocation_ids(&root, &key, &delegation));
+        assert!(registry.verify_new_removal(&removal).is_err());
+        assert!(registry.is_removed(x).await.unwrap());
+        assert!(!registry.is_member(x).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn admit_refuses_an_endorsed_token_of_a_revoked_key() {
+        let root = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&root);
+        let registry = node.registry().await;
+        let (key, token) = crate::signed::tests::delegated(&root, DELEGATED);
+        let joining = stranger();
+
+        registry.set_revoked(revocation_ids(&root, &key, &token));
+        let error = registry
+            .admit_endorsed(joining, &endorsed_token(&key, &token, cluster_id, joining))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("revoked"), "{error:#}");
+        assert!(!registry.is_member(joining).await.unwrap());
     }
 }

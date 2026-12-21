@@ -1,6 +1,6 @@
 use anyhow::Context;
 use clap::Args;
-use daemon::join::{JoinToken, join_cluster};
+use daemon::join::{AnyJoinToken, join_cluster};
 use db::Db;
 use iroh::{EndpointAddr, TransportAddr};
 use orchester_config::AppConfig;
@@ -12,7 +12,7 @@ use std::str::FromStr;
 use crate::init;
 use crate::known_nodes::{self, KnownNode};
 use crate::remote::{Remote, RemoteArgs};
-use crate::root_key::RootPubkeyArgs;
+use crate::root_key::RootKeyArgs;
 use crate::token::{self, TokenArgs};
 
 #[derive(Args, Debug)]
@@ -39,7 +39,7 @@ pub struct JoinArgs {
     #[command(flatten)]
     pub token: TokenArgs,
     #[command(flatten)]
-    pub root_key: RootPubkeyArgs,
+    pub root_key: RootKeyArgs,
     #[command(flatten)]
     pub remote: RemoteArgs,
 }
@@ -48,8 +48,13 @@ pub async fn handle(args: &JoinArgs, config: &AppConfig) -> anyhow::Result<()> {
     match (&args.target, &args.token_file) {
         (Some(target), _) => join_remote(args, target, config),
         (None, Some(path)) => {
+            if args.root_key.token.is_some() {
+                anyhow::bail!(
+                    "--token signs a join token for another machine; this machine joins with --token-file"
+                );
+            }
             let token =
-                JoinToken::decode(&read_token(path)?).context("The join token is not valid")?;
+                AnyJoinToken::decode(&read_token(path)?).context("The join token is not valid")?;
             join_local(&token, &args.peers, config).await
         }
         (None, None) => unreachable!("clap requires a target or a token file"),
@@ -67,7 +72,11 @@ fn read_token(path: &Path) -> anyhow::Result<String> {
 
 /// Joins this machine to the cluster through the first peer that accepts
 /// the token.
-async fn join_local(token: &JoinToken, peers: &[Peer], config: &AppConfig) -> anyhow::Result<()> {
+async fn join_local(
+    token: &AnyJoinToken,
+    peers: &[Peer],
+    config: &AppConfig,
+) -> anyhow::Result<()> {
     if peers.is_empty() {
         anyhow::bail!("Pass a node of the cluster to join through with --peer NODE_ID@HOST:PORT.");
     }

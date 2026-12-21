@@ -1,6 +1,6 @@
 use anyhow::Context;
 use clap::Args;
-use daemon::signed::{Claims, SIGNATURE_HASH, Signed};
+use daemon::signed::{Claims, Endorsable, Endorsed, SIGNATURE_HASH, Signed, Statement};
 use ssh_key::public::KeyData;
 use ssh_key::{PublicKey, SshSig};
 use state::{Hlc, OPERATION_NAMESPACE, Operation, SCHEMA_VERSION, SignedOperation};
@@ -47,20 +47,66 @@ impl RootKeyArgs {
     }
 }
 
-/// Reads a delegation token file (base64, as `keys add` writes it).
+/// Reads a delegation token file as `keys add` writes it: the token in
+/// base64 on the first line, then `root <root key>`.
 pub fn read_token(path: &Path) -> anyhow::Result<Vec<u8>> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read the token in {}", path.display()))?;
-    biscuit_auth::UnverifiedBiscuit::from_base64(text.trim())
+    let text = read_token_file(path)?;
+    let first = text.lines().map(str::trim).find(|line| !line.is_empty());
+    biscuit_auth::UnverifiedBiscuit::from_base64(first.unwrap_or_default())
         .and_then(|token| token.to_vec())
         .map_err(|e| anyhow::anyhow!("{} holds no delegation token: {e}", path.display()))
 }
 
-/// Signs claims with the root key in the SSH agent. The private key never
-/// leaves the agent.
-pub fn sign<C: Claims>(args: &RootKeyArgs, claims: &C) -> anyhow::Result<Signed<C>> {
-    let key = init::root_key_from_agent(args.pubkey.as_deref())?;
-    sign_as(&key, claims)
+/// The root key a delegation token file names, which a joining node needs:
+/// the token itself cannot name the key it is rooted in (D4.8).
+pub fn read_token_root(path: &Path) -> anyhow::Result<PublicKey> {
+    let text = read_token_file(path)?;
+    let line = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(TOKEN_ROOT_LINE))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} does not name the root key. Add a line `root <root public key>` to it.",
+                path.display()
+            )
+        })?;
+    PublicKey::from_openssh(line.trim())
+        .with_context(|| format!("{} names no valid root key", path.display()))
+}
+
+/// The line of a token file that names the root key starts with this.
+pub const TOKEN_ROOT_LINE: &str = "root ";
+
+/// The contents of a token file for `token`, minted by `root`.
+pub fn token_file(token_base64: &str, root: &PublicKey) -> anyhow::Result<String> {
+    let mut root = root.clone();
+    root.set_comment("");
+    Ok(format!(
+        "{token_base64}\n{TOKEN_ROOT_LINE}{}\n",
+        root.to_openssh()?
+    ))
+}
+
+fn read_token_file(path: &Path) -> anyhow::Result<String> {
+    std::fs::read_to_string(path)
+        .with_context(|| format!("Failed to read the token in {}", path.display()))
+}
+
+/// Signs claims as the key [`RootKeyArgs`] picked: a root statement, or
+/// with `--token` one endorsed by the delegated key's token (D4.8).
+pub fn sign_statement<C: Endorsable>(
+    signer: &SigningKey,
+    claims: &C,
+) -> anyhow::Result<Statement<C>> {
+    let statement = sign_as(&signer.key, claims)?;
+    Ok(if signer.token.is_empty() {
+        Statement::Root(statement)
+    } else {
+        Statement::Endorsed(Endorsed {
+            statement,
+            token: signer.token.clone(),
+        })
+    })
 }
 
 /// Signs claims with `key`, held in the SSH agent.

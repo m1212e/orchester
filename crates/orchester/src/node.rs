@@ -1,18 +1,19 @@
 use anyhow::Context;
 use clap::{Args, Subcommand};
+use daemon::cluster_id::ClusterId;
 use daemon::control;
-use daemon::removal::{NodeRemoval, RemovalClaims};
+use daemon::removal::{AnyRemoval, RemovalClaims, RemovalClaimsV2};
 use orchester_config::AppConfig;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::remote::{TargetArgs, on_any_node};
-use crate::root_key::{self, RootPubkeyArgs};
+use crate::root_key::{self, RootKeyArgs};
 use crate::token;
 
 #[derive(Subcommand, Debug)]
 pub enum NodeCommand {
-    /// remove a node from the cluster, signed with the root key in the SSH agent. It loses its connections right away and cannot join again with its current node id.
+    /// remove a node from the cluster, signed with the root key in the SSH agent or a delegated key with the `remove-node` right. It loses its connections right away and cannot join again with its current node id.
     Remove {
         #[command(flatten)]
         remove_args: RemoveArgs,
@@ -41,7 +42,7 @@ pub struct RemoveArgs {
     #[arg(long, hide = true, requires = "local")]
     pub removal_file: Option<PathBuf>,
     #[command(flatten)]
-    pub root_key: RootPubkeyArgs,
+    pub root_key: RootKeyArgs,
 }
 
 pub async fn handle(command: &NodeCommand, config: &AppConfig) -> anyhow::Result<()> {
@@ -59,7 +60,7 @@ pub async fn handle(command: &NodeCommand, config: &AppConfig) -> anyhow::Result
 async fn remove_local(args: &RemoveArgs, config: &AppConfig) -> anyhow::Result<()> {
     let socket_path = config.control_socket_path();
     let removal = match &args.removal_file {
-        Some(path) => NodeRemoval::decode(&read_removal(path)?)?,
+        Some(path) => AnyRemoval::decode(&read_removal(path)?)?,
         None => {
             let info = control::node_info(&socket_path)
                 .await
@@ -67,14 +68,11 @@ async fn remove_local(args: &RemoveArgs, config: &AppConfig) -> anyhow::Result<(
             let cluster_id = info
                 .cluster_id
                 .ok_or_else(|| anyhow::anyhow!("This node is not part of a cluster."))?;
-            root_key::sign(
-                &args.root_key.args(),
-                &RemovalClaims::new(cluster_id, args.node_id),
-            )?
+            sign_removal(&args.root_key, cluster_id, args.node_id)?
         }
     };
 
-    let removed = control::remove_node(&socket_path, &removal)
+    let removed = control::remove_node_any(&socket_path, &removal)
         .await
         .context("Could not remove the node through the daemon on this machine")?;
     if removed != args.node_id {
@@ -102,11 +100,7 @@ fn remove_remote(args: &RemoveArgs, config: &AppConfig) -> anyhow::Result<()> {
     let (mut known, cluster_id) = token::known_cluster(config)?;
     let node_id = args.node_id.to_string();
 
-    let removal = root_key::sign(
-        &args.root_key.args(),
-        &RemovalClaims::new(cluster_id, args.node_id),
-    )?
-    .encode()?;
+    let removal = sign_removal(&args.root_key, cluster_id, args.node_id)?.encode()?;
 
     on_any_node(&args.target, &known, Some(&node_id), |remote| {
         remote.remove_node(&args.node_id, &removal)
@@ -120,4 +114,23 @@ fn remove_remote(args: &RemoveArgs, config: &AppConfig) -> anyhow::Result<()> {
         println!("Removed it from {}", path.display());
     }
     Ok(())
+}
+
+/// Signs a removal with the root key, as `RemovalClaims`, or with `--token`
+/// as a delegated key, as `RemovalClaimsV2` (D4.8).
+fn sign_removal(
+    args: &RootKeyArgs,
+    cluster_id: ClusterId,
+    node_id: iroh::PublicKey,
+) -> anyhow::Result<AnyRemoval> {
+    let signer = args.resolve()?;
+    if signer.token.is_empty() {
+        let claims = RemovalClaims::new(cluster_id, node_id);
+        return Ok(AnyRemoval::Root(root_key::sign_as(&signer.key, &claims)?));
+    }
+    let claims = RemovalClaimsV2::new(cluster_id, node_id);
+    match root_key::sign_statement(&signer, &claims)? {
+        daemon::signed::Statement::Endorsed(removal) => Ok(AnyRemoval::Endorsed(removal)),
+        daemon::signed::Statement::Root(_) => unreachable!("signed with a token"),
+    }
 }

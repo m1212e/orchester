@@ -236,7 +236,14 @@ fn run(
     };
     let mut failed = Vec::new();
     for space in runs {
-        failed.extend(run_once(biscuit, signer, operation, right, space, seconds)?);
+        failed.extend(run_once(
+            biscuit,
+            signer,
+            right,
+            needs_host_access(operation),
+            space,
+            seconds,
+        )?);
     }
     Ok(failed)
 }
@@ -244,8 +251,8 @@ fn run(
 fn run_once(
     biscuit: &Biscuit,
     signer: &PublicKey,
-    operation: &Operation,
     right: &str,
+    host_access: bool,
     space: Option<&SpacePath>,
     seconds: u64,
 ) -> Result<Vec<String>, String> {
@@ -262,7 +269,7 @@ fn run_once(
     );
     // One check per need: biscuit's `check all needs($r), right($r)` fails
     // when nothing is needed, and passes when a need is not granted.
-    if needs_host_access(operation) {
+    if host_access {
         builder = builder
             .fact(fact("needs", &[string("host-access")]))
             .map_err(error)?;
@@ -299,6 +306,45 @@ fn rule_of(check: &FailedCheck) -> String {
         FailedCheck::Block(check) => check.rule.clone(),
         FailedCheck::Authorizer(check) => check.rule.clone(),
     }
+}
+
+/// Checks the token of a statement a delegated key signed outside the
+/// state document (D4.8: join tokens, removals, sleep requests): rooted in
+/// one of `roots`, held by `signer`, granting `right` for all spaces, with
+/// `time(seconds)` taken from the statement's own time field. Returns the
+/// token's revocation ids, for the caller to check against revocations.
+pub fn check_statement_token(
+    token: &[u8],
+    roots: &[PublicKey],
+    signer: &PublicKey,
+    right: &str,
+    seconds: u64,
+) -> Result<Vec<Vec<u8>>, String> {
+    let biscuit = roots
+        .iter()
+        .filter_map(biscuit_root_key)
+        .find_map(|root| Biscuit::from(token, root).ok())
+        .ok_or("the delegation token is not signed by the root key")?;
+    let failed = run_once(&biscuit, signer, right, false, None, seconds)?;
+    match failed.first() {
+        None => Ok(biscuit.revocation_identifiers()),
+        Some(check) => Err(format!("the delegation token does not allow this: {check}")),
+    }
+}
+
+/// Mints a delegation token with a private root key at hand, for the tests
+/// of other crates: `holder(<holder>)` plus `block` in the root block.
+#[cfg(any(test, feature = "test-util"))]
+pub fn mint_for_tests(root: &ssh_key::PrivateKey, holder: &PublicKey, block: &str) -> Vec<u8> {
+    let keypair = root.key_data().ed25519().expect("an Ed25519 test key");
+    let private =
+        biscuit_auth::PrivateKey::from_bytes(&keypair.private.to_bytes(), Algorithm::Ed25519)
+            .expect("an Ed25519 private key");
+    Biscuit::builder()
+        .code(format!("holder(\"{}\");\n{block}", key_text(holder)))
+        .and_then(|builder| builder.build(&private))
+        .and_then(|token| token.to_vec())
+        .expect("the test token builds")
 }
 
 /// The revocation ids of a token rooted in the root key, one per block; none

@@ -1,7 +1,7 @@
 //! What the fold produces.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use types::{Container, SpacePath};
 
 use crate::OpHash;
@@ -17,6 +17,9 @@ pub struct Snapshot {
     pub pruned: usize,
     /// The delegated keys, by name (D4.2).
     pub keys: BTreeMap<String, KeyInfo>,
+    /// Every token revocation id a valid `RevokeKey` names (D4.4): new
+    /// actions outside the state document (D4.8) check against them.
+    pub revoked_ids: BTreeSet<Vec<u8>>,
 }
 
 /// A delegated key as its newest `RegisterKey` records it.

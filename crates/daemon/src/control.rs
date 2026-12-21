@@ -18,7 +18,7 @@ use types::{
 use crate::cluster_id::ClusterId;
 use crate::node::Node;
 use crate::node_info::NodeInfo;
-use crate::removal::NodeRemoval;
+use crate::removal::{AnyRemoval, NodeRemoval};
 use crate::rotation::RootRotation;
 
 /// A deploy carries every container spec, so requests may be large; anything
@@ -32,11 +32,11 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     /// Checks that the root key signed the removal for this cluster and
     /// returns the node it removes.
-    fn verify_removal(&self, removal: &NodeRemoval) -> anyhow::Result<PublicKey>;
+    fn verify_removal(&self, removal: &AnyRemoval) -> anyhow::Result<PublicKey>;
     /// Returns false if the node is not a member.
     fn remove_node(
         &self,
-        removal: &NodeRemoval,
+        removal: &AnyRemoval,
     ) -> impl Future<Output = anyhow::Result<bool>> + Send;
     /// The members of the cluster.
     fn nodes(&self) -> impl Future<Output = anyhow::Result<Vec<NodeRegistryEntry>>> + Send;
@@ -68,12 +68,12 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
 }
 
 impl Cluster for Node {
-    fn verify_removal(&self, removal: &NodeRemoval) -> anyhow::Result<PublicKey> {
-        self.registry.verify_removal(removal)
+    fn verify_removal(&self, removal: &AnyRemoval) -> anyhow::Result<PublicKey> {
+        self.registry.verify_new_removal(removal)
     }
 
-    async fn remove_node(&self, removal: &NodeRemoval) -> anyhow::Result<bool> {
-        self.registry.remove(removal).await
+    async fn remove_node(&self, removal: &AnyRemoval) -> anyhow::Result<bool> {
+        self.registry.remove_any(removal).await
     }
 
     async fn nodes(&self) -> anyhow::Result<Vec<NodeRegistryEntry>> {
@@ -334,7 +334,7 @@ async fn remove_node_of(
     cluster: &impl Cluster,
     removal: &[u8],
 ) -> anyhow::Result<PublicKey> {
-    let removal = NodeRemoval::from_bytes(removal)?;
+    let removal = AnyRemoval::from_bytes(removal)?;
     let node_id = cluster.verify_removal(&removal)?;
     // The node would shut down before its removal reached the others.
     if node_id == info.node_id {
@@ -366,6 +366,11 @@ pub async fn node_info(path: &Path) -> anyhow::Result<NodeInfo> {
 /// Asks the daemon listening on `path` to remove another node from the
 /// cluster, and returns the node it removed.
 pub async fn remove_node(path: &Path, removal: &NodeRemoval) -> anyhow::Result<PublicKey> {
+    remove_node_any(path, &AnyRemoval::Root(removal.clone())).await
+}
+
+/// Like [`remove_node`], for a removal by the root key or a delegated key.
+pub async fn remove_node_any(path: &Path, removal: &AnyRemoval) -> anyhow::Result<PublicKey> {
     let request_ = ControlRequest::RemoveNode {
         removal: removal.to_bytes()?,
     };
@@ -510,7 +515,7 @@ mod tests {
     };
     use crate::cluster_id::ClusterId;
     use crate::node_info::NodeInfo;
-    use crate::removal::{NodeRemoval, RemovalClaims};
+    use crate::removal::{AnyRemoval, NodeRemoval, RemovalClaims};
     use crate::signed::tests::root_key;
     use iroh::{PublicKey, SecretKey};
     use ssh_key::PrivateKey;
@@ -531,11 +536,15 @@ mod tests {
     struct FakeCluster(Arc<Mutex<Vec<PublicKey>>>, Arc<Mutex<Vec<Vec<u8>>>>);
 
     impl Cluster for FakeCluster {
-        fn verify_removal(&self, removal: &NodeRemoval) -> anyhow::Result<PublicKey> {
-            removal.verify_for(ROOT_KEY.public_key(), CLUSTER)
+        fn verify_removal(&self, removal: &AnyRemoval) -> anyhow::Result<PublicKey> {
+            removal.verify_for(
+                &[ROOT_KEY.public_key().clone()],
+                &Default::default(),
+                CLUSTER,
+            )
         }
 
-        async fn remove_node(&self, removal: &NodeRemoval) -> anyhow::Result<bool> {
+        async fn remove_node(&self, removal: &AnyRemoval) -> anyhow::Result<bool> {
             let node_id = self.verify_removal(removal)?;
             if node_id != other_node() {
                 return Ok(false);

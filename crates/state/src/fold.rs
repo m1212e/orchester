@@ -311,6 +311,7 @@ pub fn fold(ops: &BTreeMap<OpHash, SignedOperation>, authority: &Authority) -> S
     for key in snapshot.keys.values_mut() {
         key.revoked |= revocations.contains(&key.revocation_id);
     }
+    snapshot.revoked_ids = revocations.by_id.into_keys().collect();
     snapshot
 }
 

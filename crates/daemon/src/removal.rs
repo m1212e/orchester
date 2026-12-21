@@ -14,7 +14,8 @@ use tokio::sync::Notify;
 use crate::cluster_id::ClusterId;
 use crate::limit::ConnectionLimit;
 use crate::node_registry::NodeRegistry;
-use crate::signed::{Claims, Signed};
+use crate::signed::{Claims, Endorsable, Endorsed, Signed};
+use std::collections::BTreeSet;
 
 /// ALPN of the protocol that tells a node it was removed. It is open to
 /// everyone, since the cluster refuses the removed node everything else.
@@ -46,6 +47,115 @@ impl RemovalClaims {
 
 /// A node's removal from the cluster, signed by the root key.
 pub type NodeRemoval = Signed<RemovalClaims>;
+
+/// What a delegated key with the `remove-node` right signs to remove a node
+/// (D4.8). Root removals keep [`RemovalClaims`], so stored ones keep their
+/// layout; this one adds the time its token is judged by.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemovalClaimsV2 {
+    pub cluster_id: ClusterId,
+    pub node_id: [u8; 32],
+    /// Seconds since the Unix epoch.
+    pub signed_at: u64,
+}
+
+impl Claims for RemovalClaimsV2 {
+    const NAMESPACE: &'static str = "orchester-remove-node";
+}
+
+impl Endorsable for RemovalClaimsV2 {
+    fn time(&self) -> u64 {
+        self.signed_at
+    }
+}
+
+impl RemovalClaimsV2 {
+    pub fn new(cluster_id: ClusterId, node_id: iroh::PublicKey) -> Self {
+        Self {
+            cluster_id,
+            node_id: *node_id.as_bytes(),
+            signed_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        }
+    }
+}
+
+/// A removal signed by a delegated key with its token.
+pub type EndorsedRemoval = Endorsed<RemovalClaimsV2>;
+
+/// A removal by the root key or by a delegated key.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnyRemoval {
+    Root(NodeRemoval),
+    Endorsed(EndorsedRemoval),
+}
+
+impl AnyRemoval {
+    /// What the CLI sends and a removed node is told. An endorsed removal
+    /// starts with a `Signed` and carries more, while a root removal's bytes
+    /// end after it, so trying the endorsed layout first tells them apart.
+    pub fn to_bytes(&self) -> anyhow::Result<Vec<u8>> {
+        match self {
+            Self::Root(removal) => removal.to_bytes(),
+            Self::Endorsed(removal) => removal.to_bytes(),
+        }
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        if let Ok(endorsed) = EndorsedRemoval::from_bytes(bytes)
+            && endorsed.to_bytes()?.len() == bytes.len()
+        {
+            return Ok(Self::Endorsed(endorsed));
+        }
+        Ok(Self::Root(NodeRemoval::from_bytes(bytes)?))
+    }
+
+    pub fn encode(&self) -> anyhow::Result<String> {
+        Ok(data_encoding::BASE64URL_NOPAD.encode(&self.to_bytes()?))
+    }
+
+    pub fn decode(text: &str) -> anyhow::Result<Self> {
+        let bytes = data_encoding::BASE64URL_NOPAD
+            .decode(text.trim().as_bytes())
+            .context("Not a valid signed statement")?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// Checks the removal for the given cluster with `roots` and returns the
+    /// node it removes. An endorsed removal needs `remove-node` and none of
+    /// its token's ids in `revoked`.
+    pub fn verify_for(
+        &self,
+        roots: &[PublicKey],
+        revoked: &BTreeSet<Vec<u8>>,
+        cluster_id: ClusterId,
+    ) -> anyhow::Result<iroh::PublicKey> {
+        let (removal_cluster, node_id) = match self {
+            Self::Root(removal) => {
+                let mut result = None;
+                for root in roots {
+                    result = Some(removal.verify_for(root, cluster_id));
+                    if result.as_ref().is_some_and(Result::is_ok) {
+                        break;
+                    }
+                }
+                return result
+                    .unwrap_or_else(|| Err(anyhow::anyhow!("The node removal is not valid")));
+            }
+            Self::Endorsed(removal) => {
+                let claims = removal
+                    .verify(roots, "remove-node", revoked)
+                    .context("The node removal is not valid")?;
+                (claims.cluster_id, claims.node_id)
+            }
+        };
+        if removal_cluster != cluster_id {
+            anyhow::bail!("The node removal is for another cluster");
+        }
+        iroh::PublicKey::from_bytes(&node_id).context("The node removal names no valid node")
+    }
+}
 
 impl NodeRemoval {
     /// Checks that `root_key` signed this removal for the given cluster and
@@ -84,14 +194,19 @@ pub(crate) struct RemovalNotices {
 }
 
 impl RemovalNotices {
-    async fn receive(&self, connection: &Connection) -> anyhow::Result<NodeRemoval> {
+    async fn receive(&self, connection: &Connection) -> anyhow::Result<AnyRemoval> {
         let mut recv = connection.accept_uni().await?;
-        let removal = NodeRemoval::from_bytes(&recv.read_to_end(MAX_REMOVAL_BYTES).await?)?;
+        let removal = AnyRemoval::from_bytes(&recv.read_to_end(MAX_REMOVAL_BYTES).await?)?;
         // The registry knows the root keys after rotations: a removal
-        // signed by a retired root key still counts.
+        // signed by a retired root key, or endorsed by any token they
+        // minted, still counts.
         let removed = match &self.registry {
-            Some(registry) => registry.verify_stored_removal(&removal)?,
-            None => removal.verify_for(&self.root_key, self.cluster_id)?,
+            Some(registry) => registry.verify_any_stored_removal(&removal)?,
+            None => removal.verify_for(
+                std::slice::from_ref(&self.root_key),
+                &BTreeSet::new(),
+                self.cluster_id,
+            )?,
         };
         anyhow::ensure!(removed == self.own_id, "the removal is for another node");
         Ok(removal)
@@ -108,7 +223,7 @@ impl ProtocolHandler for RemovalNotices {
             Ok(Ok(removal)) => {
                 tracing::warn!(from = %connection.remote_id(), "told that this node was removed");
                 if let Some(registry) = &self.registry
-                    && let Err(e) = registry.remove(&removal).await
+                    && let Err(e) = registry.remove_any(&removal).await
                 {
                     tracing::warn!(error = %e, "could not record the removal of this node");
                 }
@@ -127,7 +242,7 @@ impl ProtocolHandler for RemovalNotices {
 pub(crate) async fn notify(
     endpoint: &Endpoint,
     node: EndpointAddr,
-    removal: &NodeRemoval,
+    removal: &AnyRemoval,
 ) -> anyhow::Result<()> {
     tokio::time::timeout(TIMEOUT, async {
         let connection = endpoint.connect(node, ALPN).await?;
@@ -207,9 +322,13 @@ mod tests {
 
         let node_id = removal_of.unwrap_or(router.endpoint().id());
         let removal = NodeRemoval::sign(key, &RemovalClaims::new(CLUSTER, node_id));
-        notify(&endpoint().await, router.endpoint().addr(), &removal)
-            .await
-            .unwrap();
+        notify(
+            &endpoint().await,
+            router.endpoint().addr(),
+            &AnyRemoval::Root(removal),
+        )
+        .await
+        .unwrap();
 
         tokio::time::timeout(Duration::from_millis(500), removed.notified())
             .await
@@ -247,9 +366,13 @@ mod tests {
             &root_key(),
             &RemovalClaims::new(CLUSTER, router.endpoint().id()),
         );
-        notify(&endpoint().await, router.endpoint().addr(), &forged)
-            .await
-            .unwrap();
+        notify(
+            &endpoint().await,
+            router.endpoint().addr(),
+            &AnyRemoval::Root(forged),
+        )
+        .await
+        .unwrap();
 
         let notified = tokio::time::timeout(Duration::from_millis(500), removed.notified()).await;
         assert!(notified.is_err());

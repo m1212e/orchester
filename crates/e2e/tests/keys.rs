@@ -125,3 +125,49 @@ fn a_revoked_key_can_no_longer_deploy() {
         "{keys}"
     );
 }
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn a_delegated_key_joins_and_removes_a_node() {
+    let cluster = Cluster::start("keys-join", 2);
+    cluster.init();
+    let other = add_other_key(&cluster);
+    let ops = "/root/ops.biscuit";
+    cluster
+        .admin(&[
+            "keys",
+            "add",
+            "ops",
+            "--pubkey",
+            other,
+            "--allow",
+            "join,remove-node",
+            "--space",
+            "*",
+            "--out",
+            ops,
+        ])
+        .expect_success();
+
+    cluster
+        .admin(&["join", "node2", "--pubkey", other, "--token", ops])
+        .expect_success();
+    let node2 = cluster.node_id(2);
+    cluster.eventually_logs(2, "listening");
+    e2e::eventually("node1 lists node2", || {
+        cluster
+            .admin(&["nodes", "--via", "node1"])
+            .stdout
+            .contains(&node2)
+    });
+
+    let removed = cluster
+        .admin(&["node", "remove", &node2, "--pubkey", other, "--token", ops])
+        .expect_success();
+    assert!(
+        removed.contains(&format!("Removed node {node2} from the cluster")),
+        "{removed}"
+    );
+    cluster.eventually_drops(1, &node2);
+    cluster.eventually_logs(2, "This node was removed from the cluster");
+}
