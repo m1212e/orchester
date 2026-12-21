@@ -144,3 +144,39 @@ fn pin_set_moves_a_container_to_the_named_node() {
         "{shown}"
     );
 }
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn drain_moves_containers_off_a_node() {
+    let cluster = deployed("drain", 3, "");
+    eventually_within(PATIENCE, "ps shows my-app/web running", || {
+        running_on(&cluster).len() == 1
+    });
+    let first = running_on(&cluster)[0].clone();
+    let n: usize = first
+        .strip_prefix("node")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("runs on {first}, not on a nodeN"));
+    let node_id = cluster.node_id(n);
+
+    let drained = cluster.admin(&["node", "drain", &node_id]).expect_success();
+
+    assert!(
+        drained.contains(&format!("Draining node {node_id}")),
+        "{drained}"
+    );
+    eventually_within(PATIENCE, &format!("my-app/web leaves {first}"), || {
+        let nodes = running_on(&cluster);
+        nodes.len() == 1 && nodes[0] != first
+    });
+    let listed = cluster.admin(&["nodes"]).expect_success();
+    let row = listed
+        .lines()
+        .find(|line| line.starts_with(&node_id))
+        .unwrap_or_else(|| panic!("nodes does not list {node_id}: {listed}"));
+    assert!(row.contains("draining"), "{row}");
+    eventually_within(PATIENCE, &format!("{first}'s runtime runs nothing"), || {
+        let listed = cluster.node(n, &["helper", "check", "--list"]);
+        listed.success && !listed.stdout.contains("my-app")
+    });
+}

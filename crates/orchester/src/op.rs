@@ -232,6 +232,10 @@ pub(crate) fn format_object(object: &ObjectKey) -> String {
         ObjectKey::Deployment(root) => format!("deployment:{root}"),
         ObjectKey::Key(name) => format!("key:{name}"),
         ObjectKey::Pin(container) => format!("pin:{container}"),
+        ObjectKey::NodeState(node) => match iroh::PublicKey::from_bytes(node) {
+            Ok(node) => format!("node-state:{node}"),
+            Err(_) => "node-state:invalid".to_owned(),
+        },
     }
 }
 
@@ -242,8 +246,12 @@ pub(crate) fn parse_object(text: &str) -> anyhow::Result<ObjectKey> {
         Some(("pin", container)) => Ok(ObjectKey::Pin(
             container.parse().map_err(|e: String| anyhow::anyhow!(e))?,
         )),
+        Some(("node-state", node)) => {
+            let node: iroh::PublicKey = node.parse()?;
+            Ok(ObjectKey::NodeState(*node.as_bytes()))
+        }
         _ => anyhow::bail!(
-            "Not an object: `{text}`. Expected deployment:<root>, key:<name> or pin:<space>/<name>."
+            "Not an object: `{text}`. Expected deployment:<root>, key:<name>, pin:<space>/<name> or node-state:<node id>."
         ),
     }
 }

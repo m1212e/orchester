@@ -95,12 +95,17 @@ impl Cluster for Node {
     async fn node_status(&self) -> anyhow::Result<Vec<NodeStatusEntry>> {
         let nodes = self.registry.list_nodes().await?;
         let mut names = self.registry.names().await?;
+        let snapshot = self.state.snapshot();
         let health = self.health.lock().expect("tracker lock is not poisoned");
         Ok(nodes
             .into_iter()
             .map(|entry| {
                 let id = PublicKey::from_bytes(&entry.node_id).ok();
                 NodeStatusEntry {
+                    state: snapshot
+                        .node_states
+                        .get(&entry.node_id)
+                        .map_or_else(Default::default, |info| info.state),
                     name: id.and_then(|id| names.remove(&id)),
                     liveness: id.map_or(types::Liveness::Suspect, |id| health.liveness(id)),
                     entry,
@@ -144,6 +149,11 @@ impl Cluster for Node {
             },
             ObjectKey::Pin(container) => match snapshot.pins.get(container) {
                 Some(pin) => (pin.seq, pin.pin.is_some()),
+                None => (0, false),
+            },
+            // Live while the node is not `Active`.
+            ObjectKey::NodeState(node) => match snapshot.node_states.get(node) {
+                Some(info) => (info.seq, info.state != types::NodeState::Active),
                 None => (0, false),
             },
         }
@@ -696,6 +706,7 @@ pub(crate) mod tests {
                     entry,
                     name: Some("other".to_owned()),
                     liveness: types::Liveness::Alive,
+                    state: types::NodeState::Active,
                 })
                 .collect())
         }
@@ -722,7 +733,10 @@ pub(crate) mod tests {
         fn object_version(&self, object: &ObjectKey) -> (u64, bool) {
             match object {
                 ObjectKey::Deployment(root) if root.as_str() == "my-app" => (3, true),
-                ObjectKey::Deployment(_) | ObjectKey::Key(_) | ObjectKey::Pin(_) => (0, false),
+                ObjectKey::Deployment(_)
+                | ObjectKey::Key(_)
+                | ObjectKey::Pin(_)
+                | ObjectKey::NodeState(_) => (0, false),
             }
         }
 

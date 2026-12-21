@@ -1,6 +1,6 @@
 use clap::Args;
 use orchester_config::AppConfig;
-use types::{Liveness, NodeRegistryEntry, NodeStatusEntry};
+use types::{Liveness, NodeRegistryEntry, NodeState, NodeStatusEntry};
 
 use crate::iroh_client;
 use crate::known_nodes;
@@ -57,8 +57,9 @@ async fn table_of(node: &impl NodeApi) -> anyhow::Result<String> {
 trait NodeRow {
     fn entry(&self) -> &NodeRegistryEntry;
     fn name(&self) -> Option<&str>;
-    /// `alive`, `suspect`, `dead`, or `-` if not known.
-    fn status(&self) -> &'static str;
+    /// `alive`, `suspect`, `dead`, or `-` if not known; then `, cordoned`
+    /// or `, draining` (D8.8).
+    fn status(&self) -> String;
 }
 
 impl NodeRow for NodeRegistryEntry {
@@ -70,8 +71,8 @@ impl NodeRow for NodeRegistryEntry {
         None
     }
 
-    fn status(&self) -> &'static str {
-        "-"
+    fn status(&self) -> String {
+        "-".to_owned()
     }
 }
 
@@ -84,11 +85,16 @@ impl NodeRow for NodeStatusEntry {
         self.name.as_deref()
     }
 
-    fn status(&self) -> &'static str {
-        match self.liveness {
+    fn status(&self) -> String {
+        let liveness = match self.liveness {
             Liveness::Alive => "alive",
             Liveness::Suspect => "suspect",
             Liveness::Dead => "dead",
+        };
+        match self.state {
+            NodeState::Active => liveness.to_owned(),
+            NodeState::Cordoned => format!("{liveness}, cordoned"),
+            NodeState::Draining => format!("{liveness}, draining"),
         }
     }
 }
@@ -111,7 +117,7 @@ fn render_rows(nodes: &[impl NodeRow]) -> String {
             items.join(",")
         }
     };
-    let mut rows: Vec<(String, String, &str, String, String)> = nodes
+    let mut rows: Vec<(String, String, String, String, String)> = nodes
         .iter()
         .map(|node| {
             let entry = node.entry();
@@ -183,6 +189,7 @@ mod tests {
             entry: entry(seed, &["containerd"], &["10.0.0.1:11204"]),
             name: name.map(str::to_owned),
             liveness,
+            state: NodeState::Active,
         };
         let nodes = [
             status(1, Some("node1"), Liveness::Alive),
@@ -208,5 +215,23 @@ mod tests {
         assert_eq!(row(1), ["node1", "alive"]);
         assert_eq!(row(2), ["-", "dead"]);
         assert_eq!(row(3), ["node3", "suspect"]);
+    }
+
+    #[test]
+    fn the_status_says_whether_a_node_is_cordoned_or_draining() {
+        let status = |seed: u8, state: NodeState| NodeStatusEntry {
+            entry: entry(seed, &[], &[]),
+            name: None,
+            liveness: Liveness::Alive,
+            state,
+        };
+
+        let table = render_status(&[
+            status(1, NodeState::Draining),
+            status(2, NodeState::Cordoned),
+        ]);
+
+        assert!(table.contains("  alive, draining  "), "{table}");
+        assert!(table.contains("  alive, cordoned  "), "{table}");
     }
 }

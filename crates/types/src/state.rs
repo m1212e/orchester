@@ -13,6 +13,20 @@ pub enum ObjectKey {
     Key(String),
     /// A container's operator pin (D8.7).
     Pin(ContainerPath),
+    /// Whether a node takes containers (D8.8), by node id.
+    NodeState([u8; 32]),
+}
+
+/// Whether a node takes containers (D8.8). A node no operation names is
+/// `Active`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum NodeState {
+    #[default]
+    Active,
+    /// Keeps what it runs, takes nothing new.
+    Cordoned,
+    /// Its replicas move to other nodes, and it takes nothing new.
+    Draining,
 }
 
 /// What became of a submitted operation.

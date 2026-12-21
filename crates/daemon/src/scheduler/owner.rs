@@ -4,7 +4,7 @@
 use iroh::PublicKey;
 use state::Snapshot;
 use std::collections::BTreeMap;
-use types::{Container, ContainerPath, ContainerSpec, Liveness, Pin};
+use types::{Container, ContainerPath, ContainerSpec, Liveness, NodeState, Pin};
 
 use super::score::{Candidate, choose};
 use crate::health::Capacity;
@@ -24,6 +24,11 @@ use crate::placement::{FENCING_STEP, Placement};
 /// `compose.rhai`, D8.7) only goes to the one member the pin names, by
 /// `names` or id prefix, and stays there while it is a member; a pin that
 /// names no member or several leaves its replicas unplaced.
+///
+/// Owners never choose a cordoned or draining node (`node_states`, D8.8;
+/// a missing node is `Active`). A replica on a draining node is moved, but
+/// only one per container in each plan (the loop spaces those moves 10 s
+/// apart), and it stays while no other node can take it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan(
     snapshot: &Snapshot,
@@ -34,6 +39,7 @@ pub(crate) fn plan(
     own_id: PublicKey,
     sees_majority: bool,
     names: &BTreeMap<PublicKey, String>,
+    node_states: &BTreeMap<PublicKey, NodeState>,
 ) -> Vec<Placement> {
     if !sees_majority {
         return Vec::new();
@@ -42,6 +48,13 @@ pub(crate) fn plan(
         .iter()
         .copied()
         .filter(|node| liveness(*node) == Liveness::Alive)
+        .collect();
+    let state_of = |node: PublicKey| node_states.get(&node).copied().unwrap_or_default();
+    // The nodes that take new replicas.
+    let open: Vec<PublicKey> = alive
+        .iter()
+        .copied()
+        .filter(|node| state_of(*node) == NodeState::Active)
         .collect();
     let owns = |container: &ContainerPath| owner(container, &alive) == Some(own_id);
     let mut resolved: BTreeMap<&ContainerPath, BTreeMap<u32, &Placement>> = BTreeMap::new();
@@ -100,8 +113,10 @@ pub(crate) fn plan(
             }
         };
 
-        // The placements that stay where they are.
+        // The placements that stay where they are, and the one replica
+        // that leaves a draining node in this plan.
         let mut kept: BTreeMap<u32, PublicKey> = BTreeMap::new();
+        let mut leaving: Option<u32> = None;
         for replica in 0..replicas {
             let Some(node) = existing.get(&replica).and_then(|p| p.node_id()) else {
                 continue;
@@ -115,7 +130,9 @@ pub(crate) fn plan(
                     members.contains(&node) && (liveness(node) != Liveness::Dead || sticky_kept)
                 }
             };
-            if stays {
+            if stays && state_of(node) == NodeState::Draining && leaving.is_none() {
+                leaving = Some(replica);
+            } else if stays {
                 kept.insert(replica, node);
             }
         }
@@ -124,7 +141,7 @@ pub(crate) fn plan(
                 continue;
             }
             let previous = existing.get(&replica).copied();
-            let candidates: Vec<Candidate> = alive
+            let candidates: Vec<Candidate> = open
                 .iter()
                 .filter(|node| pinned_to.is_none_or(|pinned| **node == pinned))
                 .map(|node| {
@@ -151,6 +168,12 @@ pub(crate) fn plan(
                         sticky,
                         written_by: *own_id.as_bytes(),
                     });
+                }
+                // Nowhere to go from a draining node: it stays there.
+                None if leaving == Some(replica) => {
+                    if let Some(node) = previous.and_then(Placement::node_id) {
+                        kept.insert(replica, node);
+                    }
                 }
                 // Not enough nodes: the replica stays unplaced, and a node
                 // that still has it stops it.
@@ -460,6 +483,7 @@ mod tests {
             own,
             true,
             &BTreeMap::new(),
+            &BTreeMap::new(),
         );
 
         assert_eq!(written.len(), 2);
@@ -491,6 +515,7 @@ mod tests {
             other,
             true,
             &BTreeMap::new(),
+            &BTreeMap::new(),
         );
 
         assert_eq!(written, Vec::new());
@@ -511,6 +536,7 @@ mod tests {
             &members,
             own,
             true,
+            &BTreeMap::new(),
             &BTreeMap::new(),
         );
 
@@ -539,6 +565,7 @@ mod tests {
             own,
             true,
             &BTreeMap::new(),
+            &BTreeMap::new(),
         );
         written.sort_by_key(|p| p.replica);
 
@@ -566,6 +593,7 @@ mod tests {
             own,
             false,
             &BTreeMap::new(),
+            &BTreeMap::new(),
         );
 
         assert_eq!(written, Vec::new());
@@ -591,6 +619,7 @@ mod tests {
             &members,
             own,
             true,
+            &BTreeMap::new(),
             &BTreeMap::new(),
         );
 
@@ -642,6 +671,7 @@ mod tests {
             own,
             true,
             &names,
+            &BTreeMap::new(),
         );
         assert_eq!(fresh.len(), 1, "{fresh:?}");
         assert_eq!(fresh[0].node_id(), Some(members[1]));
@@ -655,6 +685,7 @@ mod tests {
             own,
             true,
             &names,
+            &BTreeMap::new(),
         );
         assert_eq!(moved.len(), 1, "{moved:?}");
         assert_eq!(moved[0].node_id(), Some(members[1]));
@@ -669,6 +700,7 @@ mod tests {
             own,
             true,
             &names,
+            &BTreeMap::new(),
         );
         assert_eq!(stays, Vec::new());
 
@@ -688,6 +720,7 @@ mod tests {
             own,
             true,
             &names,
+            &BTreeMap::new(),
         );
         assert_eq!(written.len(), 1, "{written:?}");
         assert_eq!(written[0].node_id(), Some(members[2]));
@@ -707,6 +740,7 @@ mod tests {
             own,
             true,
             &names,
+            &BTreeMap::new(),
         );
         assert_eq!(fresh.len(), 1, "{fresh:?}");
         assert_eq!((fresh[0].node, fresh[0].fencing), (None, 1));
@@ -720,6 +754,7 @@ mod tests {
             own,
             true,
             &names,
+            &BTreeMap::new(),
         );
         assert_eq!(running.len(), 1, "{running:?}");
         assert_eq!((running[0].node, running[0].fencing), (None, 3));
@@ -732,5 +767,104 @@ mod tests {
             resolve_pin(&Pin::Node("node-9".to_owned()), &members, &names),
             Err("pin node-9 matches no node".to_owned())
         );
+    }
+
+    #[test]
+    fn a_draining_node_is_emptied_and_a_cordoned_one_keeps_its_replicas() {
+        let members = nodes(5);
+        let own = owner(&path("web"), &members).unwrap();
+        let [a, b, c, d, e] = members[..] else {
+            unreachable!()
+        };
+        let states = BTreeMap::from([
+            (a, NodeState::Draining),
+            (b, NodeState::Draining),
+            (c, NodeState::Cordoned),
+        ]);
+        let placements = vec![
+            placed(0, a, 1, own),
+            placed(1, b, 1, own),
+            placed(2, c, 1, own),
+        ];
+
+        let written = plan(
+            &snapshot(3),
+            &placements,
+            &all_alive,
+            &capacity(&members),
+            &members,
+            own,
+            true,
+            &BTreeMap::new(),
+            &states,
+        );
+
+        // One replica per container leaves a draining node at a time; the
+        // cordoned node keeps its replica.
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert!(written[0].replica < 2, "{written:?}");
+        assert_eq!(written[0].fencing, 2);
+        let to = written[0].node_id().unwrap();
+        assert!(to == d || to == e, "moved to a closed node");
+
+        // Once the first has moved, the second follows.
+        let mut after = placements.clone();
+        after[written[0].replica as usize] = written[0].clone();
+        let next = plan(
+            &snapshot(3),
+            &after,
+            &all_alive,
+            &capacity(&members),
+            &members,
+            own,
+            true,
+            &BTreeMap::new(),
+            &states,
+        );
+        assert_eq!(next.len(), 1, "{next:?}");
+        assert_ne!(next[0].replica, written[0].replica);
+        let next_to = next[0].node_id().unwrap();
+        assert!((next_to == d || next_to == e) && next_to != to, "{next:?}");
+
+        // New replicas only go to active nodes.
+        let fresh = plan(
+            &snapshot(2),
+            &[],
+            &all_alive,
+            &capacity(&members),
+            &members,
+            own,
+            true,
+            &BTreeMap::new(),
+            &states,
+        );
+        let mut chosen: Vec<PublicKey> = fresh.iter().filter_map(Placement::node_id).collect();
+        chosen.sort();
+        let mut open = vec![d, e];
+        open.sort();
+        assert_eq!(chosen, open);
+    }
+
+    #[test]
+    fn a_replica_on_a_draining_node_stays_while_no_node_can_take_it() {
+        let (members, own) = members();
+        let states: BTreeMap<PublicKey, NodeState> = members
+            .iter()
+            .map(|member| (*member, NodeState::Draining))
+            .collect();
+
+        let written = plan(
+            &snapshot(1),
+            &[placed(0, members[0], 1, own)],
+            &all_alive,
+            &capacity(&members),
+            &members,
+            own,
+            true,
+            &BTreeMap::new(),
+            &states,
+        );
+
+        assert_eq!(written, Vec::new());
     }
 }

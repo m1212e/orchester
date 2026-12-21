@@ -7,8 +7,8 @@ use types::{ContainerPath, Pin, SpacePath, is_valid_segment};
 use crate::auth::{authorize, retired_refusal};
 use crate::retention::classify;
 use crate::{
-    Authority, Deployment, KeyInfo, OpHash, Operation, Outcome, PinInfo, SignedOperation, Snapshot,
-    Tombstone,
+    Authority, Deployment, KeyInfo, NodeStateInfo, OpHash, Operation, Outcome, PinInfo,
+    SignedOperation, Snapshot, Tombstone,
 };
 
 /// What an operation changes. Objects are folded independently of each
@@ -18,6 +18,7 @@ pub(crate) enum ObjectId {
     Deployment(SpacePath),
     Key(String),
     Pin(ContainerPath),
+    NodeState([u8; 32]),
 }
 
 /// The object an operation changes. No `_` arm: a new variant must name its
@@ -33,6 +34,7 @@ pub(crate) fn object_of(operation: &Operation) -> ObjectId {
         Operation::SetPin { container, .. } | Operation::ClearPin { container, .. } => {
             ObjectId::Pin(container.clone())
         }
+        Operation::SetNodeState { node, .. } => ObjectId::NodeState(*node),
     }
 }
 
@@ -45,7 +47,8 @@ pub(crate) fn seq_of(operation: &Operation) -> u64 {
         | Operation::RegisterKey { seq, .. }
         | Operation::RevokeKey { seq, .. }
         | Operation::SetPin { seq, .. }
-        | Operation::ClearPin { seq, .. } => *seq,
+        | Operation::ClearPin { seq, .. }
+        | Operation::SetNodeState { seq, .. } => *seq,
     }
 }
 
@@ -184,6 +187,7 @@ fn validate(operation: &Operation) -> Result<(), String> {
             }
         }
         Operation::ClearPin { container, .. } => validate_container(container),
+        Operation::SetNodeState { .. } => Ok(()),
     }
 }
 
@@ -365,6 +369,7 @@ fn current_version(snapshot: &Snapshot, object: &ObjectId) -> Option<OpHash> {
             .or_else(|| snapshot.deleted_deployments.get(root).map(|t| t.version)),
         ObjectId::Key(name) => snapshot.keys.get(name).map(|key| key.version),
         ObjectId::Pin(container) => snapshot.pins.get(container).map(|pin| pin.version),
+        ObjectId::NodeState(node) => snapshot.node_states.get(node).map(|info| info.version),
     }
 }
 
@@ -465,6 +470,17 @@ fn apply(snapshot: &mut Snapshot, candidate: &Candidate) -> Outcome {
                     version: hash,
                     seq,
                     pin: None,
+                },
+            );
+            Outcome::Applied
+        }
+        Operation::SetNodeState { node, state, .. } => {
+            snapshot.node_states.insert(
+                *node,
+                NodeStateInfo {
+                    version: hash,
+                    seq,
+                    state: *state,
                 },
             );
             Outcome::Applied

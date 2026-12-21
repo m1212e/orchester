@@ -90,6 +90,7 @@ pub fn right_of(operation: &Operation) -> Option<&'static str> {
             Some("deploy")
         }
         Operation::SetPin { .. } | Operation::ClearPin { .. } => Some("pin"),
+        Operation::SetNodeState { .. } => Some("nodes"),
         Operation::RegisterKey { .. } | Operation::RevokeKey { .. } => None,
     }
 }
@@ -113,7 +114,10 @@ pub fn touched_spaces(operation: &Operation) -> Vec<SpacePath> {
         Operation::SetPin { container, .. } | Operation::ClearPin { container, .. } => {
             vec![container.space.clone()]
         }
-        Operation::RegisterKey { .. } | Operation::RevokeKey { .. } => vec![],
+        // A node serves every space.
+        Operation::RegisterKey { .. }
+        | Operation::RevokeKey { .. }
+        | Operation::SetNodeState { .. } => vec![],
     }
 }
 
@@ -134,7 +138,8 @@ pub fn needs_host_access(operation: &Operation) -> bool {
         | Operation::RegisterKey { .. }
         | Operation::RevokeKey { .. }
         | Operation::SetPin { .. }
-        | Operation::ClearPin { .. } => false,
+        | Operation::ClearPin { .. }
+        | Operation::SetNodeState { .. } => false,
     }
 }
 

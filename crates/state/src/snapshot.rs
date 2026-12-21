@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use types::{Container, ContainerPath, Pin, SpacePath};
+use types::{Container, ContainerPath, NodeState, Pin, SpacePath};
 
 use crate::OpHash;
 
@@ -23,6 +23,18 @@ pub struct Snapshot {
     /// The operators' pins, by container (D8.7); a cleared one keeps its
     /// `seq` with `pin: None`.
     pub pins: BTreeMap<ContainerPath, PinInfo>,
+    /// The nodes an operator cordoned, drained or set active again, by
+    /// node id (D8.8); a node not in it is `Active`.
+    pub node_states: BTreeMap<[u8; 32], NodeStateInfo>,
+}
+
+/// A node's state as its newest `SetNodeState` left it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeStateInfo {
+    /// The operation that last changed it.
+    pub version: OpHash,
+    pub seq: u64,
+    pub state: NodeState,
 }
 
 /// A container's operator pin as its newest `SetPin` or `ClearPin` left it.

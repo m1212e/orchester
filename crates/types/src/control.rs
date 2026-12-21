@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 
 use crate::{
-    ContainerPath, ContainerStatus, DeploymentInfo, KeyEntry, Liveness, ObjectKey, OperationStatus,
-    Pin, SpacePath,
+    ContainerPath, ContainerStatus, DeploymentInfo, KeyEntry, Liveness, NodeState, ObjectKey,
+    OperationStatus, Pin, SpacePath,
 };
 
 /// A single node's record in the node registry document.
@@ -24,6 +24,8 @@ pub struct NodeStatusEntry {
     pub entry: NodeRegistryEntry,
     pub name: Option<String>,
     pub liveness: Liveness,
+    /// Whether it takes containers (D8.8).
+    pub state: NodeState,
 }
 
 /// A request from the CLI to the daemon on the same machine, sent over the

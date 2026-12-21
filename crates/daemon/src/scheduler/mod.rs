@@ -6,13 +6,17 @@ pub(crate) mod score;
 
 use iroh::PublicKey;
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use types::{ContainerPath, NodeState};
 
 use crate::health::{self, Capacity};
 use crate::node::Node;
 
 /// How often an owner plans at most (Part III: once per second).
 const PLAN_EVERY: Duration = Duration::from_secs(1);
+/// How long an owner waits between two moves of one container's replicas
+/// off draining nodes (D8.8), so the others keep running meanwhile.
+const DRAIN_EVERY: Duration = Duration::from_secs(10);
 
 /// Plans once per second with the newest snapshot, placements, liveness and
 /// capacity, and writes what this node must write as an owner (D8.4).
@@ -20,20 +24,31 @@ const PLAN_EVERY: Duration = Duration::from_secs(1);
 pub(crate) async fn run(node: Node) {
     let mut every = tokio::time::interval(PLAN_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut drained = BTreeMap::new();
     loop {
         every.tick().await;
-        if let Err(e) = plan_once(&node).await {
+        if let Err(e) = plan_once(&node, &mut drained).await {
             tracing::warn!(error = %e, "could not plan placements");
         }
     }
 }
 
-async fn plan_once(node: &Node) -> anyhow::Result<()> {
+/// `drained`: when this node last moved a replica of each container off a
+/// draining node.
+async fn plan_once(
+    node: &Node,
+    drained: &mut BTreeMap<ContainerPath, Instant>,
+) -> anyhow::Result<()> {
     let own_id = node.registry.own_id()?;
     let snapshot = node.state.snapshot();
     let placements = node.placements.all().await?;
     let members = health::member_ids(&node.registry).await?;
     let names = node.registry.names().await?;
+    let node_states: BTreeMap<PublicKey, NodeState> = snapshot
+        .node_states
+        .iter()
+        .filter_map(|(node, info)| Some((PublicKey::from_bytes(node).ok()?, info.state)))
+        .collect();
     let tracker = node
         .health
         .lock()
@@ -53,8 +68,23 @@ async fn plan_once(node: &Node) -> anyhow::Result<()> {
         own_id,
         tracker.sees_majority(&members),
         &names,
+        &node_states,
     );
+    let now = Instant::now();
+    drained.retain(|_, at| now.duration_since(*at) < DRAIN_EVERY);
     for placement in written {
+        let from = placements
+            .iter()
+            .find(|p| p.container == placement.container && p.replica == placement.replica)
+            .and_then(|p| p.node_id());
+        let off_draining =
+            from.is_some_and(|from| node_states.get(&from) == Some(&NodeState::Draining));
+        if off_draining && placement.node.is_some() {
+            if drained.contains_key(&placement.container) {
+                continue;
+            }
+            drained.insert(placement.container.clone(), now);
+        }
         tracing::info!(
             container = %placement.container,
             replica = placement.replica,

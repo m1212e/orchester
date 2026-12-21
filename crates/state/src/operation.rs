@@ -7,7 +7,7 @@ use ssh_key::{HashAlg, PublicKey, SshSig};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
-use types::{Container, ContainerPath, Pin, SpacePath};
+use types::{Container, ContainerPath, NodeState, Pin, SpacePath};
 
 use crate::Hlc;
 
@@ -191,6 +191,12 @@ pub enum Operation {
     /// Removes the operator's pin of a container; the `pin` in
     /// `compose.rhai` counts again (D8.7).
     ClearPin { container: ContainerPath, seq: u64 },
+    /// Cordons or drains a node, or lets it take containers again (D8.8).
+    SetNodeState {
+        node: [u8; 32],
+        state: NodeState,
+        seq: u64,
+    },
 }
 
 #[cfg(test)]

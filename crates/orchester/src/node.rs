@@ -4,8 +4,10 @@ use daemon::cluster_id::ClusterId;
 use daemon::control;
 use daemon::removal::{AnyRemoval, RemovalClaims, RemovalClaimsV2};
 use orchester_config::AppConfig;
+use state::Operation;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use types::{NodeState, ObjectKey};
 
 use crate::iroh_client;
 use crate::known_nodes::KnownNodes;
@@ -27,11 +29,19 @@ pub enum NodeCommand {
         node_id: iroh::PublicKey,
         #[arg(long, help = "Let the node take containers again")]
         cancel: bool,
+        #[command(flatten)]
+        target: TargetArgs,
+        #[command(flatten)]
+        root_key: RootKeyArgs,
     },
     /// keep new containers away from a node, without moving the ones it runs.
     Cordon {
         #[arg(value_name = "NODE_ID", help = "The id of the node to cordon")]
         node_id: iroh::PublicKey,
+        #[command(flatten)]
+        target: TargetArgs,
+        #[command(flatten)]
+        root_key: RootKeyArgs,
     },
 }
 
@@ -57,9 +67,51 @@ pub async fn handle(command: &NodeCommand, config: &AppConfig) -> anyhow::Result
             remove_over_iroh(remove_args, config).await
         }
         NodeCommand::Remove { remove_args } => remove_remote(remove_args, config),
-        NodeCommand::Drain { .. } => crate::not_implemented("node drain"),
-        NodeCommand::Cordon { .. } => crate::not_implemented("node cordon"),
+        NodeCommand::Drain {
+            node_id,
+            cancel,
+            target,
+            root_key,
+        } => {
+            let state = if *cancel {
+                NodeState::Active
+            } else {
+                NodeState::Draining
+            };
+            set_state(*node_id, state, target, root_key, config).await
+        }
+        NodeCommand::Cordon {
+            node_id,
+            target,
+            root_key,
+        } => set_state(*node_id, NodeState::Cordoned, target, root_key, config).await,
     }
+}
+
+/// Cordons or drains a node, or lets it take containers again (D8.8).
+async fn set_state(
+    node_id: iroh::PublicKey,
+    state: NodeState,
+    target: &TargetArgs,
+    root_key: &RootKeyArgs,
+    config: &AppConfig,
+) -> anyhow::Result<()> {
+    let node = *node_id.as_bytes();
+    let (_, status) = crate::ops::submit(
+        target,
+        config,
+        root_key,
+        ObjectKey::NodeState(node),
+        |seq, _| Ok(Operation::SetNodeState { node, state, seq }),
+    )
+    .await?;
+    crate::ops::expect_applied(&node_id, status, "change of the node's state")?;
+    match state {
+        NodeState::Active => println!("Node {node_id} takes containers again"),
+        NodeState::Cordoned => println!("Cordoned node {node_id}"),
+        NodeState::Draining => println!("Draining node {node_id}"),
+    }
+    Ok(())
 }
 
 /// Removes the node through the daemon on this machine.
