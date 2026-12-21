@@ -278,3 +278,9 @@ Format:
 - Options: (a) `secrets-key/<id>/<generation>`, with the payload's `node_id` and `generation` checked against the key, and only members' entries counting; (b) the bare key, holding every generation in one `Vec<WrappedKey>` per author. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q64 — D10.3 — What `secrets list <scope>` lists, and the CLI plumbing
+- Context: D10.3 gives `secrets list [<scope>]` but not whether the scope's ancestors, descendants or the cluster-wide secrets count. Over SSH the CLI needs the newest generation and recipient, for which there is no command yet.
+- Options: (a) the scope and the spaces below it; cluster-wide secrets only without a scope; a hidden `op secrets-key --local` printing `<generation> <recipient>` (or `0 -`) like `op version`; the members come from `nodes`; the prompt asks once and an empty value is allowed; (b) list what a container in the scope could see (ancestors and cluster-wide too). I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

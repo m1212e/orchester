@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 
 use crate::{
     ContainerPath, ContainerStatus, DeploymentInfo, KeyEntry, Liveness, NodeState, ObjectKey,
-    OperationStatus, Pin, SpacePath,
+    OperationStatus, Pin, SecretPath, SpacePath,
 };
 
 /// A single node's record in the node registry document.
@@ -91,6 +91,11 @@ pub enum ControlRequest {
     /// Asks which path this node's overlay traffic takes to each peer
     /// (D6.7).
     NetPaths,
+    /// Asks for the newest generation of the cluster secrets key (D10.3).
+    SecretsKey,
+    /// Asks for the secrets in `scope` and the spaces below it, or every
+    /// secret; names only, never values (D10.3).
+    Secrets { scope: Option<SpacePath> },
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -159,6 +164,26 @@ pub enum ControlResponse {
         paths: Vec<([u8; 32], PeerPath)>,
         relayed: Vec<([u8; 32], bool)>,
     },
+    /// The newest generation of the cluster secrets key and its `age1…`
+    /// recipient; generation 0 and no recipient while there is none
+    /// (D10.3).
+    SecretsKey {
+        generation: u32,
+        recipient: Option<String>,
+    },
+    /// Sorted by path (D10.3).
+    Secrets {
+        secrets: Vec<SecretEntry>,
+    },
+}
+
+/// A secret as `secrets list` shows it (D10.3): never its value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretEntry {
+    pub path: SecretPath,
+    pub generation: u32,
+    /// The hash of the operation that last set it.
+    pub version: [u8; 32],
 }
 
 /// One replica of a live deployment as `orchester ps` shows it (D8.6): its

@@ -212,7 +212,10 @@ pub fn access(request: &ControlRequest) -> Access {
         | ControlRequest::NodeStatus
         | ControlRequest::Containers { .. }
         | ControlRequest::Pin { .. }
-        | ControlRequest::NetPaths => Access::AnySession,
+        | ControlRequest::NetPaths
+        | ControlRequest::SecretsKey
+        // Names only, never values.
+        | ControlRequest::Secrets { .. } => Access::AnySession,
         // Container output can hold secrets.
         ControlRequest::Logs { container, .. } => Access::Right {
             right: "deploy",
@@ -663,6 +666,12 @@ mod tests {
             access(&ControlRequest::SubmitOperation {
                 operation: Vec::new()
             }),
+            Access::AnySession
+        );
+        // Secret names and generations, never values (D10.3).
+        assert_eq!(access(&ControlRequest::SecretsKey), Access::AnySession);
+        assert_eq!(
+            access(&ControlRequest::Secrets { scope: None }),
             Access::AnySession
         );
 

@@ -87,9 +87,27 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = anyhow::Result<Vec<String>>> + Send;
     /// The path this node's overlay traffic takes to each peer (D6.7).
     fn net_paths(&self) -> anyhow::Result<types::NetPaths>;
+    /// The newest generation of the secrets key and its recipient; `(0,
+    /// None)` while there is none (D10.3).
+    fn secrets_key(&self) -> (u32, Option<String>);
+    /// The secrets in `scope` and below, or all of them, sorted by path;
+    /// never their values (D10.3).
+    fn secrets(&self, scope: Option<&SpacePath>) -> Vec<types::SecretEntry>;
 }
 
 impl Cluster for Node {
+    fn secrets_key(&self) -> (u32, Option<String>) {
+        let snapshot = self.state.snapshot();
+        match snapshot.secrets_keys.iter().next_back() {
+            Some((generation, info)) => (*generation, Some(info.recipient.clone())),
+            None => (0, None),
+        }
+    }
+
+    fn secrets(&self, scope: Option<&SpacePath>) -> Vec<types::SecretEntry> {
+        secret_entries(&self.state.snapshot(), scope)
+    }
+
     fn net_paths(&self) -> anyhow::Result<types::NetPaths> {
         let own = self.registry.own_id()?;
         let paths = if self.tun.borrow().is_some() {
@@ -559,7 +577,45 @@ pub(crate) async fn respond(
                 message: e.to_string(),
             },
         },
+        ControlRequest::SecretsKey => {
+            let (generation, recipient) = cluster.secrets_key();
+            ControlResponse::SecretsKey {
+                generation,
+                recipient,
+            }
+        }
+        ControlRequest::Secrets { scope } => ControlResponse::Secrets {
+            secrets: cluster.secrets(scope.as_ref()),
+        },
     }
+}
+
+/// The secrets of `snapshot` in `scope` and the spaces below it (every
+/// secret for `None`; cluster-wide ones only then), sorted by path.
+fn secret_entries(
+    snapshot: &state::Snapshot,
+    scope: Option<&SpacePath>,
+) -> Vec<types::SecretEntry> {
+    snapshot
+        .secrets
+        .iter()
+        .filter(|(path, _)| match (scope, &path.scope) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(scope), Some(space)) => {
+                space == scope
+                    || space
+                        .as_str()
+                        .strip_prefix(scope.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }
+        })
+        .map(|(path, info)| types::SecretEntry {
+            path: path.clone(),
+            generation: info.generation,
+            version: info.version.0,
+        })
+        .collect()
 }
 
 async fn remove_node_of(
@@ -679,6 +735,30 @@ pub async fn containers(
 ) -> anyhow::Result<Vec<ContainerEntry>> {
     match request(path, &ControlRequest::Containers { space }).await? {
         ControlResponse::Containers { containers } => Ok(containers),
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` for the newest generation of the
+/// secrets key and its recipient (D10.3).
+pub async fn secrets_key(path: &Path) -> anyhow::Result<(u32, Option<String>)> {
+    match request(path, &ControlRequest::SecretsKey).await? {
+        ControlResponse::SecretsKey {
+            generation,
+            recipient,
+        } => Ok((generation, recipient)),
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` for the secrets in `scope`, names
+/// only (D10.3).
+pub async fn secrets(
+    path: &Path,
+    scope: Option<SpacePath>,
+) -> anyhow::Result<Vec<types::SecretEntry>> {
+    match request(path, &ControlRequest::Secrets { scope }).await? {
+        ControlResponse::Secrets { secrets } => Ok(secrets),
         response => unexpected(response),
     }
 }
@@ -960,6 +1040,14 @@ pub(crate) mod tests {
 
         fn net_paths(&self) -> anyhow::Result<types::NetPaths> {
             Ok((Vec::new(), Vec::new()))
+        }
+
+        fn secrets_key(&self) -> (u32, Option<String>) {
+            (0, None)
+        }
+
+        fn secrets(&self, _scope: Option<&types::SpacePath>) -> Vec<types::SecretEntry> {
+            Vec::new()
         }
     }
 

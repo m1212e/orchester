@@ -229,6 +229,18 @@ impl Remote {
         self.run(&command, None)
     }
 
+    /// Asks the remote node for the newest generation of the secrets key.
+    pub fn secrets_key(&self) -> anyhow::Result<crate::secrets::KeyState> {
+        let command = format!("{} op secrets-key --local", self.bin);
+        crate::secrets::KeyState::parse(&self.run(&command, None)?)
+    }
+
+    /// Asks the remote node for the secrets in `scope`, as text.
+    pub fn secrets_list(&self, scope: Option<&types::SpacePath>) -> anyhow::Result<String> {
+        let scope = scope.map_or_else(String::new, |scope| format!(" {scope}"));
+        self.run(&format!("{} secrets list --local{scope}", self.bin), None)
+    }
+
     /// Asks the remote node how a container is pinned, as text.
     pub fn pin_show(&self, container: &types::ContainerPath) -> anyhow::Result<String> {
         self.run(&format!("{} pin show --local {container}", self.bin), None)

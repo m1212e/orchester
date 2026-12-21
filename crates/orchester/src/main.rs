@@ -345,7 +345,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Status => status::handle().await?,
         Commands::Logs { logs_args } => logs::handle(logs_args, &config).await?,
         Commands::Pin { command } => pin::handle(command, &config).await?,
-        Commands::Secrets { command } => secrets::handle(command)?,
+        Commands::Secrets { command } => secrets::handle(command, &config).await?,
         Commands::Keys { command } => keys::handle(command, &config).await?,
         Commands::RootKey { command } => root_key_cmd::handle(command, &config).await?,
         Commands::Cluster { command } => cluster::handle(command)?,

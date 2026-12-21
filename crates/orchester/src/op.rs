@@ -46,6 +46,12 @@ pub enum OpCommand {
         local: bool,
         name: String,
     },
+    /// print the newest generation of the secrets key: `<generation>
+    /// <recipient>`, or `0 -` without one.
+    SecretsKey {
+        #[arg(long, required = true, help = "Ask the daemon on this machine")]
+        local: bool,
+    },
 }
 
 pub async fn handle(command: &OpCommand, config: &AppConfig) -> anyhow::Result<()> {
@@ -73,6 +79,14 @@ pub async fn handle(command: &OpCommand, config: &AppConfig) -> anyhow::Result<(
         OpCommand::Revocation { name, .. } => {
             let revocation = Revocation::local(&socket, name).await?;
             print!("{}", revocation.format());
+        }
+        OpCommand::SecretsKey { .. } => {
+            let (generation, recipient) = control::secrets_key(&socket).await?;
+            let key = crate::secrets::KeyState {
+                generation,
+                recipient,
+            };
+            println!("{}", key.format());
         }
     }
     Ok(())

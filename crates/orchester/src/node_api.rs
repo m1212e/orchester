@@ -36,6 +36,10 @@ pub(crate) trait NodeApi {
     ) -> anyhow::Result<Vec<String>>;
     /// The path the node's overlay traffic takes to each peer (D6.7).
     async fn net_paths(&self) -> anyhow::Result<types::NetPaths>;
+    /// The newest generation of the secrets key and its recipient (D10.3).
+    async fn secrets_key(&self) -> anyhow::Result<(u32, Option<String>)>;
+    /// The secrets in `scope` and below, names only (D10.3).
+    async fn secrets(&self, scope: Option<SpacePath>) -> anyhow::Result<Vec<types::SecretEntry>>;
 }
 
 /// The daemon on this machine, through its control socket.
@@ -89,6 +93,14 @@ impl NodeApi for ControlSocket {
 
     async fn net_paths(&self) -> anyhow::Result<types::NetPaths> {
         control::net_paths(&self.0).await
+    }
+
+    async fn secrets_key(&self) -> anyhow::Result<(u32, Option<String>)> {
+        control::secrets_key(&self.0).await
+    }
+
+    async fn secrets(&self, scope: Option<SpacePath>) -> anyhow::Result<Vec<types::SecretEntry>> {
+        control::secrets(&self.0, scope).await
     }
 }
 
@@ -198,6 +210,23 @@ impl NodeApi for IrohClient {
     async fn net_paths(&self) -> anyhow::Result<types::NetPaths> {
         match self.request(&ControlRequest::NetPaths).await? {
             ControlResponse::NetPaths { paths, relayed } => Ok((paths, relayed)),
+            response => unexpected(response),
+        }
+    }
+
+    async fn secrets_key(&self) -> anyhow::Result<(u32, Option<String>)> {
+        match self.request(&ControlRequest::SecretsKey).await? {
+            ControlResponse::SecretsKey {
+                generation,
+                recipient,
+            } => Ok((generation, recipient)),
+            response => unexpected(response),
+        }
+    }
+
+    async fn secrets(&self, scope: Option<SpacePath>) -> anyhow::Result<Vec<types::SecretEntry>> {
+        match self.request(&ControlRequest::Secrets { scope }).await? {
+            ControlResponse::Secrets { secrets } => Ok(secrets),
             response => unexpected(response),
         }
     }
