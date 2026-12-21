@@ -1,5 +1,5 @@
 # Runs on every pull request and on main. `check`, `e2e` and `guard` are the
-# required checks for auto-merge (see docs/specs/README.md). The Rust version
+# required checks for auto-merge (see orchester.md Part II). The Rust version
 # comes from rust-toolchain.toml; rustup installs it on the first cargo call.
 name: ci
 
@@ -36,7 +36,7 @@ jobs:
       - run: just e2e
 
   # Agent pull requests (title "R2: …" or "FIX: …", branch task/… or fix/…) must keep the rules in
-  # docs/specs/README.md, and a task marked done must meet its done_when.
+  # orchester.md Part II, and a task marked done must meet its done_when.
   guard:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest

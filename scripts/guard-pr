@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that an agent's pull request keeps the rules in docs/specs/README.md.
+"""Check that an agent's pull request keeps the rules in orchester.md Part II.
 
     scripts/guard-pr <base-sha> <head-sha> "<pull request title>" [<head branch>]
 
@@ -29,7 +29,7 @@ import sys
 import tomllib
 
 PROTECTED = re.compile(
-    r"^(orchester\.md|CLAUDE\.md|justfile|\.github/|\.claude/|scripts/|docs/specs/(?!findings/))"
+    r"^(orchester\.md|CLAUDE\.md|justfile|\.github/|\.claude/|scripts/|docs/(?!questions\.md$|findings/))"
 )
 TEST_ATTR = re.compile(r"#\[(?:tokio::)?test\b")
 IGNORE_ATTR = re.compile(r"#\[ignore\b")
@@ -76,7 +76,7 @@ def main():
         if AGENT_BRANCH.match(branch):
             sys.exit(
                 f"The branch {branch} is an agent branch, but the title does not start with "
-                'a task id from tasks/tasks.toml or "FIX:" (docs/specs/README.md step 9).'
+                'a task id from tasks/tasks.toml or "FIX:" (orchester.md Part II, step 9).'
             )
         print("Not an agent pull request; nothing to check.")
         return
@@ -134,7 +134,7 @@ def main():
             problems.append(f'leaves {kind} at status "{status}"; a PR sets it to "done" or "blocked"')
 
     if problems:
-        print("This pull request breaks the agent rules (docs/specs/README.md):", file=sys.stderr)
+        print("This pull request breaks the agent rules (orchester.md Part II):", file=sys.stderr)
         for problem in problems:
             print(f"- {problem}", file=sys.stderr)
         sys.exit(1)

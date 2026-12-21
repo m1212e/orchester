@@ -1,4 +1,4 @@
-# The task list for agents. Format and rules: docs/specs/README.md.
+# The task list for agents. Format and rules: orchester.md Part II; specs: Part IV.
 #
 # Agents may change only the `status` of a task (and add `blocked_by` when
 # they set it to "blocked"). Everything else here is written by Felix or in a
@@ -13,14 +13,14 @@
 # still pass after it. `scripts/done-when <id>` runs them; `--red` leaves them
 # out, and scripts/guard-pr allows them to exist on the base.
 #
-# id:     R<n>, S<n> (spikes) or D<phase>.<n> (roadmap phases, see docs/specs/roadmap.md)
+# id:     R<n>, S<n> (spikes) or D<phase>.<n> (roadmap phases, see orchester.md Part III)
 # status: "todo" | "in_progress" | "done" | "blocked"
 # size:   "S" (up to ~2 h of focused work) | "M" (up to ~half a day)
 
 [[task]]
 id = "R1"
 title = "Accept FIDO (sk-ssh-ed25519) root keys"
-spec = "docs/specs/review-fixes.md#r1"
+spec = "orchester.md#r1"
 depends_on = []
 size = "S"
 done_when = [
@@ -37,7 +37,7 @@ status = "todo"
 [[task]]
 id = "R2"
 title = "Nodes refuse join tokens valid for more than 7 days"
-spec = "docs/specs/review-fixes.md#r2"
+spec = "orchester.md#r2"
 depends_on = []
 size = "S"
 done_when = [
@@ -52,7 +52,7 @@ status = "todo"
 [[task]]
 id = "R3"
 title = "A joining node trusts only the peer it joined through"
-spec = "docs/specs/review-fixes.md#r3"
+spec = "orchester.md#r3"
 depends_on = []
 size = "M"
 done_when = [
@@ -67,19 +67,19 @@ status = "todo"
 [[task]]
 id = "S2"
 title = "Spike: can iroh-docs refuse remote entries during sync?"
-spec = "docs/specs/review-fixes.md#s2"
+spec = "orchester.md#s2"
 depends_on = []
 size = "S"
 done_when = [
-    "test -s docs/specs/findings/S2.md",
-    "head -n 1 docs/specs/findings/S2.md | grep -Eq '^Verdict: (works as specified|works with changes|does not work)$'",
+    "test -s docs/findings/S2.md",
+    "head -n 1 docs/findings/S2.md | grep -Eq '^Verdict: (works as specified|works with changes|does not work)$'",
 ]
 status = "todo"
 
 [[task]]
 id = "R4"
 title = "Registry limits against a member filling disks"
-spec = "docs/specs/review-fixes.md#r4"
+spec = "orchester.md#r4"
 depends_on = ["S2"]
 size = "M"
 # A supervised design pass turns the S2 findings into steps and done_when.
@@ -90,7 +90,7 @@ blocked_by = "Needs the S2 findings and a supervised design pass"
 [[task]]
 id = "R5"
 title = "Use ./cluster.toml only when passed with --cluster-file"
-spec = "docs/specs/review-fixes.md#r5"
+spec = "orchester.md#r5"
 depends_on = []
 size = "S"
 done_when = [
@@ -106,7 +106,7 @@ status = "todo"
 [[task]]
 id = "R6"
 title = "Limit open protocols and time out the control socket"
-spec = "docs/specs/review-fixes.md#r6"
+spec = "orchester.md#r6"
 depends_on = []
 size = "S"
 done_when = [
@@ -119,7 +119,7 @@ status = "todo"
 [[task]]
 id = "R7"
 title = "Rename the config crate to orchester-config"
-spec = "docs/specs/review-fixes.md#r7"
+spec = "orchester.md#r7"
 depends_on = ["R5"]
 size = "S"
 done_when = [
@@ -133,16 +133,16 @@ status = "todo"
 [[task]]
 id = "S1"
 title = "Spike: ssh-agent signs a Biscuit root block"
-spec = "docs/specs/review-fixes.md#s1"
+spec = "orchester.md#s1"
 depends_on = []
 size = "M"
 done_when = [
-    "test -s docs/specs/findings/S1.md",
-    "head -n 1 docs/specs/findings/S1.md | grep -Eq '^Verdict: (works as specified|works with changes|does not work)$'",
+    "test -s docs/findings/S1.md",
+    "head -n 1 docs/findings/S1.md | grep -Eq '^Verdict: (works as specified|works with changes|does not work)$'",
 ]
 status = "todo"
 
-# Roadmap phases D0–D14, in build order (docs/specs/roadmap.md). Felix
+# Roadmap phases D0–D14, in build order (orchester.md Part III). Felix
 # answered the design questions Q1–Q20 on 2026-12-20. Tasks that build on a
 # spike (S1 → D4.1, S3 → D7.2, S4 → D2.5) stay blocked until Felix has checked
 # the spike's findings against the spec.
@@ -150,7 +150,7 @@ status = "todo"
 [[task]]
 id = "D3.1"
 title = "The state crate: clock, operation envelope, payload enum"
-spec = "docs/specs/d3-state.md#d31"
+spec = "orchester.md#d31"
 depends_on = ["R7"]
 size = "M"
 done_when = [
@@ -168,7 +168,7 @@ status = "todo"
 [[task]]
 id = "D3.2"
 title = "Fold signed operations deterministically"
-spec = "docs/specs/d3-state.md#d32"
+spec = "orchester.md#d32"
 depends_on = ["D3.1"]
 size = "M"
 done_when = [
@@ -188,7 +188,7 @@ status = "todo"
 [[task]]
 id = "D3.3"
 title = "The daemon folds the operations in the state document"
-spec = "docs/specs/d3-state.md#d33"
+spec = "orchester.md#d33"
 depends_on = ["D3.2", "R3"]
 size = "M"
 done_when = [
@@ -204,7 +204,7 @@ status = "todo"
 [[task]]
 id = "D3.4"
 title = "Control requests for operations and deployments"
-spec = "docs/specs/d3-state.md#d34"
+spec = "orchester.md#d34"
 depends_on = ["D3.3", "R6"]
 size = "M"
 done_when = [
@@ -218,7 +218,7 @@ status = "todo"
 [[task]]
 id = "D3.5"
 title = "orchester deploy and orchester deployments"
-spec = "docs/specs/d3-state.md#d35"
+spec = "orchester.md#d35"
 depends_on = ["D3.4", "R5"]
 size = "M"
 done_when = [
@@ -234,7 +234,7 @@ status = "todo"
 [[task]]
 id = "D3.6"
 title = "orchester undeploy and orchester redeploy"
-spec = "docs/specs/d3-state.md#d36"
+spec = "orchester.md#d36"
 depends_on = ["D3.5"]
 size = "S"
 done_when = [
@@ -249,7 +249,7 @@ status = "todo"
 [[task]]
 id = "D3.7"
 title = "Retention: the state document stays small"
-spec = "docs/specs/d3-state.md#d37"
+spec = "orchester.md#d37"
 depends_on = ["D3.6"]
 size = "M"
 done_when = [
@@ -268,7 +268,7 @@ status = "todo"
 [[task]]
 id = "D4.1"
 title = "Authorize operations of delegated keys with Biscuit"
-spec = "docs/specs/d4-delegation.md#d41"
+spec = "orchester.md#d41"
 depends_on = ["D3.2", "S1"]
 size = "M"
 # The S1 findings decide how the root key signs Biscuit root blocks (or the
@@ -290,7 +290,7 @@ blocked_by = "Needs the S1 findings and a supervised check of the D4 spec"
 [[task]]
 id = "D4.2"
 title = "orchester keys add mints a token and records the key"
-spec = "docs/specs/d4-delegation.md#d42"
+spec = "orchester.md#d42"
 depends_on = ["D4.1", "D3.6"]
 size = "M"
 done_when = [
@@ -305,7 +305,7 @@ status = "todo"
 [[task]]
 id = "D4.3"
 title = "orchester keys list"
-spec = "docs/specs/d4-delegation.md#d43"
+spec = "orchester.md#d43"
 depends_on = ["D4.2"]
 size = "S"
 done_when = [
@@ -319,7 +319,7 @@ status = "todo"
 [[task]]
 id = "D4.4"
 title = "orchester keys revoke with a keep list"
-spec = "docs/specs/d4-delegation.md#d44"
+spec = "orchester.md#d44"
 depends_on = ["D4.3"]
 size = "M"
 done_when = [
@@ -335,7 +335,7 @@ status = "todo"
 [[task]]
 id = "D4.5"
 title = "Root rotation statements and the current root key"
-spec = "docs/specs/d4-delegation.md#d45"
+spec = "orchester.md#d45"
 depends_on = ["D3.3"]
 size = "M"
 done_when = [
@@ -350,7 +350,7 @@ status = "todo"
 [[task]]
 id = "D4.6"
 title = "Nodes follow the current root key"
-spec = "docs/specs/d4-delegation.md#d46"
+spec = "orchester.md#d46"
 depends_on = ["D4.5", "D4.4"]
 size = "M"
 done_when = [
@@ -365,7 +365,7 @@ status = "todo"
 [[task]]
 id = "D4.7"
 title = "orchester root-key rotate"
-spec = "docs/specs/d4-delegation.md#d47"
+spec = "orchester.md#d47"
 depends_on = ["D4.6"]
 size = "M"
 done_when = [
@@ -378,7 +378,7 @@ status = "todo"
 [[task]]
 id = "D4.8"
 title = "Delegated join tokens and node removals"
-spec = "docs/specs/d4-delegation.md#d48"
+spec = "orchester.md#d48"
 depends_on = ["D4.7"]
 size = "M"
 done_when = [
@@ -395,7 +395,7 @@ status = "todo"
 [[task]]
 id = "D0.1"
 title = "Sessions and the orchester/client/0 protocol"
-spec = "docs/specs/d0-client.md#d01"
+spec = "orchester.md#d01"
 depends_on = ["D4.6", "R6"]
 size = "M"
 done_when = [
@@ -412,7 +412,7 @@ status = "todo"
 [[task]]
 id = "D0.2"
 title = "The CLI talks to nodes over iroh with --iroh"
-spec = "docs/specs/d0-client.md#d02"
+spec = "orchester.md#d02"
 depends_on = ["D0.1"]
 size = "M"
 done_when = [
@@ -425,7 +425,7 @@ status = "todo"
 [[task]]
 id = "D0.3"
 title = "Sign with a key file: --identity"
-spec = "docs/specs/d0-client.md#d03"
+spec = "orchester.md#d03"
 depends_on = ["D0.2"]
 size = "M"
 done_when = [
@@ -440,7 +440,7 @@ status = "todo"
 [[task]]
 id = "D2.1"
 title = "Members are dialable by node id"
-spec = "docs/specs/d2-gossip.md#d21"
+spec = "orchester.md#d21"
 depends_on = ["D3.3"]
 size = "S"
 done_when = [
@@ -454,7 +454,7 @@ status = "todo"
 [[task]]
 id = "D2.2"
 title = "The signed gossip envelope"
-spec = "docs/specs/d2-gossip.md#d22"
+spec = "orchester.md#d22"
 depends_on = ["D2.1"]
 size = "S"
 done_when = [
@@ -469,7 +469,7 @@ status = "todo"
 [[task]]
 id = "D2.3"
 title = "Every node joins the six gossip topics"
-spec = "docs/specs/d2-gossip.md#d23"
+spec = "orchester.md#d23"
 depends_on = ["D2.2"]
 size = "M"
 done_when = [
@@ -484,7 +484,7 @@ status = "todo"
 [[task]]
 id = "D2.4"
 title = "Announce new operations on orchester/ops"
-spec = "docs/specs/d2-gossip.md#d24"
+spec = "orchester.md#d24"
 depends_on = ["D2.3"]
 size = "S"
 done_when = [
@@ -496,19 +496,19 @@ status = "todo"
 [[task]]
 id = "S4"
 title = "Spike: island gateways as iroh relays"
-spec = "docs/specs/d2-gossip.md#s4"
+spec = "orchester.md#s4"
 depends_on = ["D2.1"]
 size = "M"
 done_when = [
-    "test -s docs/specs/findings/S4.md",
-    "head -n 1 docs/specs/findings/S4.md | grep -Eq '^Verdict: (works as specified|works with changes|does not work)$'",
+    "test -s docs/findings/S4.md",
+    "head -n 1 docs/findings/S4.md | grep -Eq '^Verdict: (works as specified|works with changes|does not work)$'",
 ]
 status = "todo"
 
 [[task]]
 id = "D2.5"
 title = "Gateways relay for the cluster"
-spec = "docs/specs/d2-gossip.md#d25"
+spec = "orchester.md#d25"
 depends_on = ["S4", "D2.3"]
 size = "M"
 # A supervised pass checks the steps and test names against the S4 findings.
@@ -524,7 +524,7 @@ blocked_by = "Needs the S4 findings and a supervised check of the spec"
 [[task]]
 id = "D9.1"
 title = "Heartbeats and a liveness state machine"
-spec = "docs/specs/d9-health.md#d91"
+spec = "orchester.md#d91"
 depends_on = ["D2.3"]
 size = "M"
 done_when = [
@@ -539,7 +539,7 @@ status = "todo"
 [[task]]
 id = "D9.2"
 title = "Majority"
-spec = "docs/specs/d9-health.md#d92"
+spec = "orchester.md#d92"
 depends_on = ["D9.1"]
 size = "S"
 done_when = [
@@ -551,7 +551,7 @@ status = "todo"
 [[task]]
 id = "D9.3"
 title = "orchester nodes shows names and liveness"
-spec = "docs/specs/d9-health.md#d93"
+spec = "orchester.md#d93"
 depends_on = ["D9.2"]
 size = "M"
 done_when = [
@@ -565,19 +565,19 @@ status = "todo"
 [[task]]
 id = "S3"
 title = "Spike: containerd-client against containerd 2.x"
-spec = "docs/specs/d7-runtime.md#s3"
+spec = "orchester.md#s3"
 depends_on = []
 size = "M"
 done_when = [
-    "test -s docs/specs/findings/S3.md",
-    "head -n 1 docs/specs/findings/S3.md | grep -Eq '^Verdict: (works as specified|works with changes|does not work)$'",
+    "test -s docs/findings/S3.md",
+    "head -n 1 docs/findings/S3.md | grep -Eq '^Verdict: (works as specified|works with changes|does not work)$'",
 ]
 status = "todo"
 
 [[task]]
 id = "D7.1"
 title = "The helper skeleton: install, socket, peer check, version"
-spec = "docs/specs/d7-runtime.md#d71"
+spec = "orchester.md#d71"
 depends_on = ["S3", "D9.3"]
 size = "M"
 done_when = [
@@ -591,7 +591,7 @@ status = "todo"
 [[task]]
 id = "D7.2"
 title = "e2e machines with containerd and a local registry"
-spec = "docs/specs/d7-runtime.md#d72"
+spec = "orchester.md#d72"
 depends_on = ["D7.1"]
 size = "M"
 # The S3 findings decide whether containerd runs in the e2e machines and which
@@ -607,7 +607,7 @@ blocked_by = "Needs the S3 findings and a supervised check of the D7 spec"
 [[task]]
 id = "D7.3"
 title = "Container requests: the helper builds the OCI spec"
-spec = "docs/specs/d7-runtime.md#d73"
+spec = "orchester.md#d73"
 depends_on = ["D7.2"]
 size = "M"
 done_when = [
@@ -625,7 +625,7 @@ status = "todo"
 [[task]]
 id = "D7.4"
 title = "The daemon runs containers through the helper"
-spec = "docs/specs/d7-runtime.md#d74"
+spec = "orchester.md#d74"
 depends_on = ["D7.3"]
 size = "M"
 done_when = [
@@ -637,7 +637,7 @@ status = "todo"
 [[task]]
 id = "D8.1"
 title = "Rendezvous owners"
-spec = "docs/specs/d8-scheduler.md#d81"
+spec = "orchester.md#d81"
 depends_on = ["D9.2"]
 size = "S"
 done_when = [
@@ -651,7 +651,7 @@ status = "todo"
 [[task]]
 id = "D8.2"
 title = "Placement records"
-spec = "docs/specs/d8-scheduler.md#d82"
+spec = "orchester.md#d82"
 depends_on = ["D8.1"]
 size = "M"
 done_when = [
@@ -667,7 +667,7 @@ status = "todo"
 [[task]]
 id = "D8.3"
 title = "Scoring"
-spec = "docs/specs/d8-scheduler.md#d83"
+spec = "orchester.md#d83"
 depends_on = ["D8.1"]
 size = "S"
 done_when = [
@@ -682,7 +682,7 @@ status = "todo"
 [[task]]
 id = "D8.4"
 title = "The owner loop writes placements"
-spec = "docs/specs/d8-scheduler.md#d84"
+spec = "orchester.md#d84"
 depends_on = ["D8.2", "D8.3"]
 size = "M"
 done_when = [
@@ -698,7 +698,7 @@ status = "todo"
 [[task]]
 id = "D8.5"
 title = "The node runs what is placed on it"
-spec = "docs/specs/d8-scheduler.md#d85"
+spec = "orchester.md#d85"
 depends_on = ["D8.4", "D7.4"]
 size = "M"
 done_when = [
@@ -713,7 +713,7 @@ status = "todo"
 [[task]]
 id = "D8.6"
 title = "orchester ps, and the first container on a real node"
-spec = "docs/specs/d8-scheduler.md#d86"
+spec = "orchester.md#d86"
 depends_on = ["D8.5"]
 size = "M"
 done_when = [
@@ -729,7 +729,7 @@ status = "todo"
 [[task]]
 id = "D8.7"
 title = "Pins"
-spec = "docs/specs/d8-scheduler.md#d87"
+spec = "orchester.md#d87"
 depends_on = ["D8.6"]
 size = "M"
 done_when = [
@@ -745,7 +745,7 @@ status = "todo"
 [[task]]
 id = "D8.8"
 title = "Drain and cordon"
-spec = "docs/specs/d8-scheduler.md#d88"
+spec = "orchester.md#d88"
 depends_on = ["D8.7"]
 size = "M"
 done_when = [
@@ -759,7 +759,7 @@ status = "todo"
 [[task]]
 id = "D8.9"
 title = "orchester logs"
-spec = "docs/specs/d8-scheduler.md#d89"
+spec = "orchester.md#d89"
 depends_on = ["D8.6"]
 size = "S"
 done_when = [
@@ -772,7 +772,7 @@ status = "todo"
 [[task]]
 id = "D6.1"
 title = "Subnet claims"
-spec = "docs/specs/d6-network.md#d61"
+spec = "orchester.md#d61"
 depends_on = ["D8.6"]
 size = "S"
 done_when = [
@@ -786,7 +786,7 @@ status = "todo"
 [[task]]
 id = "D6.2"
 title = "Helper network requests"
-spec = "docs/specs/d6-network.md#d62"
+spec = "orchester.md#d62"
 depends_on = ["D6.1"]
 size = "M"
 done_when = [
@@ -801,7 +801,7 @@ status = "todo"
 [[task]]
 id = "D6.3"
 title = "The iroh path: packets as QUIC datagrams"
-spec = "docs/specs/d6-network.md#d63"
+spec = "orchester.md#d63"
 depends_on = ["D6.2"]
 size = "M"
 done_when = [
@@ -815,7 +815,7 @@ status = "todo"
 [[task]]
 id = "D6.4"
 title = "Containers get overlay addresses"
-spec = "docs/specs/d6-network.md#d64"
+spec = "orchester.md#d64"
 depends_on = ["D6.3"]
 size = "M"
 done_when = [
@@ -829,7 +829,7 @@ status = "todo"
 [[task]]
 id = "D6.5"
 title = "Space isolation"
-spec = "docs/specs/d6-network.md#d65"
+spec = "orchester.md#d65"
 depends_on = ["D6.4"]
 size = "M"
 done_when = [
@@ -844,7 +844,7 @@ status = "todo"
 [[task]]
 id = "D6.6"
 title = "The direct path: kernel WireGuard"
-spec = "docs/specs/d6-network.md#d66"
+spec = "orchester.md#d66"
 depends_on = ["D6.5"]
 size = "M"
 done_when = [
@@ -859,7 +859,7 @@ status = "todo"
 [[task]]
 id = "D6.7"
 title = "Choose the network path per peer"
-spec = "docs/specs/d6-network.md#d67"
+spec = "orchester.md#d67"
 depends_on = ["D6.6"]
 size = "M"
 done_when = [
@@ -876,7 +876,7 @@ status = "todo"
 [[task]]
 id = "D6.8"
 title = "Overlay packets through a member when two nodes have no path"
-spec = "docs/specs/d6-network.md#d68"
+spec = "orchester.md#d68"
 depends_on = ["D6.9", "D2.5"]
 size = "M"
 done_when = [
@@ -889,7 +889,7 @@ status = "todo"
 [[task]]
 id = "D6.9"
 title = "IPv6 alongside IPv4 in the overlay"
-spec = "docs/specs/d6-network.md#d69"
+spec = "orchester.md#d69"
 depends_on = ["D6.7"]
 size = "M"
 done_when = [
@@ -906,7 +906,7 @@ status = "todo"
 [[task]]
 id = "D9.4"
 title = "Owners reschedule replicas of dead nodes"
-spec = "docs/specs/d9-health.md#d94"
+spec = "orchester.md#d94"
 depends_on = ["D8.4", "D8.6"]
 size = "S"
 done_when = [
@@ -921,7 +921,7 @@ status = "todo"
 [[task]]
 id = "D9.5"
 title = "Self-healing end to end"
-spec = "docs/specs/d9-health.md#d95"
+spec = "orchester.md#d95"
 depends_on = ["D9.4", "D8.6"]
 size = "M"
 done_when = [
@@ -935,7 +935,7 @@ status = "todo"
 [[task]]
 id = "D9.6"
 title = "The minority side of a partition starts nothing"
-spec = "docs/specs/d9-health.md#d96"
+spec = "orchester.md#d96"
 depends_on = ["D9.5"]
 size = "M"
 done_when = [
@@ -948,7 +948,7 @@ status = "todo"
 [[task]]
 id = "D10.1"
 title = "Secret operations and the fold"
-spec = "docs/specs/d10-secrets.md#d101"
+spec = "orchester.md#d101"
 depends_on = ["D4.1"]
 size = "M"
 done_when = [
@@ -964,7 +964,7 @@ status = "todo"
 [[task]]
 id = "D10.2"
 title = "Nodes hold the secrets key"
-spec = "docs/specs/d10-secrets.md#d102"
+spec = "orchester.md#d102"
 depends_on = ["D10.1", "D3.3"]
 size = "M"
 done_when = [
@@ -978,7 +978,7 @@ status = "todo"
 [[task]]
 id = "D10.3"
 title = "orchester secrets set, list, delete"
-spec = "docs/specs/d10-secrets.md#d103"
+spec = "orchester.md#d103"
 depends_on = ["D10.2", "D3.6"]
 size = "M"
 done_when = [
@@ -993,7 +993,7 @@ status = "todo"
 [[task]]
 id = "D10.4"
 title = "Rotate the secrets key on node removal"
-spec = "docs/specs/d10-secrets.md#d104"
+spec = "orchester.md#d104"
 depends_on = ["D10.3"]
 size = "S"
 done_when = [
@@ -1006,7 +1006,7 @@ status = "todo"
 [[task]]
 id = "D13.1"
 title = "Resolve secret placeholders at container start"
-spec = "docs/specs/d13-placeholders.md#d131"
+spec = "orchester.md#d131"
 depends_on = ["D10.3", "D8.6"]
 size = "M"
 done_when = [
@@ -1027,7 +1027,7 @@ status = "todo"
 [[task]]
 id = "D11.1"
 title = "DNS records from the cluster state"
-spec = "docs/specs/d11-dns.md#d111"
+spec = "orchester.md#d111"
 depends_on = ["D6.4", "D2.3"]
 size = "S"
 done_when = [
@@ -1040,7 +1040,7 @@ status = "todo"
 [[task]]
 id = "D11.2"
 title = "A resolver on every node"
-spec = "docs/specs/d11-dns.md#d112"
+spec = "orchester.md#d112"
 depends_on = ["D11.1", "D6.5", "D9.5"]
 size = "M"
 done_when = [
@@ -1057,7 +1057,7 @@ status = "todo"
 [[task]]
 id = "D12.1"
 title = "The upgrade operation"
-spec = "docs/specs/d12-upgrades.md#d121"
+spec = "orchester.md#d121"
 depends_on = ["D3.2", "D4.1"]
 size = "S"
 done_when = [
@@ -1071,7 +1071,7 @@ status = "todo"
 [[task]]
 id = "D12.2"
 title = "Upgrade binaries into the cluster's blob store"
-spec = "docs/specs/d12-upgrades.md#d122"
+spec = "orchester.md#d122"
 depends_on = ["D12.1", "D3.6"]
 size = "M"
 done_when = [
@@ -1085,7 +1085,7 @@ status = "todo"
 [[task]]
 id = "D12.3"
 title = "Nodes upgrade one at a time"
-spec = "docs/specs/d12-upgrades.md#d123"
+spec = "orchester.md#d123"
 depends_on = ["D12.2", "D9.2"]
 size = "M"
 done_when = [
@@ -1099,7 +1099,7 @@ status = "todo"
 [[task]]
 id = "D12.4"
 title = "Self-check and rollback"
-spec = "docs/specs/d12-upgrades.md#d124"
+spec = "orchester.md#d124"
 depends_on = ["D12.3"]
 size = "M"
 done_when = [
@@ -1114,7 +1114,7 @@ status = "todo"
 [[task]]
 id = "D14.1"
 title = "PowerControl and Waker, with the magic packet"
-spec = "docs/specs/d14-power.md#d141"
+spec = "orchester.md#d141"
 depends_on = ["D9.2"]
 size = "M"
 done_when = [
@@ -1127,7 +1127,7 @@ status = "todo"
 [[task]]
 id = "D14.2"
 title = "The power report"
-spec = "docs/specs/d14-power.md#d142"
+spec = "orchester.md#d142"
 depends_on = ["D14.1"]
 size = "M"
 done_when = [
@@ -1140,7 +1140,7 @@ status = "todo"
 [[task]]
 id = "D14.3"
 title = "cluster.rhai and orchester cluster apply"
-spec = "docs/specs/d14-power.md#d143"
+spec = "orchester.md#d143"
 depends_on = ["D14.2", "D3.6"]
 size = "M"
 done_when = [
@@ -1156,7 +1156,7 @@ status = "todo"
 [[task]]
 id = "D14.4"
 title = "Idle nodes suspend; one keeper per island stays awake"
-spec = "docs/specs/d14-power.md#d144"
+spec = "orchester.md#d144"
 depends_on = ["D14.3", "D8.5"]
 size = "M"
 done_when = [
@@ -1172,7 +1172,7 @@ status = "todo"
 [[task]]
 id = "D14.5"
 title = "Waking nodes"
-spec = "docs/specs/d14-power.md#d145"
+spec = "orchester.md#d145"
 depends_on = ["D14.4", "D11.2", "D4.8"]
 size = "M"
 done_when = [

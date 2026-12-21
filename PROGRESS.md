@@ -26,3 +26,8 @@ delete earlier entries. Format:
 - `scripts/guard-pr`: `task/…` and `fix/…` branches always count as agent PRs; checks the task was `todo` with its dependencies `done` on the base, that named tests did not exist on the base, and that only e2e tests are ignored as "needs Docker"; FIX PRs need a PROGRESS entry too.
 - Spec fixes: per-object fold with `seq` gaps and retention computed from the operation set (D3.2, D3.7); `command` reaches the runtime (D7.3, D7.4, D8.9, D13.1); endorsed statements under their own registry prefixes (D4.8); control requests over iroh need the rights in roadmap.md's table (D0.1); `node sleep` needs a signed statement (D14.5); D8.4/D8.8, D12.2/D12.4, D14.3/D14.5, D9.5/D9.6, D6.9 made self-contained.
 - Rust is pinned in `rust-toolchain.toml` (1.100.1, what CI used).
+
+## 2026-12-21 — one source of truth (supervised, Felix's request)
+- `docs/specs/*.md` and the Q1–Q20 record are folded into `orchester.md`: Part I design (§1–§26 unchanged), Part II how agents work (was `docs/specs/README.md`), Part III roadmap and shared design (was `roadmap.md`), Part IV task specs in build order (was `review-fixes.md` and `d*.md`), Part V design questions Q1–Q20. Spec text is unchanged except references to the old files.
+- `tasks.toml` `spec` fields now link `orchester.md#<id>` (e.g. `#d31`); spike findings move to `docs/findings/<id>.md`; `docs/questions.md` keeps only new agent questions (from Q21).
+- `scripts/guard-pr` protects everything under `docs/` except `docs/questions.md` and `docs/findings/`.
