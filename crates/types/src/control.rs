@@ -28,6 +28,14 @@ pub struct NodeStatusEntry {
     pub state: NodeState,
 }
 
+/// Which path a peer's overlay subnet is routed over (D6.6): kernel
+/// WireGuard (`orchwg0`) or QUIC datagrams over iroh (`orch0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PeerPath {
+    WireGuard,
+    Iroh,
+}
+
 /// A request from the CLI to the daemon on the same machine, sent over the
 /// daemon's control socket.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

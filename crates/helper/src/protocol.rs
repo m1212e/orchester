@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+pub use types::PeerPath;
 use types::{ContainerStatus, SpacePath};
 
 /// The largest request or response, in bytes.
@@ -72,6 +73,23 @@ pub enum HelperRequest {
     ApplyFirewall {
         allowed: BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>,
     },
+    /// Creates (or reuses) the WireGuard interface `orchwg0` and sets its
+    /// key, port, address and peers; peers not listed are removed (D6.6).
+    ConfigureWireGuard {
+        private_key: WgPrivateKey,
+        port: u16,
+        /// The node's address, `.1` of its /24.
+        address: Ipv4Addr,
+        peers: Vec<WgPeer>,
+    },
+    /// Asks for the handshakes and traffic of `orchwg0`'s peers, answered
+    /// with `WireGuardStatus` (D6.6).
+    WireGuardStatus,
+    /// Routes a peer's /24 over `orchwg0` or `orch0` (D6.6).
+    SetPeerRoute {
+        subnet: [u8; 3],
+        path: PeerPath,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +114,33 @@ pub enum HelperResponse {
     Netns {
         path: PathBuf,
     },
+    /// Per peer of `orchwg0`: its public key, its last handshake (seconds
+    /// since the epoch), and the bytes received and sent (D6.6).
+    WireGuardStatus {
+        peers: Vec<([u8; 32], Option<u64>, u64, u64)>,
+    },
+}
+
+/// A WireGuard private key. Serialized as its 32 bytes; its `Debug` never
+/// shows them, so a logged request does not leak it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct WgPrivateKey(pub [u8; 32]);
+
+impl fmt::Debug for WgPrivateKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WgPrivateKey(..)")
+    }
+}
+
+/// A peer of `orchwg0` (D6.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WgPeer {
+    pub public_key: [u8; 32],
+    /// Where the peer may be reached, the one to use first.
+    pub endpoints: Vec<SocketAddr>,
+    /// The first three octets of the peer's /24.
+    pub subnet: [u8; 3],
 }
 
 /// A container the helper lists (D8.5).
@@ -228,6 +273,21 @@ mod tests {
                     BTreeSet::from([Ipv4Addr::new(10, 213, 5, 2)]),
                 )]),
             },
+            HelperRequest::ConfigureWireGuard {
+                private_key: WgPrivateKey([7; 32]),
+                port: 51820,
+                address: Ipv4Addr::new(10, 213, 4, 1),
+                peers: vec![WgPeer {
+                    public_key: [8; 32],
+                    endpoints: vec!["192.168.1.2:51820".parse().unwrap()],
+                    subnet: [10, 213, 5],
+                }],
+            },
+            HelperRequest::WireGuardStatus,
+            HelperRequest::SetPeerRoute {
+                subnet: [10, 213, 5],
+                path: PeerPath::WireGuard,
+            },
         ] {
             let bytes = postcard::to_allocvec(&request).unwrap();
             assert_eq!(
@@ -256,6 +316,12 @@ mod tests {
             },
             HelperResponse::Netns {
                 path: "/run/netns/orchester-0123456789abcdef".into(),
+            },
+            HelperResponse::WireGuardStatus {
+                peers: vec![
+                    ([8; 32], Some(1_700_000_000), 10, 20),
+                    ([9; 32], None, 0, 0),
+                ],
             },
         ] {
             let bytes = postcard::to_allocvec(&response).unwrap();

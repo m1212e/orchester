@@ -31,6 +31,8 @@ pub(crate) struct Node {
     pub(crate) net_host: Option<Arc<dyn crate::net::host::NetHost>>,
     /// The node's overlay address while `orch0` has it (D6.2).
     pub(crate) tun: tokio::sync::watch::Receiver<Option<std::net::Ipv4Addr>>,
+    /// The path each peer's subnet is routed over (D6.6).
+    pub(crate) net_paths: crate::net::wireguard::NetPaths,
 }
 
 impl std::fmt::Debug for Node {

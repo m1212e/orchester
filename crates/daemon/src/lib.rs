@@ -135,7 +135,7 @@ async fn run_until_on(
         .get()?
         .ok_or_else(|| anyhow::anyhow!("This node has no root key"))?;
     let secret_key = node_identity::load_or_create(db)?;
-    let (_wg_private, wg_public) = net::wg_keys(db)?;
+    let (wg_private, wg_public) = net::wg_keys(db)?;
     let registry_key = secret_key.clone();
 
     // Joining is how a node becomes a member, and a removed node can only
@@ -228,6 +228,7 @@ async fn run_until_on(
         subnets: subnets_rx,
         net_host,
         tun: tun_rx,
+        net_paths: Arc::default(),
     };
     tokio::spawn(health::run(
         node.topics.clone(),
@@ -353,6 +354,7 @@ async fn run_until_on(
     tokio::spawn(scheduler::run(node.clone()));
     tokio::spawn(reconciler::run(node.clone()));
     tokio::spawn(net::keep_firewall(node.clone()));
+    tokio::spawn(net::wireguard::keep_wireguard(node.clone(), wg_private));
 
     tracing::info!(
         nodes = ?node_registry.list_nodes().await?,

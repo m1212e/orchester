@@ -194,3 +194,84 @@ fn a_container_reaches_its_parent_space_but_not_its_sibling() {
     assert!(!reaches(&cluster, &api, &worker.address));
     assert!(reaches(&cluster, &api, &web.address));
 }
+
+/// A container of each replica of `web` with 2 replicas on 2 nodes, the
+/// one on node1 first.
+fn web_on_two_nodes(cluster: &Cluster) -> (Replica, Replica) {
+    let mut replicas = Vec::new();
+    eventually_within(PATIENCE, "both replicas run with addresses", || {
+        replicas = addressed(cluster);
+        replicas.len() == 2
+    });
+    replicas.sort_by_key(|replica| machine_number(&replica.node));
+    assert_ne!(
+        replicas[0].node, replicas[1].node,
+        "the replicas run on two nodes"
+    );
+    (replicas[0].clone(), replicas[1].clone())
+}
+
+/// The device the kernel of machine `n` routes `address` over.
+fn route_device(cluster: &Cluster, n: usize, address: &str) -> String {
+    let route = cluster.exec(&format!("node{n}"), &["ip", "route", "get", address], None);
+    route
+        .stdout
+        .split_whitespace()
+        .skip_while(|word| *word != "dev")
+        .nth(1)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Whether `wg show orchwg0 latest-handshakes` on machine `n` lists a
+/// handshake younger than 3 minutes.
+fn recent_handshake(cluster: &Cluster, n: usize) -> bool {
+    let machine = format!("node{n}");
+    let shown = cluster.exec(
+        &machine,
+        &["wg", "show", "orchwg0", "latest-handshakes"],
+        None,
+    );
+    let now: u64 = cluster
+        .exec(&machine, &["date", "+%s"], None)
+        .stdout
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    shown.success
+        && shown.stdout.lines().any(|line| {
+            line.split_whitespace()
+                .nth(1)
+                .and_then(|at| at.parse::<u64>().ok())
+                .is_some_and(|at| at > 0 && now.saturating_sub(at) < 180)
+        })
+}
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn two_nodes_on_one_network_use_wireguard() {
+    let compose = format!("let web = container(#{{ image: \"{IMAGE}\", replicas: 2 }});\n");
+    let cluster = deployed(
+        "net-wireguard",
+        2,
+        &[("/tmp/my-app/compose.rhai", &compose)],
+    );
+    let (on_node1, on_node2) = web_on_two_nodes(&cluster);
+    assert_eq!(on_node1.node, "node1");
+
+    eventually("node1's container reaches node2's", || {
+        reaches(&cluster, &on_node1, &on_node2.address)
+    });
+    eventually_within(
+        PATIENCE,
+        "node1 had a recent WireGuard handshake with node2",
+        || recent_handshake(&cluster, 1),
+    );
+    eventually_within(PATIENCE, "node2's subnet is routed over orchwg0", || {
+        route_device(&cluster, 1, &on_node2.address) == "orchwg0"
+    });
+    // Traffic still flows on the direct path.
+    eventually("node1's container reaches node2's over WireGuard", || {
+        reaches(&cluster, &on_node1, &on_node2.address)
+    });
+}

@@ -85,7 +85,7 @@ pub fn validate_tun(address: Ipv4Addr, prefix_len: u8) -> anyhow::Result<()> {
 const IP_PATHS: &[&str] = &["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"];
 
 /// Runs `ip` with `args`; fails with its error output.
-async fn ip(args: &[&str]) -> anyhow::Result<()> {
+pub(crate) async fn ip(args: &[&str]) -> anyhow::Result<()> {
     let binary = IP_PATHS
         .iter()
         .find(|path| std::path::Path::new(path).exists())
@@ -111,7 +111,12 @@ fn link_exists(name: &str) -> bool {
 
 /// Enables a sysctl switch under `/proc/sys`.
 fn enable_sysctl(path: &str) -> anyhow::Result<()> {
-    std::fs::write(path, "1").map_err(|e| anyhow::anyhow!("Could not set {path}: {e}"))
+    enable_sysctl_value(path, "1")
+}
+
+/// Sets a sysctl switch under `/proc/sys` to `value`.
+pub(crate) fn enable_sysctl_value(path: &str, value: &str) -> anyhow::Result<()> {
+    std::fs::write(path, value).map_err(|e| anyhow::anyhow!("Could not set {path}: {e}"))
 }
 
 /// Creates (or reuses) the TUN device `orch0` for `owner`, with `address`
@@ -150,6 +155,9 @@ pub async fn create_tun(owner: u32, address: Ipv4Addr, prefix_len: u8) -> anyhow
         &address.to_string(),
     ])
     .await?;
+    // A peer's packets may come in over orchwg0 while its subnet is
+    // routed here (D6.6): loose reverse path checks.
+    enable_sysctl_value(&format!("/proc/sys/net/ipv4/conf/{TUN}/rp_filter"), "2")?;
     enable_sysctl("/proc/sys/net/ipv4/ip_forward")
 }
 

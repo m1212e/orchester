@@ -859,7 +859,7 @@ done_when = [
     "just check",
     "just e2e",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D6.7"

@@ -112,6 +112,23 @@ impl Service {
                 crate::firewall::apply(allowed).await?;
                 HelperResponse::Done
             }
+            HelperRequest::ConfigureWireGuard {
+                private_key,
+                port,
+                address,
+                peers,
+            } => {
+                let config = crate::wireguard::device_config(private_key.0, port, address, &peers)?;
+                crate::wireguard::configure(config).await?;
+                HelperResponse::Done
+            }
+            HelperRequest::WireGuardStatus => HelperResponse::WireGuardStatus {
+                peers: crate::wireguard::status().await?,
+            },
+            HelperRequest::SetPeerRoute { subnet, path } => {
+                crate::wireguard::set_peer_route(subnet, path).await?;
+                HelperResponse::Done
+            }
         })
     }
 }

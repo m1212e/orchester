@@ -12,6 +12,7 @@ pub mod oci;
 pub mod protocol;
 pub mod server;
 pub mod service;
+pub mod wireguard;
 
 pub use client::request;
 pub use config::HelperConfig;

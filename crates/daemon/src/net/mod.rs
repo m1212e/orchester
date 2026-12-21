@@ -5,6 +5,7 @@ pub(crate) mod forward;
 pub(crate) mod host;
 pub(crate) mod isolation;
 pub(crate) mod subnets;
+pub(crate) mod wireguard;
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;

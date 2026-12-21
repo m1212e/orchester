@@ -28,7 +28,7 @@ ENTRYPOINT ["builder"]
 FROM ubuntu:24.04 AS machine
 RUN apt-get update \
     && apt-get install -y --no-install-recommends openssh-server openssh-client iproute2 iptables nftables \
-       containerd runc busybox-static curl ca-certificates \
+       containerd runc busybox-static curl ca-certificates wireguard-tools \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /run/sshd /root/.ssh \
     && ln -s /target/e2e/orchester /usr/local/bin/orchester
