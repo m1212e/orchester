@@ -153,3 +153,10 @@ delete earlier entries. Format:
 - Ruling: over SSH, `ops::submit` sends the operation to the node that answered the version read and polls that node only (no fallback to another node after signing) — a second node might not hold the operation yet and would report `unknown` — if that node goes away mid-way, the command fails and is run again.
 - Ruling: `orchester` depends on `postcard` (workspace dependency) to encode the payload it signs — §26 names postcard for everything stored — none.
 - Ruling: the `op` subcommands take `--local` as a required flag — the spec makes them `--local` only and the CLI surface reads `op submit --local` — none.
+
+## 2026-12-21 12:30 UTC — D3.6 — done
+- `orchester undeploy <root>` and `orchester redeploy <root>` with `TargetArgs` and `RootKeyArgs`, through `ops::submit`; a deployment that is not live fails with "No deployment named {root}" before anything is signed (`ops::ensure_live`). Shared outcome messages in `ops::expect_applied` (deploy uses it too). Output `Undeployed my-app`, `Redeployed my-app (restart 1)`.
+- Tests: e2e `undeploy_removes_the_deployment_everywhere`, `redeploy_counts_a_restart`, `undeploy_of_an_unknown_name_fails`, red first with `--red --e2e` (the commands said "not implemented"), plus `redeploy::tests::reads_the_restarts_of_a_deployment_from_the_table`.
+- Verified: `scripts/done-when D3.6` passes, including `just check` and the full `just e2e` (19 passed).
+- Ruling: the restart count comes from `deployments` after the redeploy applied, asked like `ops::submit` asks (the first node that answers, or `--via`/`--local`); if it cannot be read, the line is `Redeployed my-app` without the count — the status carries no count, and the spec leaves the choice open — with several nodes and without `--via`, another node could answer the second time and show an older count.
+- Ruling: the argument of `undeploy`/`redeploy` is parsed as a `SpacePath` (invalid names are refused by clap), and their help says "deployment" instead of "space or container" — deployments are per root space in D3 — none.

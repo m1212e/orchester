@@ -6,7 +6,7 @@ use daemon::control;
 use orchester_config::AppConfig;
 use state::{OpHash, Operation, SignedOperation};
 use std::time::{Duration, Instant};
-use types::{ObjectKey, OperationStatus};
+use types::{ObjectKey, OperationStatus, SpacePath};
 
 use crate::known_nodes;
 use crate::remote::{Remote, TargetArgs, on_any_node};
@@ -74,5 +74,36 @@ fn settled(
         }
         OperationStatus::Unknown => Ok(None),
         status => Ok(Some((hash, status))),
+    }
+}
+
+/// Fails unless the operation on `root` was applied. `refused` names the
+/// change in "The cluster refused the {refused}".
+pub fn expect_applied(
+    root: &SpacePath,
+    status: OperationStatus,
+    refused: &str,
+) -> anyhow::Result<()> {
+    match status {
+        OperationStatus::Applied => Ok(()),
+        OperationStatus::Conflict { .. } => anyhow::bail!(
+            "{root} was changed by someone else at the same time. Run the command again."
+        ),
+        OperationStatus::Invalid { reason } => {
+            anyhow::bail!("The cluster refused the {refused}: {reason}")
+        }
+        OperationStatus::Unknown => {
+            anyhow::bail!("The node did not apply the operation within 30 s")
+        }
+    }
+}
+
+/// Fails with "No deployment named {root}" unless the deployment is live,
+/// before anything is signed.
+pub fn ensure_live(root: &SpacePath, live: bool) -> anyhow::Result<()> {
+    if live {
+        Ok(())
+    } else {
+        anyhow::bail!("No deployment named {root}")
     }
 }

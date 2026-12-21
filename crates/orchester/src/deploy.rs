@@ -3,7 +3,7 @@ use clap::Args;
 use orchester_config::AppConfig;
 use state::Operation;
 use std::path::{Path, PathBuf};
-use types::{ObjectKey, OperationStatus, SpacePath};
+use types::{ObjectKey, SpacePath};
 
 use crate::ops;
 use crate::remote::TargetArgs;
@@ -49,22 +49,10 @@ pub async fn handle(args: &DeployArgs, config: &AppConfig) -> anyhow::Result<()>
     )
     .await?;
 
-    match status {
-        OperationStatus::Applied => {
-            let version = hash.to_string();
-            println!("Deployed {root} (version {})", &version[..8]);
-            Ok(())
-        }
-        OperationStatus::Conflict { .. } => anyhow::bail!(
-            "{root} was changed by someone else at the same time. Run the command again."
-        ),
-        OperationStatus::Invalid { reason } => {
-            anyhow::bail!("The cluster refused the deployment: {reason}")
-        }
-        OperationStatus::Unknown => {
-            anyhow::bail!("The node did not apply the operation within 30 s")
-        }
-    }
+    ops::expect_applied(&root, status, "deployment")?;
+    let version = hash.to_string();
+    println!("Deployed {root} (version {})", &version[..8]);
+    Ok(())
 }
 
 /// The root space: the directory's name, as `compose::evaluate` takes it.

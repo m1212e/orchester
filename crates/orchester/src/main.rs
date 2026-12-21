@@ -210,12 +210,12 @@ enum Commands {
         #[command(flatten)]
         validate_args: ValidateArgs,
     },
-    /// remove a space or container from the cluster.
+    /// remove a deployment from the cluster.
     Undeploy {
         #[command(flatten)]
         undeploy_args: UndeployArgs,
     },
-    /// deploy a space or container again.
+    /// restart every container of a deployment.
     Redeploy {
         #[command(flatten)]
         redeploy_args: RedeployArgs,
@@ -295,8 +295,8 @@ async fn main() -> anyhow::Result<()> {
             deployments::handle(deployments_args, &config).await?
         }
         Commands::Validate { validate_args } => validate::handle(validate_args)?,
-        Commands::Undeploy { undeploy_args } => undeploy::handle(undeploy_args)?,
-        Commands::Redeploy { redeploy_args } => redeploy::handle(redeploy_args)?,
+        Commands::Undeploy { undeploy_args } => undeploy::handle(undeploy_args, &config).await?,
+        Commands::Redeploy { redeploy_args } => redeploy::handle(redeploy_args, &config).await?,
         Commands::Status => status::handle().await?,
         Commands::Logs { logs_args } => logs::handle(logs_args)?,
         Commands::Pin { command } => pin::handle(command)?,

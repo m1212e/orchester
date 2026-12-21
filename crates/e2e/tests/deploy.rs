@@ -66,3 +66,65 @@ fn deploy_refuses_a_broken_compose_file_and_changes_nothing() {
     assert!(listed.contains("ROOT"), "{listed}");
     assert!(!listed.contains("my-app"), "{listed}");
 }
+
+/// The RESTARTS column of `my-app` as listed through the machine `nodeN`.
+fn restarts_via(cluster: &Cluster, n: usize) -> Option<String> {
+    deployments_via(cluster, n).lines().find_map(|line| {
+        let columns: Vec<&str> = line.split_whitespace().collect();
+        (columns.first() == Some(&"my-app")).then(|| columns[3].to_owned())
+    })
+}
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn undeploy_removes_the_deployment_everywhere() {
+    let cluster = Cluster::start("undeploy", 2);
+    cluster.init();
+    cluster.join(2);
+    write_app(&cluster, APP);
+    cluster.admin(&["deploy", "/tmp/my-app"]).expect_success();
+    for n in [1, 2] {
+        eventually(&format!("node{n} lists my-app"), || {
+            deployments_via(&cluster, n).contains("my-app")
+        });
+    }
+
+    let undeployed = cluster.admin(&["undeploy", "my-app"]).expect_success();
+
+    assert!(undeployed.contains("Undeployed my-app"), "{undeployed}");
+    for n in [1, 2] {
+        eventually(&format!("node{n} no longer lists my-app"), || {
+            let listed = deployments_via(&cluster, n);
+            listed.contains("ROOT") && !listed.contains("my-app")
+        });
+    }
+}
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn redeploy_counts_a_restart() {
+    let cluster = Cluster::start("redeploy", 1);
+    cluster.init();
+    write_app(&cluster, APP);
+    cluster.admin(&["deploy", "/tmp/my-app"]).expect_success();
+    assert_eq!(restarts_via(&cluster, 1).as_deref(), Some("0"));
+
+    let redeployed = cluster.admin(&["redeploy", "my-app"]).expect_success();
+
+    assert!(
+        redeployed.contains("Redeployed my-app (restart 1)"),
+        "{redeployed}"
+    );
+    assert_eq!(restarts_via(&cluster, 1).as_deref(), Some("1"));
+}
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn undeploy_of_an_unknown_name_fails() {
+    let cluster = Cluster::start("undeploy-unknown", 1);
+    cluster.init();
+
+    let error = cluster.admin(&["undeploy", "my-app"]).expect_failure();
+
+    assert!(error.contains("No deployment named"), "{error}");
+}
