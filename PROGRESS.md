@@ -294,3 +294,9 @@ delete earlier entries. Format:
 - Ruling: the topics are joined before the router starts (with the members listed then), not after the first sync — the client protocol on the router takes the `Node` handle, which holds the topics; a joining node lists no members before its first sync, and `keep_fresh` joins them on every topic right after — none.
 - Ruling: gossip frames may be 1 KiB larger than an envelope's 64 KiB — iroh-gossip's 4 KiB default cannot carry the spec's 64 KiB messages, and its frame adds a header — none.
 - Ruling: `broadcast`, `subscribe` and `seal` are `allow(dead_code)` outside tests until D2.4 uses them — none.
+
+## 2026-12-21 18:40 UTC — D2.4 — done
+- `gossip::messages::OpsMessage { Announce { hash } }` (postcard, grows at the end). `ClusterState::announce_on(topics)` (called in `run_until` before the `Node` is built): `submit` broadcasts `Announce` on `orchester/ops` after writing (a failed broadcast is logged, not an error), and a task fetches each announced hash this node does not hold with `doc.start_sync(vec![EndpointAddr::new(sender)])`, at most once per hash per minute (`should_fetch`).
+- Tests: `cluster_state::tests::an_announced_operation_is_fetched_from_the_announcer` (two nodes holding the state document without syncing it, joined only on the gossip topics), red first with `--red` (announcements not followed).
+- Verified: `scripts/done-when D2.4` passes; the full `just e2e` passes (25 passed).
+- Ruling: the announcement goes out after `submit` released its turn lock — a slow broadcast must not hold up reads of the state document — none.

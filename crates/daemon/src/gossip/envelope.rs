@@ -31,8 +31,6 @@ fn signed_digest(topic: Topic, sent_at_ms: u64, payload: &[u8]) -> [u8; 32] {
     blake3::derive_key("orchester gossip v0", &material)
 }
 
-// `seal` and `to_bytes` are used by `Topics::broadcast`, from D2.4 on.
-#[cfg_attr(not(test), allow(dead_code))]
 impl GossipEnvelope {
     pub(crate) fn seal(key: &SecretKey, topic: Topic, payload: Vec<u8>, now_ms: u64) -> Self {
         let signature = key.sign(&signed_digest(topic, now_ms, &payload));

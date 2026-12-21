@@ -3,6 +3,7 @@
 //! neighbour passed it on.
 
 pub(crate) mod envelope;
+pub(crate) mod messages;
 
 use iroh::{PublicKey, SecretKey};
 use iroh_gossip::api::{Event, GossipReceiver, GossipSender};
@@ -85,8 +86,6 @@ pub(crate) struct Topics {
 struct Inner {
     key: SecretKey,
     senders: BTreeMap<Topic, GossipSender>,
-    // Read by subscribers, from D2.4 on.
-    #[cfg_attr(not(test), allow(dead_code))]
     delivered: BTreeMap<Topic, broadcast::Sender<Delivered>>,
     /// The peers already asked to join, so each is asked once.
     joined: Mutex<BTreeSet<PublicKey>>,
@@ -148,7 +147,6 @@ impl Topics {
     }
 
     /// Seals `payload` with the node key and broadcasts it on `topic`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn broadcast(&self, topic: Topic, payload: Vec<u8>) -> anyhow::Result<()> {
         let bytes = GossipEnvelope::seal(&self.inner.key, topic, payload, now_ms()).to_bytes()?;
         self.inner.senders[&topic].broadcast(bytes.into()).await?;
@@ -156,7 +154,6 @@ impl Topics {
     }
 
     /// The opened messages of `topic` from other members.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn subscribe(&self, topic: Topic) -> broadcast::Receiver<Delivered> {
         self.inner.delivered[&topic].subscribe()
     }

@@ -145,9 +145,11 @@ pub async fn run_until(
         node_registry.clone(),
     )
     .await?;
+    let state = ClusterState::new(&node_registry);
+    state.announce_on(topics.clone());
     let node = Node {
         registry: node_registry.clone(),
-        state: ClusterState::new(&node_registry),
+        state,
         lookup: lookup.clone(),
         topics,
     };

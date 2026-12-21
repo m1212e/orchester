@@ -19,10 +19,13 @@ use iroh_docs::{AuthorId, NamespaceId};
 use n0_future::StreamExt;
 use state::{Authority, OpHash, Outcome, SignedOperation, Snapshot};
 use std::collections::btree_map::Entry as MapEntry;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
-use tokio::sync::watch;
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, watch};
 
+use crate::gossip::messages::OpsMessage;
+use crate::gossip::{Delivered, Topic, Topics};
 use crate::node_registry::{LiveEvents, NodeRegistry};
 
 const OPS_PREFIX: &[u8] = b"ops/";
@@ -49,7 +52,14 @@ struct Inner {
     turn: tokio::sync::Mutex<()>,
     /// Invalid and conflicting operations already logged.
     reported: Mutex<HashSet<OpHash>>,
+    /// Where new operations are announced (D2.4), once set.
+    topics: OnceLock<Topics>,
+    /// When this node last synced because of an announcement, per hash.
+    fetched: Mutex<HashMap<OpHash, Instant>>,
 }
+
+/// How often one announced hash may start a sync.
+const FETCH_INTERVAL: Duration = Duration::from_secs(60);
 
 impl ClusterState {
     /// An empty state, until [`ClusterState::open`] finds the document.
@@ -64,6 +74,8 @@ impl ClusterState {
                 mine: Mutex::new(BTreeSet::new()),
                 turn: tokio::sync::Mutex::new(()),
                 reported: Mutex::new(HashSet::new()),
+                topics: OnceLock::new(),
+                fetched: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -80,6 +92,72 @@ impl ClusterState {
         let state = Self::new(registry);
         state.open(db, docs).await?;
         Ok(state)
+    }
+
+    /// Announces the operations this node writes on `orchester/ops`, and
+    /// fetches announced operations it does not have from their announcer
+    /// (D2.4): iroh-docs syncs live already, but a node that missed a live
+    /// update would otherwise wait for the next reconnect.
+    pub(crate) fn announce_on(&self, topics: Topics) {
+        let announcements = topics.subscribe(Topic::Ops);
+        if self.inner.topics.set(topics).is_err() {
+            tracing::warn!("announcements were set up twice; keeping the first");
+            return;
+        }
+        tokio::spawn(self.clone().fetch_announced(announcements));
+    }
+
+    async fn fetch_announced(self, mut announcements: broadcast::Receiver<Delivered>) {
+        loop {
+            let (sender, payload) = match announcements.recv().await {
+                Ok(message) => message,
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            };
+            let hash = match OpsMessage::from_bytes(&payload) {
+                Ok(OpsMessage::Announce { hash }) => OpHash(hash),
+                Err(e) => {
+                    tracing::debug!(%sender, error = %e, "ignoring an unknown ops message");
+                    continue;
+                }
+            };
+            if !self.should_fetch(hash) {
+                continue;
+            }
+            let Some(doc) = self.inner.doc.get() else {
+                continue;
+            };
+            tracing::debug!(%hash, %sender, "fetching an announced operation");
+            if let Err(e) = doc.start_sync(vec![EndpointAddr::new(sender)]).await {
+                tracing::debug!(%sender, error = %e, "could not sync with the announcer");
+            }
+        }
+    }
+
+    /// Whether an announced operation is missing here and was not fetched
+    /// in the last minute; records the fetch.
+    fn should_fetch(&self, hash: OpHash) -> bool {
+        if self
+            .inner
+            .ops
+            .lock()
+            .expect("ops lock is not poisoned")
+            .contains_key(&hash)
+        {
+            return false;
+        }
+        let now = Instant::now();
+        let mut fetched = self
+            .inner
+            .fetched
+            .lock()
+            .expect("fetched lock is not poisoned");
+        fetched.retain(|_, at| now.duration_since(*at) < FETCH_INTERVAL);
+        if fetched.contains_key(&hash) {
+            return false;
+        }
+        fetched.insert(hash, now);
+        true
     }
 
     /// Opens the state document: the one this node opened before, the one
@@ -300,6 +378,13 @@ impl ClusterState {
             .insert(hash);
         self.fold();
         self.prune(doc).await?;
+        drop(_turn);
+        if let Some(topics) = self.inner.topics.get() {
+            let announce = OpsMessage::Announce { hash: hash.0 };
+            if let Err(e) = topics.broadcast(Topic::Ops, announce.to_bytes()).await {
+                tracing::debug!(%hash, error = %e, "could not announce the operation");
+            }
+        }
         Ok(hash)
     }
 
@@ -469,7 +554,7 @@ mod tests {
     use crate::cluster_id::ClusterId;
     use crate::join::{JoinClaims, JoinToken};
     use crate::signed::tests::root_key;
-    use crate::test_support::{TestNode, test_node};
+    use crate::test_support::{TestNode, test_node, test_node_with_lookup};
     use ssh_key::PrivateKey;
     use state::{Hlc, Operation, sign_with};
     use std::time::Duration;
@@ -559,6 +644,74 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         check()
+    }
+
+    #[tokio::test]
+    async fn an_announced_operation_is_fetched_from_the_announcer() {
+        let key = root_key();
+        let a_lookup = iroh::address_lookup::MemoryLookup::new();
+        let b_lookup = iroh::address_lookup::MemoryLookup::new();
+        let a = test_node_with_lookup(Some(a_lookup.clone())).await;
+        let b = test_node_with_lookup(Some(b_lookup.clone())).await;
+        a_lookup.add_endpoint_info(b.endpoint.addr());
+        b_lookup.add_endpoint_info(a.endpoint.addr());
+
+        // A founds the cluster and its state document; B knows A as the
+        // founder, holds the document, but syncs it with nobody.
+        let cluster_id = a.found(&key);
+        let a_registry = a.registry().await;
+        let a_state = ClusterState::start(&a.db, &a_registry, &a.docs)
+            .await
+            .unwrap();
+        b.db.enter_cluster(key.public_key(), cluster_id.as_bytes(), None)
+            .unwrap();
+        let b_registry = b.registry().await;
+        let b_state = ClusterState::new(&b_registry);
+        let ticket = ticket_of(a_state.doc().unwrap()).await;
+        let b_doc = b.docs.import_namespace(ticket.capability).await.unwrap();
+        b_state.attach(b_doc, Vec::new()).await.unwrap();
+
+        // Gossip between them: B lists A, so it joins A on every topic.
+        b_registry
+            .register_as(&b.docs, &a.key, Vec::new())
+            .await
+            .unwrap();
+        let a_topics = Topics::join(&a.gossip, cluster_id, a.key.clone(), a_registry.clone())
+            .await
+            .unwrap();
+        let b_topics = Topics::join(&b.gossip, cluster_id, b.key.clone(), b_registry)
+            .await
+            .unwrap();
+        a_state.announce_on(a_topics.clone());
+        b_state.announce_on(b_topics.clone());
+        // Wait until the ops topic carries messages from A to B.
+        let mut probe = b_topics.subscribe(Topic::Ops);
+        let connected = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                a_topics
+                    .broadcast(Topic::Ops, b"probe".to_vec())
+                    .await
+                    .unwrap();
+                if tokio::time::timeout(Duration::from_millis(200), probe.recv())
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(connected.is_ok(), "the ops topic never connected A and B");
+
+        let hash = a_state
+            .submit(&signed(&key, &deploy("my-app", 1)))
+            .await
+            .unwrap();
+
+        assert!(
+            eventually(|| b_state.snapshot().outcomes.get(&hash) == Some(&Outcome::Applied)).await,
+            "B never fetched the announced operation"
+        );
     }
 
     #[tokio::test]
