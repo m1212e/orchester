@@ -145,3 +145,11 @@ delete earlier entries. Format:
 - Ruling: `a_request_larger_than_the_limit_is_refused` also submits a request of exactly 1 MiB and expects it through — otherwise the test passes with the old 16 KiB limit too and cannot fail first — none.
 - Ruling: the `testkit` test retries the first submit until the founder has opened its state document — the control socket answers before the first sync, as `TestNode::start` documents — none.
 - Ruling: `Cluster::operation_status`, `object_version` and `deployments` are synchronous (they read the in-memory snapshot) — no I/O behind them — none.
+
+## 2026-12-21 12:27 UTC — D3.5 — done
+- `root_key::sign_operation` signs through the SSH agent in `orchester-operation`; hidden plumbing `orchester op submit|status|version --local` (`op.rs`: `format_status`/`parse_status`, `deployment:<root>` objects, `<seq> live|gone`); `Remote::{submit_operation, operation_status, object_version, deployments}`; `ops::submit` (read version, build, sign, submit, poll every 500 ms, 30 s timeout); `orchester deploy <dir>` and `orchester deployments [--via|--local]` (ROOT, VERSION, CONTAINERS, RESTARTS).
+- Tests: `op::tests::status_lines_round_trip`, `deployments::tests::render_lists_deployments_sorted_by_root`, e2e `deploy_records_a_deployment_that_every_node_lists` and `deploy_refuses_a_broken_compose_file_and_changes_nothing` (new `crates/e2e/tests/deploy.rs`), all red first with `--red --e2e` (deploy stubbed to "not implemented"), plus `op::tests::objects_and_versions_round_trip` and `render_without_deployments_is_only_the_header`.
+- Verified: `scripts/done-when D3.5` passes, including `just check` and the full `just e2e` (16 passed).
+- Ruling: over SSH, `ops::submit` sends the operation to the node that answered the version read and polls that node only (no fallback to another node after signing) — a second node might not hold the operation yet and would report `unknown` — if that node goes away mid-way, the command fails and is run again.
+- Ruling: `orchester` depends on `postcard` (workspace dependency) to encode the payload it signs — §26 names postcard for everything stored — none.
+- Ruling: the `op` subcommands take `--local` as a required flag — the spec makes them `--local` only and the CLI surface reads `op submit --local` — none.

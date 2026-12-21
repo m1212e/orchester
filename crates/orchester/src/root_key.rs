@@ -2,6 +2,7 @@ use anyhow::Context;
 use clap::Args;
 use daemon::signed::{Claims, SIGNATURE_HASH, Signed};
 use ssh_key::SshSig;
+use state::{Hlc, OPERATION_NAMESPACE, Operation, SCHEMA_VERSION, SignedOperation};
 use std::path::{Path, PathBuf};
 
 use crate::init;
@@ -20,6 +21,32 @@ pub struct RootKeyArgs {
 /// Signs claims with the root key in the SSH agent. The private key never
 /// leaves the agent.
 pub fn sign<C: Claims>(args: &RootKeyArgs, claims: &C) -> anyhow::Result<Signed<C>> {
+    let signature = sshsig(args, C::NAMESPACE, &claims.to_bytes()?)?;
+    Signed::new(claims, &signature)
+}
+
+/// Signs an operation with the root key in the SSH agent, with the clock of
+/// this machine.
+pub fn sign_operation(
+    args: &RootKeyArgs,
+    operation: &Operation,
+    token: Vec<u8>,
+) -> anyhow::Result<SignedOperation> {
+    let clock = Hlc::now(None);
+    let payload = postcard::to_stdvec(operation)?;
+    let bytes = state::signed_bytes(SCHEMA_VERSION, &payload, &token, clock);
+    let signature = sshsig(args, OPERATION_NAMESPACE, &bytes)?;
+    Ok(SignedOperation {
+        schema_version: SCHEMA_VERSION,
+        payload,
+        token,
+        clock,
+        signature: signature.to_pem(ssh_key::LineEnding::LF)?,
+    })
+}
+
+/// An `sshsig` by the root key in the SSH agent over `data`.
+fn sshsig(args: &RootKeyArgs, namespace: &str, data: &[u8]) -> anyhow::Result<SshSig> {
     let root_key = init::root_key_from_agent(args.pubkey.as_deref())?;
 
     let socket = std::env::var_os("SSH_AUTH_SOCK")
@@ -27,16 +54,14 @@ pub fn sign<C: Claims>(args: &RootKeyArgs, claims: &C) -> anyhow::Result<Signed<
     let mut agent = ssh_agent_client_rs::Client::connect(Path::new(&socket))
         .context("Failed to connect to the SSH agent")?;
 
-    let signed_data = SshSig::signed_data(C::NAMESPACE, SIGNATURE_HASH, &claims.to_bytes()?)?;
+    let signed_data = SshSig::signed_data(namespace, SIGNATURE_HASH, data)?;
     let signature = agent
         .sign(&root_key, &signed_data)
         .context("The SSH agent could not sign with the root key. Is it loaded into the agent?")?;
-    let signature = SshSig::new(
+    Ok(SshSig::new(
         root_key.key_data().clone(),
-        C::NAMESPACE,
+        namespace,
         SIGNATURE_HASH,
         signature,
-    )?;
-
-    Signed::new(claims, &signature)
+    )?)
 }

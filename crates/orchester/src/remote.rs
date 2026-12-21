@@ -6,9 +6,12 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use daemon::node_info::NodeInfo;
+use state::OpHash;
+use types::{ObjectKey, OperationStatus};
 
 use crate::join::Peer;
 use crate::known_nodes::KnownNodes;
+use crate::op;
 
 /// Which node a command talks to.
 #[derive(Args, Debug)]
@@ -131,6 +134,34 @@ impl Remote {
     /// Asks the remote node for the members of the cluster, as text.
     pub fn nodes(&self) -> anyhow::Result<String> {
         self.run(&format!("{} nodes --local", self.bin), None)
+    }
+
+    /// Hands an encoded signed operation to the remote node and returns its
+    /// hash.
+    pub fn submit_operation(&self, encoded: &str) -> anyhow::Result<OpHash> {
+        let command = format!("{} op submit --local --op-file -", self.bin);
+        self.run(&command, Some(encoded))?.trim().parse()
+    }
+
+    /// Asks the remote node what became of an operation.
+    pub fn operation_status(&self, hash: OpHash) -> anyhow::Result<OperationStatus> {
+        let command = format!("{} op status --local {hash}", self.bin);
+        op::parse_status(&self.run(&command, None)?)
+    }
+
+    /// Asks the remote node for an object's `seq` and whether it is live.
+    pub fn object_version(&self, object: &ObjectKey) -> anyhow::Result<(u64, bool)> {
+        let command = format!(
+            "{} op version --local {}",
+            self.bin,
+            op::format_object(object)
+        );
+        op::parse_version(&self.run(&command, None)?)
+    }
+
+    /// Asks the remote node for the deployments, as text.
+    pub fn deployments(&self) -> anyhow::Result<String> {
+        self.run(&format!("{} deployments --local", self.bin), None)
     }
 
     /// Joins the remote machine to the cluster through one of the given

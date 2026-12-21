@@ -1,6 +1,7 @@
 mod cluster;
 mod daemon;
 mod deploy;
+mod deployments;
 mod discover;
 mod id;
 mod init;
@@ -11,6 +12,8 @@ mod logs;
 mod known_nodes;
 mod node;
 mod nodes;
+mod op;
+mod ops;
 mod pin;
 mod redeploy;
 mod remote;
@@ -28,6 +31,7 @@ use std::path::PathBuf;
 use crate::cluster::ClusterCommand;
 use crate::daemon::DaemonArgs;
 use crate::deploy::DeployArgs;
+use crate::deployments::DeploymentsArgs;
 use crate::discover::DiscoverArgs;
 use crate::init::InitArgs;
 use crate::join::JoinArgs;
@@ -35,6 +39,7 @@ use crate::keys::KeysCommand;
 use crate::logs::LogsArgs;
 use crate::node::NodeCommand;
 use crate::nodes::NodesArgs;
+use crate::op::OpCommand;
 use crate::pin::PinCommand;
 use crate::redeploy::RedeployArgs;
 use crate::secrets::SecretsCommand;
@@ -195,6 +200,11 @@ enum Commands {
         #[command(flatten)]
         deploy_args: DeployArgs,
     },
+    /// list the deployments of the cluster.
+    Deployments {
+        #[command(flatten)]
+        deployments_args: DeploymentsArgs,
+    },
     /// check the compose.rhai files in a directory without deploying them.
     Validate {
         #[command(flatten)]
@@ -237,6 +247,12 @@ enum Commands {
         #[command(subcommand)]
         command: ClusterCommand,
     },
+    /// signed operations, as the CLI hands them to a node over SSH.
+    #[command(hide = true)]
+    Op {
+        #[command(subcommand)]
+        command: OpCommand,
+    },
 }
 
 /// For commands that parse their arguments but do nothing yet.
@@ -274,7 +290,10 @@ async fn main() -> anyhow::Result<()> {
         Commands::Token { command } => token::handle(command, &config)?,
         Commands::Node { command } => node::handle(command, &config).await?,
         Commands::Nodes { nodes_args } => nodes::handle(nodes_args, &config).await?,
-        Commands::Deploy { deploy_args } => deploy::handle(deploy_args)?,
+        Commands::Deploy { deploy_args } => deploy::handle(deploy_args, &config).await?,
+        Commands::Deployments { deployments_args } => {
+            deployments::handle(deployments_args, &config).await?
+        }
         Commands::Validate { validate_args } => validate::handle(validate_args)?,
         Commands::Undeploy { undeploy_args } => undeploy::handle(undeploy_args)?,
         Commands::Redeploy { redeploy_args } => redeploy::handle(redeploy_args)?,
@@ -284,6 +303,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Secrets { command } => secrets::handle(command)?,
         Commands::Keys { command } => keys::handle(command)?,
         Commands::Cluster { command } => cluster::handle(command)?,
+        Commands::Op { command } => op::handle(command, &config).await?,
     }
 
     Ok(())

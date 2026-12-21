@@ -27,6 +27,8 @@ humantime          = "2"
 ratatui = "0.30.2"
 types = { version = "0.1.0", path = "../types" }
 compose = { version = "0.1.0", path = "../compose" }
+state = { path = "../state" }
+postcard = { workspace = true, features = ["alloc"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

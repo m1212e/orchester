@@ -1,0 +1,78 @@
+//! How the admin's CLI changes the cluster (Part III): read the object's
+//! version from a node, build and sign the operation, submit it to that node
+//! and wait for its outcome.
+
+use daemon::control;
+use orchester_config::AppConfig;
+use state::{OpHash, Operation, SignedOperation};
+use std::time::{Duration, Instant};
+use types::{ObjectKey, OperationStatus};
+
+use crate::known_nodes;
+use crate::remote::{Remote, TargetArgs, on_any_node};
+use crate::root_key::{self, RootKeyArgs};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Changes one object of the cluster state. `build` gets the object's next
+/// `seq` and whether it is live, and returns the operation to sign. Returns
+/// the operation's hash and outcome, which is never `Unknown`.
+pub async fn submit(
+    target: &TargetArgs,
+    config: &AppConfig,
+    root_key: &RootKeyArgs,
+    object: ObjectKey,
+    build: impl Fn(u64, bool) -> anyhow::Result<Operation>,
+) -> anyhow::Result<(OpHash, OperationStatus)> {
+    if target.local {
+        let socket = config.control_socket_path();
+        let (seq, live) = control::object_version(&socket, object).await?;
+        let operation = sign(root_key, &build(seq + 1, live)?)?;
+        let hash = control::submit_operation(&socket, &operation).await?;
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let status = control::operation_status(&socket, hash).await?;
+            if let Some(done) = settled(hash, status, deadline)? {
+                return Ok(done);
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    let (_, known) = known_nodes::load_in_use(config)?;
+    // The node that answers first is the one the operation goes to.
+    let (node, (seq, live)) = on_any_node(target, &known, None, |remote| {
+        Ok((remote.target().to_owned(), remote.object_version(&object)?))
+    })?;
+    let remote = Remote::new(&node, &target.remote)?;
+    let operation = sign(root_key, &build(seq + 1, live)?)?;
+    let hash = remote.submit_operation(&operation.encode())?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let status = remote.operation_status(hash)?;
+        if let Some(done) = settled(hash, status, deadline)? {
+            return Ok(done);
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn sign(root_key: &RootKeyArgs, operation: &Operation) -> anyhow::Result<SignedOperation> {
+    root_key::sign_operation(root_key, operation, Vec::new())
+}
+
+/// The outcome once the node knows it; an error after the deadline.
+fn settled(
+    hash: OpHash,
+    status: OperationStatus,
+    deadline: Instant,
+) -> anyhow::Result<Option<(OpHash, OperationStatus)>> {
+    match status {
+        OperationStatus::Unknown if Instant::now() >= deadline => {
+            anyhow::bail!("The node did not apply the operation within 30 s")
+        }
+        OperationStatus::Unknown => Ok(None),
+        status => Ok(Some((hash, status))),
+    }
+}
