@@ -83,6 +83,9 @@ impl Service {
                 send_logs(&id, responses).await?;
                 HelperResponse::Done
             }
+            HelperRequest::List => HelperResponse::Containers {
+                containers: containerd().await?.list().await?,
+            },
         })
     }
 }

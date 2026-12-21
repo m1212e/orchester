@@ -16,6 +16,15 @@ impl ContainerId {
     pub fn of(space: &SpacePath, name: &str, replica: u32) -> Self {
         Self(format!("{space}/{name}/{replica}"))
     }
+
+    /// The space, name and replica the id names, if it is well formed.
+    pub fn parts(&self) -> Option<(SpacePath, String, u32)> {
+        let mut parts = self.0.rsplitn(3, '/');
+        let replica = parts.next()?.parse().ok()?;
+        let name = parts.next()?;
+        let space = parts.next()?.parse().ok()?;
+        crate::is_valid_segment(name).then(|| (space, name.to_owned(), replica))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -44,6 +53,17 @@ pub struct RunSpec {
     pub network: bool,
     /// The container's `/etc/resolv.conf` (D11).
     pub resolv_conf: Option<String>,
+    /// Labels the runtime keeps with the container and lists again; keys
+    /// start with `orchester.` (D8.5).
+    pub labels: BTreeMap<String, String>,
+}
+
+/// A container the runtime holds, as it lists it (D8.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeContainer {
+    pub id: ContainerId,
+    pub status: ContainerStatus,
+    pub labels: BTreeMap<String, String>,
 }
 
 impl RunSpec {
@@ -84,4 +104,14 @@ pub trait ContainerRuntime: Send + Sync + 'static {
         &'a self,
         id: &'a ContainerId,
     ) -> BoxFuture<'a, Result<LogStream, RuntimeError>>;
+
+    /// Every container the runtime holds for orchester (D8.5).
+    fn list_containers(&self) -> BoxFuture<'_, Result<Vec<RuntimeContainer>, RuntimeError>>;
+
+    /// Removes a container, stopping it first if it runs; a container that
+    /// is not there is no error (D8.5).
+    fn delete_container<'a>(
+        &'a self,
+        id: &'a ContainerId,
+    ) -> BoxFuture<'a, Result<(), RuntimeError>>;
 }

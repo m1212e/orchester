@@ -44,6 +44,8 @@ pub enum HelperRequest {
     Logs {
         id: HelperContainerId,
     },
+    /// Every container in orchester's namespaces (D8.5).
+    List,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +55,15 @@ pub enum HelperResponse {
     Done,
     Status { status: ContainerStatus },
     LogLine { line: String },
+    Containers { containers: Vec<HelperContainer> },
+}
+
+/// A container the helper lists (D8.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperContainer {
+    pub id: HelperContainerId,
+    pub status: ContainerStatus,
+    pub labels: BTreeMap<String, String>,
 }
 
 /// A container of a placement: replica `replica` of `name` in `space`.
@@ -68,6 +79,21 @@ impl HelperContainerId {
     /// and the space path with `/` turned into `.`.
     pub fn namespace(&self) -> String {
         format!("orchester-{}", self.space.as_str().replace('/', "."))
+    }
+
+    /// The id of the container `containerd_id` names in `namespace`, if
+    /// they are orchester's.
+    pub fn from_containerd(namespace: &str, containerd_id: &str) -> Option<Self> {
+        let space = namespace.strip_prefix("orchester-")?.replace('.', "/");
+        let (name, replica) = containerd_id.rsplit_once('-')?;
+        if !types::is_valid_segment(name) || replica.starts_with('+') {
+            return None;
+        }
+        Some(Self {
+            space: space.parse().ok()?,
+            name: name.to_owned(),
+            replica: replica.parse().ok()?,
+        })
     }
 
     /// The containerd id within the namespace: `<name>-<replica>`.
@@ -145,6 +171,7 @@ mod tests {
             HelperRequest::Delete { id: id() },
             HelperRequest::Status { id: id() },
             HelperRequest::Logs { id: id() },
+            HelperRequest::List,
         ] {
             let bytes = postcard::to_allocvec(&request).unwrap();
             assert_eq!(
@@ -164,6 +191,13 @@ mod tests {
                 status: ContainerStatus::Running,
             },
             HelperResponse::LogLine { line: "hi".into() },
+            HelperResponse::Containers {
+                containers: vec![HelperContainer {
+                    id: id(),
+                    status: ContainerStatus::Stopped,
+                    labels: BTreeMap::from([("orchester.fencing".into(), "3".into())]),
+                }],
+            },
         ] {
             let bytes = postcard::to_allocvec(&response).unwrap();
             assert_eq!(
@@ -189,5 +223,14 @@ mod id_tests {
         assert_eq!(id.containerd_id(), "web-2");
         assert_eq!(id.hash().len(), 16);
         assert_eq!(id.to_string(), "my-app/api/web/2");
+        assert_eq!(
+            HelperContainerId::from_containerd(&id.namespace(), &id.containerd_id()),
+            Some(id)
+        );
+        assert_eq!(HelperContainerId::from_containerd("default", "web-2"), None);
+        assert_eq!(
+            HelperContainerId::from_containerd("orchester-my-app", "web"),
+            None
+        );
     }
 }

@@ -40,6 +40,8 @@ pub struct TestNode {
     /// The node id and the port it really bound.
     pub info: NodeInfo,
     pub config: AppConfig,
+    /// The container runtime the daemon runs containers with.
+    pub runtime: MockContainerRuntime,
     _dir: tempfile::TempDir,
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<anyhow::Result<()>>,
@@ -113,6 +115,8 @@ impl TestNode {
         // The daemon future is not `Send`, so it cannot be spawned on the
         // test's runtime: it gets a runtime and a thread of its own.
         let daemon_config = config.clone();
+        let runtime = MockContainerRuntime::default();
+        let daemon_runtime = runtime.clone();
         let task = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -120,7 +124,7 @@ impl TestNode {
                 .block_on(daemon::run_until_with(
                     &db,
                     &daemon_config,
-                    Arc::new(MockContainerRuntime::default()),
+                    Arc::new(daemon_runtime),
                     async {
                         let _ = stop.await;
                     },
@@ -156,6 +160,7 @@ impl TestNode {
         Ok(Self {
             info,
             config,
+            runtime,
             _dir: dir,
             shutdown: Some(shutdown),
             task,

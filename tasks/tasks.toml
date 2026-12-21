@@ -712,7 +712,7 @@ done_when = [
     "cargo test -p testkit a_deployed_container_starts_on_two_nodes",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D8.6"

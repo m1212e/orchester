@@ -17,10 +17,11 @@ pub(crate) struct Node {
     /// The members' liveness, from their heartbeats (D9.1).
     pub(crate) health: crate::health::SharedTracker,
     /// Runs this node's containers (D7.4).
-    #[allow(dead_code)] // D8 runs containers with it.
     pub(crate) runtime: Arc<dyn ContainerRuntime>,
     /// The placements in the registry (D8.2).
     pub(crate) placements: crate::placement::PlacementStore,
+    /// What the replicas this node runs take (D8.5).
+    pub(crate) usage: crate::health::SharedUsage,
 }
 
 impl std::fmt::Debug for Node {
@@ -32,6 +33,7 @@ impl std::fmt::Debug for Node {
             .field("topics", &self.topics)
             .field("health", &self.health)
             .field("placements", &self.placements)
+            .field("usage", &self.usage)
             .finish_non_exhaustive()
     }
 }
@@ -49,8 +51,9 @@ impl Node {
             .sees_majority(&members))
     }
 
-    /// What this node can take on now (D9.1; D8.5 counts running replicas).
+    /// What this node can take on now, its running replicas counted
+    /// (D9.1, D8.5).
     pub(crate) fn own_capacity(&self) -> crate::health::Capacity {
-        crate::health::capacity_now()
+        crate::health::capacity_with(*self.usage.lock().expect("usage lock is not poisoned"))
     }
 }

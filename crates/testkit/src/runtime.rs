@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use types::{
-    BoxFuture, ContainerId, ContainerRuntime, ContainerStatus, LogStream, RunSpec, RuntimeError,
+    BoxFuture, ContainerId, ContainerRuntime, ContainerStatus, LogStream, RunSpec,
+    RuntimeContainer, RuntimeError,
 };
 
 /// What a [`MockContainerRuntime`] was asked to do. A test double, so the
@@ -16,12 +18,17 @@ pub enum Call {
     Stop(ContainerId),
     Status(ContainerId),
     Logs(ContainerId),
+    List,
+    Delete(ContainerId),
 }
 
-/// A container runtime that runs nothing and remembers its calls.
+/// A container runtime that runs nothing and remembers its calls. It keeps
+/// the containers it was asked to create, with their labels, until they are
+/// deleted.
 #[derive(Debug, Clone, Default)]
 pub struct MockContainerRuntime {
     calls: Arc<Mutex<Vec<Call>>>,
+    containers: Arc<Mutex<BTreeMap<String, RuntimeContainer>>>,
 }
 
 impl MockContainerRuntime {
@@ -32,11 +39,38 @@ impl MockContainerRuntime {
             .clone()
     }
 
+    /// The containers it holds now.
+    pub fn containers(&self) -> Vec<RuntimeContainer> {
+        self.held().values().cloned().collect()
+    }
+
+    /// Adds a container as if it had been there before, for tests of what
+    /// a node finds at start.
+    pub fn insert(&self, container: RuntimeContainer) {
+        self.held().insert(container.id.0.clone(), container);
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, RuntimeContainer>> {
+        self.containers
+            .lock()
+            .expect("containers lock is not poisoned")
+    }
+
     fn record(&self, call: Call) {
         self.calls
             .lock()
             .expect("calls lock is not poisoned")
             .push(call);
+    }
+
+    fn set_status(&self, id: &ContainerId, status: ContainerStatus) -> Result<(), RuntimeError> {
+        match self.held().get_mut(&id.0) {
+            Some(container) => {
+                container.status = status;
+                Ok(())
+            }
+            None => Err(RuntimeError::ContainerNotFound(id.clone())),
+        }
     }
 }
 
@@ -65,6 +99,18 @@ impl ContainerRuntime for MockContainerRuntime {
     ) -> BoxFuture<'a, Result<(), RuntimeError>> {
         Box::pin(async move {
             self.record(Call::Create(id.clone(), spec.clone()));
+            let mut held = self.held();
+            if held.contains_key(&id.0) {
+                return Err(RuntimeError::Other(format!("{} exists already", id.0)));
+            }
+            held.insert(
+                id.0.clone(),
+                RuntimeContainer {
+                    id: id.clone(),
+                    status: ContainerStatus::Stopped,
+                    labels: spec.labels.clone(),
+                },
+            );
             Ok(())
         })
     }
@@ -75,7 +121,7 @@ impl ContainerRuntime for MockContainerRuntime {
     ) -> BoxFuture<'a, Result<(), RuntimeError>> {
         Box::pin(async move {
             self.record(Call::Start(id.clone()));
-            Ok(())
+            self.set_status(id, ContainerStatus::Running)
         })
     }
 
@@ -85,7 +131,7 @@ impl ContainerRuntime for MockContainerRuntime {
     ) -> BoxFuture<'a, Result<(), RuntimeError>> {
         Box::pin(async move {
             self.record(Call::Stop(id.clone()));
-            Ok(())
+            self.set_status(id, ContainerStatus::Stopped)
         })
     }
 
@@ -95,7 +141,10 @@ impl ContainerRuntime for MockContainerRuntime {
     ) -> BoxFuture<'a, Result<ContainerStatus, RuntimeError>> {
         Box::pin(async move {
             self.record(Call::Status(id.clone()));
-            Ok(ContainerStatus::Running)
+            self.held()
+                .get(&id.0)
+                .map(|container| container.status)
+                .ok_or_else(|| RuntimeError::ContainerNotFound(id.clone()))
         })
     }
 
@@ -106,6 +155,24 @@ impl ContainerRuntime for MockContainerRuntime {
         Box::pin(async move {
             self.record(Call::Logs(id.clone()));
             Ok(Box::pin(EmptyLog) as LogStream)
+        })
+    }
+
+    fn list_containers(&self) -> BoxFuture<'_, Result<Vec<RuntimeContainer>, RuntimeError>> {
+        Box::pin(async move {
+            self.record(Call::List);
+            Ok(self.containers())
+        })
+    }
+
+    fn delete_container<'a>(
+        &'a self,
+        id: &'a ContainerId,
+    ) -> BoxFuture<'a, Result<(), RuntimeError>> {
+        Box::pin(async move {
+            self.record(Call::Delete(id.clone()));
+            self.held().remove(&id.0);
+            Ok(())
         })
     }
 }
@@ -126,6 +193,7 @@ mod tests {
             cpu_millicores: None,
             network: false,
             resolv_conf: None,
+            labels: Default::default(),
         }
     }
 

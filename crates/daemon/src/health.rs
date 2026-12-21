@@ -50,9 +50,27 @@ pub(crate) struct Capacity {
     pub(crate) containers: u32,
 }
 
-/// This node's capacity now. Until D8.5 measures running replicas: the
-/// kernel's `MemAvailable`, every CPU, and no containers.
+/// What the replicas this node runs take (D8.5), kept by the reconciler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Usage {
+    /// The sum of the running replicas' `cpu_millicores`.
+    pub(crate) cpu_millicores: u32,
+    pub(crate) containers: u32,
+}
+
+/// The usage, shared between the reconciler and the heartbeats.
+pub(crate) type SharedUsage = Arc<Mutex<Usage>>;
+
+/// This node's capacity with nothing running: the kernel's
+/// `MemAvailable`, every CPU, and no containers.
+#[cfg(test)]
 pub(crate) fn capacity_now() -> Capacity {
+    capacity_with(Usage::default())
+}
+
+/// This node's capacity: the kernel's `MemAvailable`, the CPUs × 1000 less
+/// what the running replicas ask for, and their number (D8.5).
+pub(crate) fn capacity_with(usage: Usage) -> Capacity {
     let free_memory_mb = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|meminfo| mem_available_mb(&meminfo))
@@ -60,8 +78,10 @@ pub(crate) fn capacity_now() -> Capacity {
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
     Capacity {
         free_memory_mb,
-        free_cpu_millicores: cpus.saturating_mul(1000),
-        containers: 0,
+        free_cpu_millicores: cpus
+            .saturating_mul(1000)
+            .saturating_sub(usage.cpu_millicores),
+        containers: usage.containers,
     }
 }
 
@@ -239,7 +259,12 @@ pub(crate) async fn member_ids(registry: &NodeRegistry) -> anyhow::Result<Vec<Pu
 
 /// Sends a heartbeat every interval, feeds received ones into the tracker
 /// and ticks it every second.
-pub(crate) async fn run(topics: Topics, registry: NodeRegistry, tracker: SharedTracker) {
+pub(crate) async fn run(
+    topics: Topics,
+    registry: NodeRegistry,
+    tracker: SharedTracker,
+    usage: SharedUsage,
+) {
     let mut received = topics.subscribe(Topic::Health);
     let mut beat = tokio::time::interval(INTERVAL);
     let mut tick = tokio::time::interval(TICK);
@@ -248,7 +273,8 @@ pub(crate) async fn run(topics: Topics, registry: NodeRegistry, tracker: SharedT
         tokio::select! {
             _ = beat.tick() => {
                 sequence += 1;
-                let capacity = capacity_now();
+                let capacity =
+                    capacity_with(*usage.lock().expect("usage lock is not poisoned"));
                 let heartbeat = HealthMessage::Heartbeat {
                     sequence,
                     free_memory_mb: capacity.free_memory_mb,

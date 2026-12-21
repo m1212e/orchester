@@ -9,7 +9,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::sync::mpsc;
 use types::{
-    BoxFuture, ContainerId, ContainerRuntime, ContainerStatus, LogStream, RunSpec, RuntimeError,
+    BoxFuture, ContainerId, ContainerRuntime, ContainerStatus, LogStream, RunSpec,
+    RuntimeContainer, RuntimeError,
 };
 
 /// How long a container may take to stop after SIGTERM before it is
@@ -119,7 +120,7 @@ impl ContainerRuntime for HelperRuntime {
                     cpu_millicores: spec.cpu_millicores,
                     network: spec.network,
                     resolv_conf: spec.resolv_conf.clone(),
-                    labels: Default::default(),
+                    labels: spec.labels.clone(),
                 },
             })
             .await
@@ -197,6 +198,36 @@ impl ContainerRuntime for HelperRuntime {
             Ok(Box::pin(LogLines(received)) as LogStream)
         })
     }
+
+    fn list_containers(&self) -> BoxFuture<'_, Result<Vec<RuntimeContainer>, RuntimeError>> {
+        Box::pin(async move {
+            match self.ask(&HelperRequest::List).await? {
+                HelperResponse::Containers { containers } => Ok(containers
+                    .into_iter()
+                    .map(|container| RuntimeContainer {
+                        id: ContainerId::of(
+                            &container.id.space,
+                            &container.id.name,
+                            container.id.replica,
+                        ),
+                        status: container.status,
+                        labels: container.labels,
+                    })
+                    .collect()),
+                other => Err(unexpected(&other)),
+            }
+        })
+    }
+
+    fn delete_container<'a>(
+        &'a self,
+        id: &'a ContainerId,
+    ) -> BoxFuture<'a, Result<(), RuntimeError>> {
+        Box::pin(async move {
+            self.ask_done(HelperRequest::Delete { id: helper_id(id)? })
+                .await
+        })
+    }
 }
 
 #[cfg(test)]
@@ -248,6 +279,7 @@ mod tests {
             cpu_millicores: Some(500),
             network: true,
             resolv_conf: Some("nameserver 10.213.1.1\n".into()),
+            labels: Default::default(),
         }
     }
 

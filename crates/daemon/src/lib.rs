@@ -15,6 +15,7 @@ pub mod node_info;
 mod node_registry;
 mod peers;
 mod placement;
+mod reconciler;
 mod relay;
 pub mod removal;
 pub mod rotation;
@@ -202,11 +203,13 @@ pub async fn run_until_with(
         health: health.clone(),
         runtime,
         placements: placement::PlacementStore::new(node_registry.clone()),
+        usage: Arc::default(),
     };
     tokio::spawn(health::run(
         node.topics.clone(),
         node_registry.clone(),
         health,
+        node.usage.clone(),
     ));
 
     tokio::spawn(watch_rotations(node_registry.clone(), node.state.clone()));
@@ -298,8 +301,10 @@ pub async fn run_until_with(
         deployments = node.state.snapshot().deployments.len(),
         "folded the cluster state"
     );
-    // Only once the state is folded: owners plan from it (D8.4).
+    // Only once the state is folded: owners plan from it (D8.4), and the
+    // node runs what is placed on it (D8.5).
     tokio::spawn(scheduler::run(node.clone()));
+    tokio::spawn(reconciler::run(node.clone()));
 
     tracing::info!(
         nodes = ?node_registry.list_nodes().await?,

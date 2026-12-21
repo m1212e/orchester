@@ -2,17 +2,19 @@
 //! (docs/findings/S3.md), in the namespace of each container's space.
 
 use crate::oci::{self, ImageConfig};
-use crate::protocol::{HelperContainerId, HelperContainerSpec};
+use crate::protocol::{HelperContainer, HelperContainerId, HelperContainerSpec};
 use anyhow::{Context, bail};
 use containerd_client::{
     services::v1::{
         Container, CreateContainerRequest, CreateTaskRequest, DeleteContainerRequest,
         DeleteTaskRequest, GetContainerRequest, GetImageRequest, GetRequest, KillRequest,
-        ReadContentRequest, StartRequest, TransferOptions, TransferRequest, WaitRequest,
+        ListContainersRequest, ListNamespacesRequest, ReadContentRequest, StartRequest,
+        TransferOptions, TransferRequest, WaitRequest,
         container::Runtime,
         containers_client::ContainersClient,
         content_client::ContentClient,
         images_client::ImagesClient,
+        namespaces_client::NamespacesClient,
         snapshots::{
             MountsRequest, PrepareSnapshotRequest, RemoveSnapshotRequest,
             snapshots_client::SnapshotsClient,
@@ -423,6 +425,51 @@ impl Containerd {
             }
         }
         Ok(())
+    }
+
+    /// Every container in a namespace of orchester's (`orchester-…`), with
+    /// its status and labels (D8.5). Containers whose id the helper did not
+    /// make are left out.
+    pub async fn list(&self) -> anyhow::Result<Vec<HelperContainer>> {
+        let namespaces = NamespacesClient::new(self.channel.clone())
+            .list(ListNamespacesRequest::default())
+            .await
+            .context("Could not list containerd's namespaces")?
+            .into_inner()
+            .namespaces;
+        let mut listed = Vec::new();
+        for namespace in namespaces {
+            if !namespace.name.starts_with("orchester-") {
+                continue;
+            }
+            let containers = ContainersClient::new(self.channel.clone())
+                .list(with_namespace!(
+                    ListContainersRequest::default(),
+                    namespace.name
+                ))
+                .await
+                .with_context(|| format!("Could not list the containers of {}", namespace.name))?
+                .into_inner()
+                .containers;
+            for container in containers {
+                let Some(id) = HelperContainerId::from_containerd(&namespace.name, &container.id)
+                else {
+                    continue;
+                };
+                let status = match self.status(&id).await {
+                    Ok(status) => status,
+                    // Deleted since it was listed.
+                    Err(_) => continue,
+                };
+                listed.push(HelperContainer {
+                    id,
+                    status,
+                    labels: container.labels.into_iter().collect(),
+                });
+            }
+        }
+        listed.sort_by_key(|container| container.id.to_string());
+        Ok(listed)
     }
 
     /// The container's state: `Running` while its task runs, `Stopped` when

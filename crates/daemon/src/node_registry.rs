@@ -42,6 +42,8 @@ const NAMES_PREFIX: &[u8] = b"names/";
 
 /// The member relay each node runs, written by the node itself (D2.5).
 const RELAY_PREFIX: &[u8] = b"relay/";
+/// The containers each node runs (D8.5), as `NodeContainers`.
+const STATUS_PREFIX: &[u8] = b"status/";
 
 /// The ticket of the state document, written by the founder (D3.3).
 const STATE_DOC_KEY: &[u8] = b"state-doc";
@@ -725,6 +727,47 @@ impl NodeRegistry {
         Ok(names)
     }
 
+    /// Records the containers this node runs (D8.5).
+    pub(crate) async fn report_containers(&self, report: &NodeContainers) -> anyhow::Result<()> {
+        let node_id = PublicKey::from_bytes(&report.node_id)?;
+        self.set_own(
+            prefixed_key(STATUS_PREFIX, &node_id),
+            postcard::to_stdvec(report)?,
+        )
+        .await
+    }
+
+    /// The containers the members report: each report counts only if the
+    /// node it names wrote it and is a member, like
+    /// [`NodeRegistry::names`].
+    #[allow(dead_code)] // D8.6's `ps` reads them.
+    pub(crate) async fn container_reports(
+        &self,
+    ) -> anyhow::Result<BTreeMap<PublicKey, NodeContainers>> {
+        let mut reports = BTreeMap::new();
+        for (author, key, bytes) in self.entries_under(STATUS_PREFIX).await? {
+            let Some(reporter) = node_of_key(STATUS_PREFIX, &key) else {
+                continue;
+            };
+            if author != author_of(reporter) {
+                tracing::debug!(node_id = %reporter, "ignoring a status written by another node");
+                continue;
+            }
+            match postcard::from_bytes::<NodeContainers>(&bytes) {
+                Ok(report) if report.node_id == *reporter.as_bytes() => {
+                    if self.is_member(reporter).await? {
+                        reports.insert(reporter, report);
+                    }
+                }
+                Ok(_) => {
+                    tracing::debug!(node_id = %reporter, "ignoring a status about another node")
+                }
+                Err(e) => tracing::debug!(error = %e, "skipping an invalid status"),
+            }
+        }
+        Ok(reports)
+    }
+
     /// Every entry under `prefix` whose content is here, by every author:
     /// `(author, key, content)`. Node-written values (Part III) check the
     /// author themselves.
@@ -1014,6 +1057,25 @@ async fn wait_for_sync(mut events: LiveEvents) -> anyhow::Result<()> {
 pub(crate) struct NodeName {
     pub(crate) node_id: [u8; 32],
     pub(crate) name: String,
+}
+
+/// The containers a node runs, under `status/<id>` (postcard, D8.5).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct NodeContainers {
+    pub(crate) node_id: [u8; 32],
+    pub(crate) containers: Vec<ContainerReport>,
+}
+
+/// One replica a node runs, or failed to start.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ContainerReport {
+    pub(crate) container: types::ContainerPath,
+    pub(crate) replica: u32,
+    pub(crate) fencing: u64,
+    pub(crate) status: types::ContainerStatus,
+    pub(crate) message: Option<String>,
+    /// Its overlay address (D6).
+    pub(crate) address: Option<std::net::Ipv4Addr>,
 }
 
 /// The machine's hostname, trimmed, at most 63 bytes (D9.3).
