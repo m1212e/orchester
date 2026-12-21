@@ -41,6 +41,10 @@ pub(crate) struct Node {
     pub(crate) forwarder: Arc<std::sync::OnceLock<crate::net::forward::Forwarder>>,
     /// The generations of the cluster secrets key this node holds (D10.2).
     pub(crate) secrets: crate::secrets::SecretsKeys,
+    /// The replicas this node runs with an address, for DNS (D11.1).
+    pub(crate) own_records: crate::dns::OwnRecords,
+    /// Every member's replicas by name (D11.1).
+    pub(crate) zone: crate::dns::SharedZone,
 }
 
 impl std::fmt::Debug for Node {

@@ -597,6 +597,18 @@ impl Reconciler {
                 address: None,
             });
         }
+        // The running replicas with an address are this node's DNS
+        // records (D11.1).
+        let records: Vec<crate::dns::zone::Record> = containers
+            .iter()
+            .filter(|c| c.status == ContainerStatus::Running)
+            .filter_map(|c| Some((c.container.clone(), c.replica, c.address?)))
+            .collect();
+        self.node.own_records.send_if_modified(|known| {
+            let changed = *known != records;
+            *known = records;
+            changed
+        });
         let report = NodeContainers {
             node_id: *self.own_id.as_bytes(),
             containers,

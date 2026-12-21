@@ -6,6 +6,7 @@ mod cluster_state;
 mod containers;
 mod content;
 pub mod control;
+mod dns;
 mod gate;
 mod gossip;
 mod health;
@@ -236,7 +237,10 @@ async fn run_until_on(
         net_relay: Arc::default(),
         forwarder: net_protocol.forwarder.clone(),
         secrets: secrets::SecretsKeys::new(registry_key.clone()),
+        own_records: Arc::new(tokio::sync::watch::channel(Vec::new()).0),
+        zone: Arc::default(),
     };
+    tokio::spawn(dns::run(node.clone()));
     tokio::spawn(secrets::run(
         node.secrets.clone(),
         node_registry.clone(),

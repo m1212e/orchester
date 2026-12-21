@@ -1046,7 +1046,7 @@ done_when = [
     "cargo test -p daemon dns::zone::tests::stale_records_expire",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D11.2"

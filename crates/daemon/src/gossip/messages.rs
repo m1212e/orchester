@@ -69,3 +69,23 @@ impl HealthMessage {
         Ok(postcard::from_bytes(bytes)?)
     }
 }
+
+/// What goes on `orchester/dns` (D11.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) enum DnsMessage {
+    /// The replicas the sender runs that have an overlay address, sent
+    /// every 10 s and on change; replaces the sender's earlier records.
+    Records {
+        records: Vec<(types::ContainerPath, u32, std::net::Ipv4Addr)>,
+    },
+}
+
+impl DnsMessage {
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("a dns message encodes")
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        Ok(postcard::from_bytes(bytes)?)
+    }
+}

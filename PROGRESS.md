@@ -613,3 +613,12 @@ delete earlier entries. Format:
 - Ruling (docs/questions.md Q66): only `${secret:` opens a placeholder; any other `$` text (`$HOME`, `${HOME}`) stays as typed; an unclosed placeholder or an invalid secret path is `Malformed { at }` with the byte offset of its `$` — the spec defines only the placeholder and the escape — a typo such as `${secrets:x}` passes through as text instead of failing.
 - Ruling (docs/questions.md Q66): `NotVisible` carries `space` as well as `name` — its quoted text names the space — none.
 - Ruling (docs/questions.md Q66): a secret in the snapshot that the node cannot decrypt (its generation not held yet) fails the start with "this node cannot decrypt secret {name} yet" instead of `Unknown` — the spec's errors cover only missing and invisible secrets — none; it is retried every 10 s.
+
+## 2026-12-21 21:52 UTC — D11.1 — done
+- `gossip::messages::DnsMessage::Records { records: Vec<(ContainerPath, u32, Ipv4Addr)> }` on `orchester/dns`.
+- New pure `daemon::dns::zone`: `fqdn` (`name.<innermost space segment>.….internal.`), `normalize` (lowercase, final dot), `Zone { announce(node, records, now), expire(now, liveness), lookup(name), records() }`; a node's announcement replaces its earlier one; `expire` drops a node's records 30 s after its last announcement or when it is `Dead`.
+- `daemon::dns::run`: announces this node's records every 10 s and whenever they change, puts them into its own zone too, takes the members' announcements into `Node::zone` and expires stale ones every second. The reconciler publishes the replicas it reports `Running` with an address in `Node::own_records` after each report. The zone module is `allow(dead_code)` until D11.2 answers names from it.
+- Tests: the two named `dns::zone::tests`, red first with `--red` (`todo!` stubs).
+- Verified: `scripts/done-when D11.1` (with `just check`).
+- Ruling: only replicas whose last runtime status is `Running` and that have an overlay address are records, refreshed at each `status/` report (every change, at least every 30 s) — the spec says "the replicas it runs" — a replica that stops between reports keeps its record up to a round of the reconciler.
+- Ruling: the zone does not fill from `status/` reports, only from gossip — the spec calls the reports an aside and gossip the source — a fresh node answers for a member's replicas only after that member's next announcement (at most 10 s).
