@@ -33,6 +33,7 @@ async fn plan_once(node: &Node) -> anyhow::Result<()> {
     let snapshot = node.state.snapshot();
     let placements = node.placements.all().await?;
     let members = health::member_ids(&node.registry).await?;
+    let names = node.registry.names().await?;
     let tracker = node
         .health
         .lock()
@@ -51,6 +52,7 @@ async fn plan_once(node: &Node) -> anyhow::Result<()> {
         &members,
         own_id,
         tracker.sees_majority(&members),
+        &names,
     );
     for placement in written {
         tracing::info!(

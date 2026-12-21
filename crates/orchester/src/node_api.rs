@@ -7,8 +7,8 @@ use daemon::removal::AnyRemoval;
 use state::{OpHash, SignedOperation};
 use std::path::PathBuf;
 use types::{
-    ContainerEntry, ControlRequest, ControlResponse, DeploymentInfo, NodeRegistryEntry,
-    NodeStatusEntry, ObjectKey, OperationStatus, SpacePath,
+    ContainerEntry, ContainerPath, ControlRequest, ControlResponse, DeploymentInfo,
+    NodeRegistryEntry, NodeStatusEntry, ObjectKey, OperationStatus, Pin, SpacePath,
 };
 
 /// A node that answers control requests.
@@ -24,6 +24,9 @@ pub(crate) trait NodeApi {
     async fn remove_node(&self, removal: &AnyRemoval) -> anyhow::Result<iroh::PublicKey>;
     /// Where the replicas in `space` run (D8.6).
     async fn containers(&self, space: Option<SpacePath>) -> anyhow::Result<Vec<ContainerEntry>>;
+    /// The operator's pin of a container and the one in `compose.rhai`
+    /// (D8.7).
+    async fn pin(&self, container: ContainerPath) -> anyhow::Result<(Option<Pin>, Option<Pin>)>;
 }
 
 /// The daemon on this machine, through its control socket.
@@ -60,6 +63,10 @@ impl NodeApi for ControlSocket {
 
     async fn containers(&self, space: Option<SpacePath>) -> anyhow::Result<Vec<ContainerEntry>> {
         control::containers(&self.0, space).await
+    }
+
+    async fn pin(&self, container: ContainerPath) -> anyhow::Result<(Option<Pin>, Option<Pin>)> {
+        control::pin(&self.0, container).await
     }
 }
 
@@ -138,6 +145,13 @@ impl NodeApi for IrohClient {
     async fn containers(&self, space: Option<SpacePath>) -> anyhow::Result<Vec<ContainerEntry>> {
         match self.request(&ControlRequest::Containers { space }).await? {
             ControlResponse::Containers { containers } => Ok(containers),
+            response => unexpected(response),
+        }
+    }
+
+    async fn pin(&self, container: ContainerPath) -> anyhow::Result<(Option<Pin>, Option<Pin>)> {
+        match self.request(&ControlRequest::Pin { container }).await? {
+            ControlResponse::Pin { operator, compose } => Ok((operator, compose)),
             response => unexpected(response),
         }
     }

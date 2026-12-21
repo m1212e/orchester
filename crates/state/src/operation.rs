@@ -7,7 +7,7 @@ use ssh_key::{HashAlg, PublicKey, SshSig};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
-use types::{Container, SpacePath};
+use types::{Container, ContainerPath, Pin, SpacePath};
 
 use crate::Hlc;
 
@@ -181,6 +181,16 @@ pub enum Operation {
         keep: BTreeSet<OpHash>,
         seq: u64,
     },
+    /// Pins a container to a node, or lets its owner pick one and keep it
+    /// (`Pin::Auto`); wins over the `pin` in `compose.rhai` (D8.7).
+    SetPin {
+        container: ContainerPath,
+        pin: Pin,
+        seq: u64,
+    },
+    /// Removes the operator's pin of a container; the `pin` in
+    /// `compose.rhai` counts again (D8.7).
+    ClearPin { container: ContainerPath, seq: u64 },
 }
 
 #[cfg(test)]

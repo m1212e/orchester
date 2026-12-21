@@ -5,7 +5,7 @@
 use iroh::PublicKey;
 use state::Snapshot;
 use std::collections::BTreeMap;
-use types::{ContainerEntry, ContainerPath, SpacePath};
+use types::{Container, ContainerEntry, ContainerPath, SpacePath};
 
 use crate::node_registry::NodeContainers;
 use crate::placement::Placement;
@@ -28,7 +28,7 @@ pub(crate) fn entries(
     reports: &BTreeMap<PublicKey, NodeContainers>,
     names: &BTreeMap<PublicKey, String>,
     space: Option<&SpacePath>,
-    unplaced_reason: &dyn Fn(&ContainerPath) -> String,
+    unplaced_reason: &dyn Fn(&Container) -> String,
 ) -> Vec<ContainerEntry> {
     let placed: BTreeMap<(&ContainerPath, u32), &Placement> = placements
         .iter()
@@ -53,7 +53,7 @@ pub(crate) fn entries(
                 });
                 let message = match (placement, node) {
                     (None, _) => Some(NOT_PLACED_YET.to_owned()),
-                    (Some(_), None) => Some(unplaced_reason(&path)),
+                    (Some(_), None) => Some(unplaced_reason(container)),
                     (Some(_), Some(_)) => report.and_then(|report| report.message.clone()),
                 };
                 entries.push(ContainerEntry {
@@ -85,7 +85,7 @@ mod tests {
     use super::*;
     use crate::node_registry::ContainerReport;
     use state::{Deployment, OpHash};
-    use types::{Container, ContainerSpec, ContainerStatus};
+    use types::{ContainerSpec, ContainerStatus};
 
     fn node(seed: u8) -> PublicKey {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()

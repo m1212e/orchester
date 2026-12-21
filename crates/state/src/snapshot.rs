@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use types::{Container, SpacePath};
+use types::{Container, ContainerPath, Pin, SpacePath};
 
 use crate::OpHash;
 
@@ -20,6 +20,19 @@ pub struct Snapshot {
     /// Every token revocation id a valid `RevokeKey` names (D4.4): new
     /// actions outside the state document (D4.8) check against them.
     pub revoked_ids: BTreeSet<Vec<u8>>,
+    /// The operators' pins, by container (D8.7); a cleared one keeps its
+    /// `seq` with `pin: None`.
+    pub pins: BTreeMap<ContainerPath, PinInfo>,
+}
+
+/// A container's operator pin as its newest `SetPin` or `ClearPin` left it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PinInfo {
+    /// The operation that last changed it.
+    pub version: OpHash,
+    pub seq: u64,
+    /// `None` once cleared.
+    pub pin: Option<Pin>,
 }
 
 /// A delegated key as its newest `RegisterKey` records it.

@@ -180,3 +180,9 @@ Format:
 - Options: (a) a replica without any placement shows `unplaced: waiting for its owner`, an unplaced one `unplaced: not enough nodes` (pins add their own reasons in D8.7); STATUS is the runtime status followed by `: <message>` when the report has one; NODE is the reported name, else the first 16 characters of the node id; `ps <space>` lists that space and the spaces below; only a report under the placement's fencing token or a newer one counts; a hidden `ps --ids` prints the full node id in NODE for `logs` over SSH; `helper check --list` prints `<space>/<name>/<replica> <status>` lines; (b) a structured hidden plumbing command for `logs`, or only the status word. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q48 — D8.7 — Reading `pin set`'s node, pinned replicas on dead nodes, and the request behind `pin show`
+- Context: `pin set <container> <node>` takes "a name or an id prefix" in one argument; the spec does not say what happens to a node-pinned replica whose node is `Dead`, nor which request `pin show` reads (D8.7 appends no control request).
+- Options: (a) the argument is a `Pin::NodeId` if it is 8–64 lowercase hex characters, else a `Pin::Node` (the fold also refuses shorter id prefixes); a node-pinned placement stays on its node while that node is a member, whatever its liveness, and a pin that matches no member or several unplaces running replicas too; `ControlRequest::Pin { container }` → `ControlResponse::Pin { operator, compose }` (any session) is appended for `pin show`, which prints `<container> is pinned to <node> (pin set|compose.rhai)` or `is not pinned`; `pin clear` without an operator pin fails before signing; (b) `--id`/`--name` flags, moving pinned replicas off dead nodes as unplaced, or `pin show` from `deployments` only (without the operator pin). I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

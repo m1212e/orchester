@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 
 use crate::{
     ContainerPath, ContainerStatus, DeploymentInfo, KeyEntry, Liveness, ObjectKey, OperationStatus,
-    SpacePath,
+    Pin, SpacePath,
 };
 
 /// A single node's record in the node registry document.
@@ -64,6 +64,8 @@ pub enum ControlRequest {
     /// Asks where the replicas of the live deployments run, in `space` and
     /// the spaces below it, or everywhere (D8.6).
     Containers { space: Option<SpacePath> },
+    /// Asks how a container is pinned (D8.7).
+    Pin { container: ContainerPath },
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -115,6 +117,12 @@ pub enum ControlResponse {
     },
     Containers {
         containers: Vec<ContainerEntry>,
+    },
+    /// `operator`: the pin `pin set` gave, which wins; `compose`: the pin in
+    /// `compose.rhai` of the live deployment, if it is deployed.
+    Pin {
+        operator: Option<Pin>,
+        compose: Option<Pin>,
     },
 }
 

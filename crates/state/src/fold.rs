@@ -2,12 +2,12 @@
 //! the same operations computes the same snapshot.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use types::{SpacePath, is_valid_segment};
+use types::{ContainerPath, Pin, SpacePath, is_valid_segment};
 
 use crate::auth::{authorize, retired_refusal};
 use crate::retention::classify;
 use crate::{
-    Authority, Deployment, KeyInfo, OpHash, Operation, Outcome, SignedOperation, Snapshot,
+    Authority, Deployment, KeyInfo, OpHash, Operation, Outcome, PinInfo, SignedOperation, Snapshot,
     Tombstone,
 };
 
@@ -17,6 +17,7 @@ use crate::{
 pub(crate) enum ObjectId {
     Deployment(SpacePath),
     Key(String),
+    Pin(ContainerPath),
 }
 
 /// The object an operation changes. No `_` arm: a new variant must name its
@@ -29,6 +30,9 @@ pub(crate) fn object_of(operation: &Operation) -> ObjectId {
         Operation::RegisterKey { name, .. } | Operation::RevokeKey { name, .. } => {
             ObjectId::Key(name.clone())
         }
+        Operation::SetPin { container, .. } | Operation::ClearPin { container, .. } => {
+            ObjectId::Pin(container.clone())
+        }
     }
 }
 
@@ -39,7 +43,9 @@ pub(crate) fn seq_of(operation: &Operation) -> u64 {
         | Operation::Undeploy { seq, .. }
         | Operation::Redeploy { seq, .. }
         | Operation::RegisterKey { seq, .. }
-        | Operation::RevokeKey { seq, .. } => *seq,
+        | Operation::RevokeKey { seq, .. }
+        | Operation::SetPin { seq, .. }
+        | Operation::ClearPin { seq, .. } => *seq,
     }
 }
 
@@ -165,6 +171,40 @@ fn validate(operation: &Operation) -> Result<(), String> {
             }
             Ok(())
         }
+        Operation::SetPin { container, pin, .. } => {
+            validate_container(container)?;
+            match pin {
+                Pin::Auto => Ok(()),
+                Pin::Node(name) if name.is_empty() => Err("a pin needs a node name".to_owned()),
+                Pin::Node(_) => Ok(()),
+                Pin::NodeId(prefix) if is_id_prefix(prefix) => Ok(()),
+                Pin::NodeId(prefix) => Err(format!(
+                    "{prefix} is not a node id prefix of at least {MIN_ID_PREFIX} hex characters"
+                )),
+            }
+        }
+        Operation::ClearPin { container, .. } => validate_container(container),
+    }
+}
+
+/// How many hex characters of a node id a `Pin::NodeId` names at least
+/// (D8.7).
+pub const MIN_ID_PREFIX: usize = 8;
+
+/// Whether `prefix` can name a node: at least [`MIN_ID_PREFIX`] lowercase
+/// hex characters, at most a whole id.
+pub fn is_id_prefix(prefix: &str) -> bool {
+    (MIN_ID_PREFIX..=64).contains(&prefix.len())
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn validate_container(container: &ContainerPath) -> Result<(), String> {
+    if is_valid_segment(&container.name) {
+        Ok(())
+    } else {
+        Err(format!("container name {} is not valid", container.name))
     }
 }
 
@@ -324,6 +364,7 @@ fn current_version(snapshot: &Snapshot, object: &ObjectId) -> Option<OpHash> {
             .map(|deployment| deployment.version)
             .or_else(|| snapshot.deleted_deployments.get(root).map(|t| t.version)),
         ObjectId::Key(name) => snapshot.keys.get(name).map(|key| key.version),
+        ObjectId::Pin(container) => snapshot.pins.get(container).map(|pin| pin.version),
     }
 }
 
@@ -404,6 +445,28 @@ fn apply(snapshot: &mut Snapshot, candidate: &Candidate) -> Outcome {
                 key.seq = seq;
                 key.revoked = true;
             }
+            Outcome::Applied
+        }
+        Operation::SetPin { container, pin, .. } => {
+            snapshot.pins.insert(
+                container.clone(),
+                PinInfo {
+                    version: hash,
+                    seq,
+                    pin: Some(pin.clone()),
+                },
+            );
+            Outcome::Applied
+        }
+        Operation::ClearPin { container, .. } => {
+            snapshot.pins.insert(
+                container.clone(),
+                PinInfo {
+                    version: hash,
+                    seq,
+                    pin: None,
+                },
+            );
             Outcome::Applied
         }
     }
@@ -929,6 +992,79 @@ pub(crate) mod tests {
 
         assert_eq!(snapshot.outcomes[&gone.hash()], Outcome::Applied);
         assert_eq!(snapshot.deleted_deployments[&root("app")].seq, 3);
+    }
+
+    pub(crate) fn web() -> ContainerPath {
+        ContainerPath::new(root("my-app"), "web")
+    }
+
+    #[test]
+    fn set_and_clear_pin() {
+        let signer = Signer::new();
+        let pinned = signer.sign(
+            Operation::SetPin {
+                container: web(),
+                pin: Pin::Node("node-2".to_owned()),
+                seq: 1,
+            },
+            1,
+        );
+        let cleared = signer.sign(
+            Operation::ClearPin {
+                container: web(),
+                seq: 2,
+            },
+            2,
+        );
+        let replayed = signer.sign(
+            Operation::SetPin {
+                container: web(),
+                pin: Pin::Auto,
+                seq: 1,
+            },
+            3,
+        );
+        let short = signer.sign(
+            Operation::SetPin {
+                container: web(),
+                pin: Pin::NodeId("abc".to_owned()),
+                seq: 3,
+            },
+            4,
+        );
+
+        let snapshot = fold(&set(&[&pinned]), &signer.authority());
+        assert_eq!(snapshot.outcomes[&pinned.hash()], Outcome::Applied);
+        assert_eq!(
+            snapshot.pins[&web()],
+            PinInfo {
+                version: pinned.hash(),
+                seq: 1,
+                pin: Some(Pin::Node("node-2".to_owned())),
+            }
+        );
+
+        let snapshot = fold(
+            &set(&[&pinned, &cleared, &replayed, &short]),
+            &signer.authority(),
+        );
+        assert_eq!(snapshot.outcomes[&cleared.hash()], Outcome::Applied);
+        assert_eq!(
+            snapshot.pins[&web()],
+            PinInfo {
+                version: cleared.hash(),
+                seq: 2,
+                pin: None,
+            }
+        );
+        assert!(matches!(
+            snapshot.outcomes[&replayed.hash()],
+            Outcome::Conflict { .. }
+        ));
+        assert!(matches!(
+            snapshot.outcomes[&short.hash()],
+            Outcome::Invalid { .. }
+        ));
     }
 
     #[test]

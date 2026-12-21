@@ -111,6 +111,8 @@ fn anchor_of(winners: &[&Candidate]) -> Option<OpHash> {
             Operation::Redeploy { .. } => {}
             // Always kept anyway.
             Operation::RegisterKey { .. } | Operation::RevokeKey { .. } => return None,
+            // Each pin operation sets the whole pin: the newest ones say it all.
+            Operation::SetPin { .. } | Operation::ClearPin { .. } => return None,
         }
     }
     None
@@ -119,7 +121,11 @@ fn anchor_of(winners: &[&Candidate]) -> Option<OpHash> {
 /// Operations kept whatever their age: every `RegisterKey` and `RevokeKey`.
 fn always_kept(operation: &Operation) -> bool {
     match operation {
-        Operation::Deploy { .. } | Operation::Undeploy { .. } | Operation::Redeploy { .. } => false,
+        Operation::Deploy { .. }
+        | Operation::Undeploy { .. }
+        | Operation::Redeploy { .. }
+        | Operation::SetPin { .. }
+        | Operation::ClearPin { .. } => false,
         Operation::RegisterKey { .. } | Operation::RevokeKey { .. } => true,
     }
 }

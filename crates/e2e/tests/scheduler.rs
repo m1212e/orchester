@@ -114,3 +114,33 @@ fn undeploy_stops_the_containers() {
         });
     }
 }
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn pin_set_moves_a_container_to_the_named_node() {
+    let cluster = deployed("pin-set", 2, "");
+    eventually_within(PATIENCE, "ps shows my-app/web running", || {
+        running_on(&cluster).len() == 1
+    });
+    let first = running_on(&cluster)[0].clone();
+    let other = if first == "node1" { "node2" } else { "node1" };
+
+    let pinned = cluster
+        .admin(&["pin", "set", "my-app/web", other])
+        .expect_success();
+
+    assert!(
+        pinned.contains(&format!("Pinned my-app/web to {other}")),
+        "{pinned}"
+    );
+    eventually_within(PATIENCE, &format!("my-app/web runs on {other}"), || {
+        running_on(&cluster) == [other]
+    });
+    let shown = cluster
+        .admin(&["pin", "show", "my-app/web"])
+        .expect_success();
+    assert!(
+        shown.contains(&format!("pinned to {other} (pin set)")),
+        "{shown}"
+    );
+}

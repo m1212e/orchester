@@ -11,8 +11,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 use types::{
-    ContainerEntry, ControlRequest, ControlResponse, DeploymentInfo, KeyEntry, NodeRegistryEntry,
-    NodeStatusEntry, ObjectKey, OperationStatus, SpacePath,
+    ContainerEntry, ContainerPath, ControlRequest, ControlResponse, DeploymentInfo, KeyEntry,
+    NodeRegistryEntry, NodeStatusEntry, ObjectKey, OperationStatus, Pin, SpacePath,
 };
 
 use crate::cluster_id::ClusterId;
@@ -74,6 +74,9 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
         &self,
         space: Option<&SpacePath>,
     ) -> impl Future<Output = anyhow::Result<Vec<ContainerEntry>>> + Send;
+    /// The operator's pin of a container and the one in its `compose.rhai`
+    /// (D8.7).
+    fn pin(&self, container: &ContainerPath) -> (Option<Pin>, Option<Pin>);
 }
 
 impl Cluster for Node {
@@ -139,6 +142,10 @@ impl Cluster for Node {
                 Some(key) => (key.seq, !key.revoked),
                 None => (0, false),
             },
+            ObjectKey::Pin(container) => match snapshot.pins.get(container) {
+                Some(pin) => (pin.seq, pin.pin.is_some()),
+                None => (0, false),
+            },
         }
     }
 
@@ -196,14 +203,35 @@ impl Cluster for Node {
         let placements = self.placements.all().await?;
         let reports = self.registry.container_reports().await?;
         let names = self.registry.names().await?;
+        let members = crate::health::member_ids(&self.registry).await?;
+        let unplaced_reason = |container: &types::Container| {
+            crate::scheduler::owner::effective_pin(&snapshot, container)
+                .and_then(|pin| crate::scheduler::owner::resolve_pin(&pin, &members, &names).err())
+                .unwrap_or_else(|| crate::containers::NOT_ENOUGH_NODES.to_owned())
+        };
         Ok(crate::containers::entries(
             &snapshot,
             &placements,
             &reports,
             &names,
             space,
-            &|_| crate::containers::NOT_ENOUGH_NODES.to_owned(),
+            &unplaced_reason,
         ))
+    }
+
+    fn pin(&self, container: &ContainerPath) -> (Option<Pin>, Option<Pin>) {
+        let snapshot = self.state.snapshot();
+        let operator = snapshot
+            .pins
+            .get(container)
+            .and_then(|info| info.pin.clone());
+        let compose = snapshot
+            .deployments
+            .values()
+            .flat_map(|deployment| &deployment.containers)
+            .find(|c| c.path() == *container)
+            .and_then(|c| c.spec.pin.clone());
+        (operator, compose)
     }
 }
 
@@ -381,6 +409,10 @@ pub(crate) async fn respond(
                 message: e.to_string(),
             },
         },
+        ControlRequest::Pin { container } => {
+            let (operator, compose) = cluster.pin(&container);
+            ControlResponse::Pin { operator, compose }
+        }
         ControlRequest::Containers { space } => match cluster.containers(space.as_ref()).await {
             Ok(containers) => ControlResponse::Containers { containers },
             Err(e) => ControlResponse::Error {
@@ -507,6 +539,18 @@ pub async fn containers(
 ) -> anyhow::Result<Vec<ContainerEntry>> {
     match request(path, &ControlRequest::Containers { space }).await? {
         ControlResponse::Containers { containers } => Ok(containers),
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` how a container is pinned: the
+/// operator's pin and the one in `compose.rhai` (D8.7).
+pub async fn pin(
+    path: &Path,
+    container: ContainerPath,
+) -> anyhow::Result<(Option<Pin>, Option<Pin>)> {
+    match request(path, &ControlRequest::Pin { container }).await? {
+        ControlResponse::Pin { operator, compose } => Ok((operator, compose)),
         response => unexpected(response),
     }
 }
@@ -678,7 +722,7 @@ pub(crate) mod tests {
         fn object_version(&self, object: &ObjectKey) -> (u64, bool) {
             match object {
                 ObjectKey::Deployment(root) if root.as_str() == "my-app" => (3, true),
-                ObjectKey::Deployment(_) | ObjectKey::Key(_) => (0, false),
+                ObjectKey::Deployment(_) | ObjectKey::Key(_) | ObjectKey::Pin(_) => (0, false),
             }
         }
 
@@ -722,6 +766,13 @@ pub(crate) mod tests {
             _space: Option<&types::SpacePath>,
         ) -> anyhow::Result<Vec<types::ContainerEntry>> {
             Ok(Vec::new())
+        }
+
+        fn pin(
+            &self,
+            _container: &types::ContainerPath,
+        ) -> (Option<types::Pin>, Option<types::Pin>) {
+            (None, None)
         }
     }
 

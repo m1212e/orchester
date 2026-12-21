@@ -89,6 +89,7 @@ pub fn right_of(operation: &Operation) -> Option<&'static str> {
         Operation::Deploy { .. } | Operation::Undeploy { .. } | Operation::Redeploy { .. } => {
             Some("deploy")
         }
+        Operation::SetPin { .. } | Operation::ClearPin { .. } => Some("pin"),
         Operation::RegisterKey { .. } | Operation::RevokeKey { .. } => None,
     }
 }
@@ -109,6 +110,9 @@ pub fn touched_spaces(operation: &Operation) -> Vec<SpacePath> {
             spaces
         }
         Operation::Undeploy { root, .. } | Operation::Redeploy { root, .. } => vec![root.clone()],
+        Operation::SetPin { container, .. } | Operation::ClearPin { container, .. } => {
+            vec![container.space.clone()]
+        }
         Operation::RegisterKey { .. } | Operation::RevokeKey { .. } => vec![],
     }
 }
@@ -128,7 +132,9 @@ pub fn needs_host_access(operation: &Operation) -> bool {
         Operation::Undeploy { .. }
         | Operation::Redeploy { .. }
         | Operation::RegisterKey { .. }
-        | Operation::RevokeKey { .. } => false,
+        | Operation::RevokeKey { .. }
+        | Operation::SetPin { .. }
+        | Operation::ClearPin { .. } => false,
     }
 }
 

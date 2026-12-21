@@ -210,7 +210,8 @@ pub fn access(request: &ControlRequest) -> Access {
         | ControlRequest::RootSignedOperations
         | ControlRequest::RootSequence
         | ControlRequest::NodeStatus
-        | ControlRequest::Containers { .. } => Access::AnySession,
+        | ControlRequest::Containers { .. }
+        | ControlRequest::Pin { .. } => Access::AnySession,
         // The payload carries its own signature, checked as over SSH.
         ControlRequest::RemoveNode { .. }
         | ControlRequest::SubmitOperation { .. }

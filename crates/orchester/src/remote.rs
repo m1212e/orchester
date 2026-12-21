@@ -208,6 +208,11 @@ impl Remote {
         self.run(&format!("{} ps --local{ids}{space}", self.bin), None)
     }
 
+    /// Asks the remote node how a container is pinned, as text.
+    pub fn pin_show(&self, container: &types::ContainerPath) -> anyhow::Result<String> {
+        self.run(&format!("{} pin show --local {container}", self.bin), None)
+    }
+
     /// Joins the remote machine to the cluster through one of the given
     /// peers and returns the new node's id.
     pub fn join(&self, token: &str, peers: &[Peer]) -> anyhow::Result<NodeInfo> {

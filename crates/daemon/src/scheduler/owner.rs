@@ -4,7 +4,7 @@
 use iroh::PublicKey;
 use state::Snapshot;
 use std::collections::BTreeMap;
-use types::{ContainerPath, ContainerSpec, Liveness, Pin};
+use types::{Container, ContainerPath, ContainerSpec, Liveness, Pin};
 
 use super::score::{Candidate, choose};
 use crate::health::Capacity;
@@ -19,6 +19,12 @@ use crate::placement::{FENCING_STEP, Placement};
 /// gets a node chosen by `score::choose`; a placement on a `Suspect` member
 /// stays. Replicas above `replicas`, and those of containers no longer
 /// deployed, are unplaced. Each rewrite raises the fencing token.
+///
+/// A container pinned to a node (the operator's pin, else the one in
+/// `compose.rhai`, D8.7) only goes to the one member the pin names, by
+/// `names` or id prefix, and stays there while it is a member; a pin that
+/// names no member or several leaves its replicas unplaced.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan(
     snapshot: &Snapshot,
     placements: &[Placement],
@@ -27,6 +33,7 @@ pub(crate) fn plan(
     members: &[PublicKey],
     own_id: PublicKey,
     sees_majority: bool,
+    names: &BTreeMap<PublicKey, String>,
 ) -> Vec<Placement> {
     if !sees_majority {
         return Vec::new();
@@ -67,7 +74,31 @@ pub(crate) fn plan(
         }
         let existing = resolved.get(&path).cloned().unwrap_or_default();
         let replicas = container.spec.replicas;
-        let sticky = container.spec.pin == Some(Pin::Auto);
+        let pin = effective_pin(snapshot, container);
+        let sticky = pin.as_ref() == Some(&Pin::Auto);
+        let pinned_to = match pin.as_ref().map(|pin| resolve_pin(pin, members, names)) {
+            None => None,
+            Some(Ok(node)) => node,
+            // The pin names no member, or several: nothing runs anywhere.
+            Some(Err(_)) => {
+                for replica in 0..replicas {
+                    match existing.get(&replica) {
+                        Some(previous) if previous.node.is_none() => {}
+                        Some(previous) => written.push(unplace(previous)),
+                        None => written.push(Placement {
+                            container: path.clone(),
+                            replica,
+                            node: None,
+                            fencing: FENCING_STEP,
+                            sticky,
+                            written_by: *own_id.as_bytes(),
+                        }),
+                    }
+                }
+                unplace_extra(&existing, replicas, &unplace, &mut written);
+                continue;
+            }
+        };
 
         // The placements that stay where they are.
         let mut kept: BTreeMap<u32, PublicKey> = BTreeMap::new();
@@ -75,9 +106,15 @@ pub(crate) fn plan(
             let Some(node) = existing.get(&replica).and_then(|p| p.node_id()) else {
                 continue;
             };
-            let sticky_kept = existing[&replica].sticky;
-            let stays =
-                members.contains(&node) && (liveness(node) != Liveness::Dead || sticky_kept);
+            let stays = match pinned_to {
+                // Pinned: on its node while that is a member, whatever its
+                // liveness, since it cannot go anywhere else.
+                Some(pinned) => node == pinned && members.contains(&node),
+                None => {
+                    let sticky_kept = existing[&replica].sticky;
+                    members.contains(&node) && (liveness(node) != Liveness::Dead || sticky_kept)
+                }
+            };
             if stays {
                 kept.insert(replica, node);
             }
@@ -89,6 +126,7 @@ pub(crate) fn plan(
             let previous = existing.get(&replica).copied();
             let candidates: Vec<Candidate> = alive
                 .iter()
+                .filter(|node| pinned_to.is_none_or(|pinned| **node == pinned))
                 .map(|node| {
                     let free = capacity.get(node).copied().unwrap_or_default();
                     Candidate {
@@ -130,12 +168,7 @@ pub(crate) fn plan(
                 },
             }
         }
-        for (replica, placement) in existing.range(replicas..) {
-            debug_assert!(*replica >= replicas);
-            if placement.node.is_some() {
-                written.push(unplace(placement));
-            }
-        }
+        unplace_extra(&existing, replicas, &unplace, &mut written);
     }
 
     // Containers no longer deployed: their owner unplaces what is left,
@@ -152,6 +185,71 @@ pub(crate) fn plan(
         }
     }
     written
+}
+
+/// Unplaces the placed replicas at or above `replicas`.
+fn unplace_extra(
+    existing: &BTreeMap<u32, &Placement>,
+    replicas: u32,
+    unplace: &dyn Fn(&Placement) -> Placement,
+    written: &mut Vec<Placement>,
+) {
+    for (_, placement) in existing.range(replicas..) {
+        if placement.node.is_some() {
+            written.push(unplace(placement));
+        }
+    }
+}
+
+/// The pin that counts for a container: the operator's (`pin set`), else
+/// the one in `compose.rhai` (D8.7).
+pub(crate) fn effective_pin(snapshot: &Snapshot, container: &Container) -> Option<Pin> {
+    match snapshot.pins.get(&container.path()) {
+        Some(info) if info.pin.is_some() => info.pin.clone(),
+        _ => container.spec.pin.clone(),
+    }
+}
+
+/// The member a pin names: `Ok(None)` for `Pin::Auto`, which names none.
+/// `Pin::Node` matches by the names the members report, `Pin::NodeId` by
+/// a prefix of at least 8 hex characters of the id. The error says the pin
+/// matches no member or several.
+pub(crate) fn resolve_pin(
+    pin: &Pin,
+    members: &[PublicKey],
+    names: &BTreeMap<PublicKey, String>,
+) -> Result<Option<PublicKey>, String> {
+    let (label, matching): (&str, Vec<PublicKey>) = match pin {
+        Pin::Auto => return Ok(None),
+        Pin::Node(name) => (
+            name,
+            members
+                .iter()
+                .copied()
+                .filter(|member| names.get(member) == Some(name))
+                .collect(),
+        ),
+        Pin::NodeId(prefix) => (
+            prefix,
+            if state::is_id_prefix(prefix) {
+                members
+                    .iter()
+                    .copied()
+                    .filter(|member| member.to_string().starts_with(prefix.as_str()))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        ),
+    };
+    let mut matching = matching;
+    matching.sort();
+    matching.dedup();
+    match matching.as_slice() {
+        [node] => Ok(Some(*node)),
+        [] => Err(format!("pin {label} matches no node")),
+        _ => Err(format!("pin {label} matches several nodes")),
+    }
 }
 
 /// Whether `container` lies under a deployment root the snapshot holds,
@@ -216,7 +314,7 @@ pub(crate) fn rendezvous_hash(key: &[u8], node: &PublicKey) -> [u8; 32] {
 mod tests {
     use super::*;
     use state::{Deployment, OpHash};
-    use types::{Container, ContainerSpec};
+    use types::ContainerSpec;
 
     fn nodes(count: usize) -> Vec<PublicKey> {
         (0..count)
@@ -361,6 +459,7 @@ mod tests {
             &members,
             own,
             true,
+            &BTreeMap::new(),
         );
 
         assert_eq!(written.len(), 2);
@@ -391,6 +490,7 @@ mod tests {
             &members,
             other,
             true,
+            &BTreeMap::new(),
         );
 
         assert_eq!(written, Vec::new());
@@ -411,6 +511,7 @@ mod tests {
             &members,
             own,
             true,
+            &BTreeMap::new(),
         );
 
         assert_eq!(written.len(), 1, "{written:?}");
@@ -437,6 +538,7 @@ mod tests {
             &members,
             own,
             true,
+            &BTreeMap::new(),
         );
         written.sort_by_key(|p| p.replica);
 
@@ -463,6 +565,7 @@ mod tests {
             &members,
             own,
             false,
+            &BTreeMap::new(),
         );
 
         assert_eq!(written, Vec::new());
@@ -488,8 +591,146 @@ mod tests {
             &members,
             own,
             true,
+            &BTreeMap::new(),
         );
 
         assert_eq!(written, Vec::new());
+    }
+
+    /// The owner of `my-app/web` among three members named `node-0`,
+    /// `node-1` and `node-2`, and the snapshot with `web` pinned by `pin`.
+    fn pinned(
+        pin: Pin,
+    ) -> (
+        Vec<PublicKey>,
+        PublicKey,
+        BTreeMap<PublicKey, String>,
+        Snapshot,
+    ) {
+        let (members, own) = members();
+        let names = members
+            .iter()
+            .enumerate()
+            .map(|(i, member)| (*member, format!("node-{i}")))
+            .collect();
+        let mut snapshot = snapshot(1);
+        snapshot.pins.insert(
+            path("web"),
+            state::PinInfo {
+                version: OpHash([2; 32]),
+                seq: 1,
+                pin: Some(pin),
+            },
+        );
+        (members, own, names, snapshot)
+    }
+
+    #[test]
+    fn a_pinned_replica_goes_only_to_its_node() {
+        let (members, own, names, snapshot) = pinned(Pin::Node("node-1".to_owned()));
+        let elsewhere = placed(0, members[0], 3, own);
+
+        // However much more room the other nodes have.
+        let mut room = capacity(&members);
+        room.get_mut(&members[1]).unwrap().free_memory_mb = 1;
+        let fresh = plan(
+            &snapshot,
+            &[],
+            &all_alive,
+            &room,
+            &members,
+            own,
+            true,
+            &names,
+        );
+        assert_eq!(fresh.len(), 1, "{fresh:?}");
+        assert_eq!(fresh[0].node_id(), Some(members[1]));
+
+        let moved = plan(
+            &snapshot,
+            &[elsewhere],
+            &all_alive,
+            &capacity(&members),
+            &members,
+            own,
+            true,
+            &names,
+        );
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert_eq!(moved[0].node_id(), Some(members[1]));
+        assert_eq!(moved[0].fencing, 4);
+
+        let stays = plan(
+            &snapshot,
+            &[placed(0, members[1], 4, own)],
+            &all_alive,
+            &capacity(&members),
+            &members,
+            own,
+            true,
+            &names,
+        );
+        assert_eq!(stays, Vec::new());
+
+        // By id prefix, the operator's pin wins over compose.rhai's.
+        let mut by_id = snapshot.clone();
+        by_id.pins.get_mut(&path("web")).unwrap().pin =
+            Some(Pin::NodeId(members[2].to_string()[..8].to_owned()));
+        by_id.deployments.values_mut().next().unwrap().containers[0]
+            .spec
+            .pin = Some(Pin::Node("node-1".to_owned()));
+        let written = plan(
+            &by_id,
+            &[],
+            &all_alive,
+            &capacity(&members),
+            &members,
+            own,
+            true,
+            &names,
+        );
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert_eq!(written[0].node_id(), Some(members[2]));
+    }
+
+    #[test]
+    fn an_ambiguous_name_leaves_the_replica_unplaced() {
+        let (members, own, mut names, snapshot) = pinned(Pin::Node("node-1".to_owned()));
+        names.insert(members[2], "node-1".to_owned());
+
+        let fresh = plan(
+            &snapshot,
+            &[],
+            &all_alive,
+            &capacity(&members),
+            &members,
+            own,
+            true,
+            &names,
+        );
+        assert_eq!(fresh.len(), 1, "{fresh:?}");
+        assert_eq!((fresh[0].node, fresh[0].fencing), (None, 1));
+
+        let running = plan(
+            &snapshot,
+            &[placed(0, members[1], 2, own)],
+            &all_alive,
+            &capacity(&members),
+            &members,
+            own,
+            true,
+            &names,
+        );
+        assert_eq!(running.len(), 1, "{running:?}");
+        assert_eq!((running[0].node, running[0].fencing), (None, 3));
+
+        assert_eq!(
+            resolve_pin(&Pin::Node("node-1".to_owned()), &members, &names),
+            Err("pin node-1 matches several nodes".to_owned())
+        );
+        assert_eq!(
+            resolve_pin(&Pin::Node("node-9".to_owned()), &members, &names),
+            Err("pin node-9 matches no node".to_owned())
+        );
     }
 }

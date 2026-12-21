@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Container, SpacePath};
+use crate::{Container, ContainerPath, SpacePath};
 
 /// An object of cluster state, versioned by its own sequence number. Grows
 /// at the end (D8, D10, D12, D14).
@@ -11,6 +11,8 @@ pub enum ObjectKey {
     Deployment(SpacePath),
     /// A delegated key, by name (D4.2).
     Key(String),
+    /// A container's operator pin (D8.7).
+    Pin(ContainerPath),
 }
 
 /// What became of a submitted operation.
