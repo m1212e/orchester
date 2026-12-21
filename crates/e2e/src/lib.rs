@@ -204,6 +204,25 @@ impl Cluster {
         assert!(stopped.success, "{}", stopped.stderr);
     }
 
+    /// Starts the machine `nodeN` again after [`Cluster::stop`], and waits
+    /// (up to a minute) until its healthcheck passes and its daemon
+    /// answers. The node entrypoint starts the daemon on boot.
+    #[track_caller]
+    pub fn start_machine(&self, n: usize) {
+        let started = self.compose(&["start", &machine(n)], None);
+        assert!(started.success, "{}", started.stderr);
+        eventually_within(
+            Duration::from_secs(60),
+            &format!("node{n} is healthy and its daemon answers"),
+            || {
+                let health = self.compose(&["ps", "--format", "{{.Health}}", &machine(n)], None);
+                health.success
+                    && health.stdout.trim() == "healthy"
+                    && self.node(n, &["nodes", "--local"]).success
+            },
+        );
+    }
+
     /// The network namespaces on the machine `nodeN` (`ip netns list`),
     /// by name.
     #[track_caller]

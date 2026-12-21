@@ -260,3 +260,9 @@ Format:
 - Options: (a) keep the test as written (it fails with the sticky rule removed) and add the `ps` message as the task's new behaviour, with its own unit test; the message replaces the dead node's last message, the status stays as last reported; a node without a name is shown by id; (b) block the task as "passes before the change". I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q61 — D9.5 — What "lists it stopped" means, and the e2e nodes' containerd state
+- Context: D9.5 says the returning node's runtime "lists it stopped", but the reconciler (D8.5) stops and deletes a replica that moved away, so `helper check --list` lists nothing for it. The e2e nodes kept `/var/lib/containerd` on a tmpfs, so a machine that stops and starts again has lost its containers and the returning node has nothing to stop.
+- Options: (a) assert that the runtime lists no running replica (absent or stopped), and make `/var/lib/containerd` an anonymous volume on the e2e nodes so the old container survives the stop; (b) keep the tmpfs and the literal check, which can never pass. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

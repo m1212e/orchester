@@ -554,3 +554,11 @@ delete earlier entries. Format:
 - Verified: `scripts/done-when D9.4` (with `just check`).
 - Ruling (docs/questions.md Q60): the named test is kept as written although it passes before the change — D8.4 already implemented the sticky wait, and weakening or changing the test is not allowed — `done_when` cannot show it red.
 - Ruling (docs/questions.md Q60): the `ps` message replaces the stale report's message while the node is `Dead`; the status stays the last one the node reported — the spec says only that the reason is reported in `ps` — `ps` may show `running` next to `waiting for node …`.
+
+## 2026-12-21 20:44 UTC — D9.5 — done
+- e2e: `Cluster::start_machine(n)` (`docker compose start`, then up to 60 s until the healthcheck is `healthy` and `nodes --local` answers). New `crates/e2e/tests/healing.rs` with `a_container_moves_when_its_node_stops` and `a_returning_node_stops_its_moved_container`.
+- `compose.yaml`: a node's `/var/lib/containerd` is an anonymous volume instead of a tmpfs, so a stopped and started machine keeps its containers as a disk does across a reboot; with the tmpfs the returning node had nothing left to stop and the second test proved nothing.
+- No daemon change was needed (as the spec expects). Both tests passed on their first run, so `--red --e2e` could only show them failing to compile before `start_machine`. The returning node's log shows `stopping a replica id=my-app/web/0` about a second after its daemon starts; the replica moved about 21 s after its node stopped.
+- Verified: `just check`, e2e `healing.rs` (2 passed), `runtime.rs` and `scheduler.rs` (8 passed) with the volume.
+- Ruling (docs/questions.md Q61): "the returning node's runtime lists it stopped" is checked as "lists no running replica of it" — the reconciler (D8.5) stops and then deletes a replica that moved away, so it is not listed at all — a regression that only stops without deleting would pass too.
+- Ruling (docs/questions.md Q61): `/var/lib/containerd` becomes a volume for every e2e node — the spec's returning node must find its old container — each e2e cluster keeps its pulled images on the Docker host's disk until `down --volumes`.

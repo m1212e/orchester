@@ -35,11 +35,13 @@ x-node: &node
     CONTAINERD: "1"
   tmpfs:
     - /run
-    # overlayfs cannot stack on the container's own overlay file system.
-    - /var/lib/containerd
   volumes:
     - target:/target
     - keys:/keys:ro
+    # overlayfs cannot stack on the container's own overlay file system. A
+    # volume, unlike a tmpfs, keeps the containers across a stop and start
+    # of the machine, as a disk does across a reboot (D9.5).
+    - /var/lib/containerd
   depends_on:
     registry-seed:
       condition: service_completed_successfully
