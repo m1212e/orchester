@@ -57,6 +57,11 @@ pub enum OpCommand {
         #[arg(long, required = true, help = "Ask the daemon on this machine")]
         local: bool,
     },
+    /// print the members' version reports, encoded (D12.4).
+    UpgradeStatus {
+        #[arg(long, required = true, help = "Ask the daemon on this machine")]
+        local: bool,
+    },
 }
 
 pub async fn handle(command: &OpCommand, config: &AppConfig) -> anyhow::Result<()> {
@@ -96,6 +101,9 @@ pub async fn handle(command: &OpCommand, config: &AppConfig) -> anyhow::Result<(
         OpCommand::Upgrade { .. } => {
             println!("{}", encode_upgrade(&control::upgrade(&socket).await?));
         }
+        OpCommand::UpgradeStatus { .. } => {
+            println!("{}", encode_hex(&control::upgrade_status(&socket).await?));
+        }
     }
     Ok(())
 }
@@ -103,16 +111,30 @@ pub async fn handle(command: &OpCommand, config: &AppConfig) -> anyhow::Result<(
 /// The published upgrade as `op upgrade --local` prints it: its postcard
 /// bytes in hex.
 pub(crate) fn encode_upgrade(upgrade: &Option<types::UpgradeEntry>) -> String {
-    postcard::to_stdvec(upgrade)
-        .expect("an upgrade encodes")
+    encode_hex(upgrade)
+}
+
+pub(crate) fn decode_upgrade(text: &str) -> anyhow::Result<Option<types::UpgradeEntry>> {
+    decode_hex(text, "upgrade")
+}
+
+/// `value`'s postcard bytes in hex, as the hidden `op … --local` commands
+/// print them for SSH.
+pub(crate) fn encode_hex<T: serde::Serialize>(value: &T) -> String {
+    postcard::to_stdvec(value)
+        .expect("a control response encodes")
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
 
-pub(crate) fn decode_upgrade(text: &str) -> anyhow::Result<Option<types::UpgradeEntry>> {
+/// The inverse of [`encode_hex`]; `what` names the value in the error.
+pub(crate) fn decode_hex<T: serde::de::DeserializeOwned>(
+    text: &str,
+    what: &str,
+) -> anyhow::Result<T> {
     let text = text.trim();
-    let bad = || anyhow::anyhow!("Not an encoded upgrade: `{text}`");
+    let bad = || anyhow::anyhow!("Not an encoded {what}: `{text}`");
     if !text.len().is_multiple_of(2) || !text.is_ascii() {
         return Err(bad());
     }

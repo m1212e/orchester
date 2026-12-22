@@ -98,6 +98,10 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     fn add_blob(&self, path: &str) -> impl Future<Output = anyhow::Result<([u8; 32], u64)>> + Send;
     /// The upgrade the cluster state publishes (D12.2).
     fn upgrade(&self) -> Option<types::UpgradeEntry>;
+    /// Each member's version report, by node id (D12.4).
+    fn upgrade_status(
+        &self,
+    ) -> impl Future<Output = anyhow::Result<Vec<types::VersionEntry>>> + Send;
 }
 
 impl Cluster for Node {
@@ -107,6 +111,10 @@ impl Cluster for Node {
 
     fn upgrade(&self) -> Option<types::UpgradeEntry> {
         crate::upgrade::entry(&self.state.snapshot())
+    }
+
+    async fn upgrade_status(&self) -> anyhow::Result<Vec<types::VersionEntry>> {
+        crate::upgrade::status(&self.registry).await
     }
 
     fn secrets_key(&self) -> (u32, Option<String>) {
@@ -613,6 +621,12 @@ pub(crate) async fn respond(
         ControlRequest::Upgrade => ControlResponse::Upgrade {
             upgrade: cluster.upgrade(),
         },
+        ControlRequest::UpgradeStatus => match cluster.upgrade_status().await {
+            Ok(nodes) => ControlResponse::UpgradeStatus { nodes },
+            Err(e) => ControlResponse::Error {
+                message: format!("{e:#}"),
+            },
+        },
     }
 }
 
@@ -797,6 +811,15 @@ pub async fn add_blob(path: &Path, file: &Path) -> anyhow::Result<([u8; 32], u64
     };
     match request(path, &add).await? {
         ControlResponse::BlobAdded { hash, size } => Ok((hash, size)),
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` for each member's version report
+/// (D12.4).
+pub async fn upgrade_status(path: &Path) -> anyhow::Result<Vec<types::VersionEntry>> {
+    match request(path, &ControlRequest::UpgradeStatus).await? {
+        ControlResponse::UpgradeStatus { nodes } => Ok(nodes),
         response => unexpected(response),
     }
 }
@@ -1103,6 +1126,10 @@ pub(crate) mod tests {
 
         fn upgrade(&self) -> Option<types::UpgradeEntry> {
             None
+        }
+
+        async fn upgrade_status(&self) -> anyhow::Result<Vec<types::VersionEntry>> {
+            Ok(Vec::new())
         }
     }
 

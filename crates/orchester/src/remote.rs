@@ -263,6 +263,12 @@ impl Remote {
         op::decode_upgrade(&self.run(&format!("{} op upgrade --local", self.bin), None)?)
     }
 
+    /// Asks the remote node for the members' version reports (D12.4).
+    pub fn upgrade_status(&self) -> anyhow::Result<Vec<types::VersionEntry>> {
+        let text = self.run(&format!("{} op upgrade-status --local", self.bin), None)?;
+        op::decode_hex(&text, "version list")
+    }
+
     /// Asks the remote node for the secrets in `scope`, as text.
     pub fn secrets_list(&self, scope: Option<&types::SpacePath>) -> anyhow::Result<String> {
         let scope = scope.map_or_else(String::new, |scope| format!(" {scope}"));

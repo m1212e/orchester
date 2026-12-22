@@ -101,6 +101,8 @@ pub enum ControlRequest {
     AddBlob { path: String },
     /// Asks for the upgrade the cluster state publishes (D12.2).
     Upgrade,
+    /// Asks for each member's version report (D12.4).
+    UpgradeStatus,
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -189,6 +191,40 @@ pub enum ControlResponse {
     Upgrade {
         upgrade: Option<UpgradeEntry>,
     },
+    /// Each member's version report (D12.4).
+    UpgradeStatus {
+        nodes: Vec<VersionEntry>,
+    },
+}
+
+/// Where a node stands in an upgrade (D12.3). Grows at the end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpgradeState {
+    Running,
+    Downloading,
+    Restarting,
+    Failed { reason: String },
+}
+
+impl std::fmt::Display for UpgradeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Running => f.write_str("running"),
+            Self::Downloading => f.write_str("downloading"),
+            Self::Restarting => f.write_str("restarting"),
+            Self::Failed { reason } => write!(f, "failed: {reason}"),
+        }
+    }
+}
+
+/// A member's version report, as `cluster upgrade --status` shows it
+/// (D12.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionEntry {
+    pub node_id: [u8; 32],
+    pub version: String,
+    pub target: String,
+    pub state: UpgradeState,
 }
 
 /// The upgrade the cluster state publishes, as `cluster upgrade --status`

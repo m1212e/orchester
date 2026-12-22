@@ -302,6 +302,20 @@ enum Commands {
         #[command(subcommand)]
         command: blob::BlobCommand,
     },
+    /// check that this binary runs here: print its version and target,
+    /// read the config and reach the running daemon (D12.4).
+    #[command(hide = true)]
+    SelfCheck,
+}
+
+/// `orchester self-check` (D12.4): opens nothing exclusive (the daemon
+/// holds the database); the config was read before.
+async fn self_check(config: &orchester_config::AppConfig) -> anyhow::Result<()> {
+    println!("orchester {} {}", ::daemon::VERSION, ::daemon::TARGET);
+    ::daemon::control::node_info(&config.control_socket_path())
+        .await
+        .map_err(|e| anyhow::anyhow!("Cannot reach the running daemon: {e:#}"))?;
+    Ok(())
 }
 
 /// For commands that parse their arguments but do nothing yet.
@@ -360,6 +374,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Helper { helper_args } => helper::handle(helper_args).await?,
         Commands::Op { command } => op::handle(command, &config).await?,
         Commands::Blob { command } => blob::handle(command, &config).await?,
+        Commands::SelfCheck => self_check(&config).await?,
     }
 
     Ok(())

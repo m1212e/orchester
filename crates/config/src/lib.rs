@@ -148,6 +148,12 @@ impl AppConfig {
         Path::new(&self.data_dir).join("incoming")
     }
 
+    /// The marker a node writes before it restarts into a new binary
+    /// (D12.4).
+    pub fn upgrade_attempt_path(&self) -> PathBuf {
+        Path::new(&self.data_dir).join("upgrade-attempt")
+    }
+
     /// The socket the daemon listens on for CLI commands run on the same
     /// machine.
     pub fn control_socket_path(&self) -> PathBuf {

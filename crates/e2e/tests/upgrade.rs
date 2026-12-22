@@ -72,3 +72,117 @@ fn upgrade_publishes_the_binary() {
         assert!(left.stdout.trim().is_empty(), "node{n}: {}", left.stdout);
     }
 }
+
+/// The rows of the `NODE  VERSION  STATE` table of `cluster upgrade
+/// --status`: (node id, version, state).
+fn version_rows(status: &str) -> Vec<(String, String, String)> {
+    status
+        .lines()
+        .skip_while(|line| !line.starts_with("NODE  VERSION  STATE"))
+        .skip(1)
+        .filter_map(|line| {
+            let mut columns = line.splitn(3, "  ");
+            Some((
+                columns.next()?.to_owned(),
+                columns.next()?.to_owned(),
+                columns.next()?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn an_upgrade_rolls_through_all_nodes() {
+    let cluster = Cluster::start("upgrade-roll", 3);
+    let ids = [cluster.init(), cluster.join(2), cluster.join(3)];
+
+    publish(&cluster, BINARY_99);
+
+    // Polled by hand, so a timeout shows the last status.
+    let all_upgraded = |status: &str| {
+        let rows = version_rows(status);
+        ids.iter().all(|id| {
+            rows.iter().any(|(node, version, state)| {
+                node == id && version == "99.0.0" && state == "running"
+            })
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    let last = loop {
+        let status = cluster.admin(&["cluster", "upgrade", "--status"]);
+        let shown = format!("{}{}", status.stdout, status.stderr);
+        if status.success && all_upgraded(&status.stdout) {
+            break shown;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not every node runs 99.0.0 after 5 minutes:\n{shown}"
+        );
+        std::thread::sleep(Duration::from_secs(2));
+    };
+    assert!(last.contains("Target version 99.0.0"), "{last}");
+    // Each machine runs the new binary itself.
+    for n in 1..=3 {
+        let version = cluster.node(n, &["self-check"]);
+        assert!(
+            version.stdout.contains("99.0.0"),
+            "node{n}: {}",
+            version.stdout
+        );
+    }
+    eventually_within(Duration::from_secs(60), "nodes lists all three", || {
+        let listed = cluster.admin(&["nodes"]);
+        listed.success && ids.iter().all(|id| listed.stdout.contains(id.as_str()))
+    });
+}
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn a_binary_that_fails_its_self_check_is_not_installed() {
+    let cluster = Cluster::start("upgrade-broken", 3);
+    let ids = [cluster.init(), cluster.join(2), cluster.join(3)];
+    // Not a program, but published with its own hash.
+    cluster
+        .exec(
+            "admin",
+            &["sh", "-c", "head -c 65536 /dev/urandom >/tmp/broken"],
+            None,
+        )
+        .expect_success();
+
+    publish(&cluster, "/tmp/broken");
+
+    let mut rows = Vec::new();
+    eventually_within(Duration::from_secs(120), "a node reports Failed", || {
+        let status = cluster.admin(&["cluster", "upgrade", "--status"]);
+        rows = version_rows(&status.stdout);
+        status.success && rows.iter().any(|(_, _, state)| state.starts_with("failed"))
+    });
+    // It blocks the rest: nobody runs or downloads 99.0.0, for a while.
+    std::thread::sleep(Duration::from_secs(15));
+    let status = cluster
+        .admin(&["cluster", "upgrade", "--status"])
+        .expect_success();
+    let rows = version_rows(&status);
+    let failed: Vec<_> = rows
+        .iter()
+        .filter(|(_, _, state)| state.starts_with("failed"))
+        .collect();
+    assert_eq!(failed.len(), 1, "{status}");
+    for id in &ids {
+        let (_, version, state) = rows
+            .iter()
+            .find(|(node, _, _)| node == id)
+            .unwrap_or_else(|| panic!("{id} reports no version: {status}"));
+        assert_ne!(version, "99.0.0", "{status}");
+        assert!(
+            state == "running" || state.starts_with("failed"),
+            "{id}: {state}\n{status}"
+        );
+    }
+    // Every machine still runs its old binary.
+    for n in 1..=3 {
+        cluster.node(n, &["self-check"]).expect_success();
+    }
+}

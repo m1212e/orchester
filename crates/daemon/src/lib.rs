@@ -94,10 +94,17 @@ pub fn endpoint_builder(config: &AppConfig) -> Builder {
 /// Runs the daemon until it is interrupted or the node is removed from the
 /// cluster.
 pub async fn run(db: &Db, config: &AppConfig) -> anyhow::Result<()> {
-    run_until(db, config, async {
+    let result = run_until(db, config, async {
         let _ = tokio::signal::ctrl_c().await;
     })
-    .await
+    .await;
+    if let Err(e) = &result
+        && upgrade::after_failed_start(&config.upgrade_attempt_path(), e)
+    {
+        // The old binary is back in place; the service manager starts it.
+        std::process::exit(upgrade::RESTART_STATUS);
+    }
+    result
 }
 
 /// Runs the daemon until `shutdown` completes or the node is removed from
@@ -200,6 +207,13 @@ async fn run_until_on(
         anyhow::bail!("{REMOVED}");
     }
     gate.set_members(node_registry.clone());
+    // The members' addresses as this node last synced them, before gossip
+    // and the documents dial the members by id: a restarted node (an
+    // upgrade, D12.3) otherwise finds no address for them and does not
+    // dial again.
+    if let Err(e) = peers::refresh(&lookup, &node_registry, own_id).await {
+        tracing::warn!(error = %e, "could not read the members' addresses");
+    }
     tokio::spawn(relay::keep_map(
         endpoint.clone(),
         node_registry.clone(),
@@ -252,6 +266,7 @@ async fn run_until_on(
         zone: Arc::default(),
         blobs: (*blobs).clone(),
         incoming: config.incoming_path(),
+        upgrade_attempt: config.upgrade_attempt_path(),
         endpoint: endpoint.clone(),
     };
     tokio::spawn(dns::run(node.clone()));

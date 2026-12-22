@@ -55,14 +55,7 @@ pub(crate) fn entry(snapshot: &state::Snapshot) -> Option<types::UpgradeEntry> {
     })
 }
 
-/// Where a node stands in an upgrade (D12.3). Grows at the end.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum UpgradeState {
-    Running,
-    Downloading,
-    Restarting,
-    Failed { reason: String },
-}
+pub(crate) use types::UpgradeState;
 
 /// A node's report under `version/<id>` (D12.3, Q10): the version and
 /// target it runs, and where it stands in an upgrade.
@@ -282,6 +275,125 @@ fn previous_version(paths: &BinaryPaths) -> Option<String> {
     Some(text.trim().to_owned())
 }
 
+/// Each member's version report, for `cluster upgrade --status` (D12.4).
+pub(crate) async fn status(
+    registry: &crate::node_registry::NodeRegistry,
+) -> anyhow::Result<Vec<types::VersionEntry>> {
+    Ok(registry
+        .version_reports()
+        .await?
+        .into_values()
+        .map(|report| types::VersionEntry {
+            node_id: report.node_id,
+            version: report.version,
+            target: report.target,
+            state: report.state,
+        })
+        .collect())
+}
+
+/// How long a new binary has to start, sync and report `Running` (D12.4).
+pub(crate) const START_WITHIN_SECS: u64 = 60;
+
+/// The marker `<data dir>/upgrade-attempt` (D12.4): the version a node
+/// restarted into and when, and, once that start failed, why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Attempt {
+    pub(crate) version: String,
+    /// Unix seconds.
+    pub(crate) started: u64,
+    pub(crate) failed: Option<String>,
+}
+
+impl Attempt {
+    pub(crate) fn read(path: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut lines = text.lines();
+        let version = lines.next()?.trim().to_owned();
+        let started = lines.next()?.trim().parse().ok()?;
+        let failed = lines.next().map(|reason| reason.to_owned());
+        Some(Self {
+            version,
+            started,
+            failed,
+        })
+    }
+
+    pub(crate) fn write(&self, path: &Path) -> std::io::Result<()> {
+        let mut text = format!("{}\n{}\n", self.version, self.started);
+        if let Some(reason) = &self.failed {
+            // One line, so the marker stays three lines.
+            text.push_str(&reason.replace('\n', " "));
+            text.push('\n');
+        }
+        std::fs::write(path, text)
+    }
+}
+
+/// Unix seconds now.
+pub(crate) fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// After the daemon failed to start (D12.4): if `marker` says this start
+/// is an upgrade to `own_version` that began less than 60 s before `now`,
+/// and `orchester.prev` is another version, puts `orchester.prev` back and
+/// records `reason` in the marker. Returns whether it did.
+pub(crate) fn restore_after_failed_start(
+    paths: &BinaryPaths,
+    marker: &Path,
+    own_version: &str,
+    reason: &str,
+    now: u64,
+) -> bool {
+    let Some(attempt) = Attempt::read(marker) else {
+        return false;
+    };
+    if attempt.version != own_version
+        || attempt.failed.is_some()
+        || now >= attempt.started.saturating_add(START_WITHIN_SECS)
+    {
+        return false;
+    }
+    match previous_version(paths) {
+        Some(previous) if previous != own_version => {}
+        _ => return false,
+    }
+    if let Err(e) = restore_previous(paths) {
+        tracing::error!(error = %e, "could not put orchester.prev back");
+        return false;
+    }
+    let failed = Attempt {
+        failed: Some(reason.to_owned()),
+        ..attempt
+    };
+    if let Err(e) = failed.write(marker) {
+        tracing::warn!(error = %e, "could not record the failed start");
+    }
+    true
+}
+
+/// [`restore_after_failed_start`] for the running binary, with the
+/// daemon's start error (D12.4).
+pub(crate) fn after_failed_start(marker: &Path, error: &anyhow::Error) -> bool {
+    let Ok(current) = std::env::current_exe() else {
+        return false;
+    };
+    let restored = restore_after_failed_start(
+        &BinaryPaths::of(current),
+        marker,
+        crate::VERSION,
+        &format!("{error:#}"),
+        now_secs(),
+    );
+    if restored {
+        tracing::error!(error = %format!("{error:#}"), version = crate::VERSION, "the new binary failed to start; going back to orchester.prev");
+    }
+    restored
+}
+
 /// How often the node looks at the upgrade without a change.
 const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a node may take to download a binary.
@@ -297,6 +409,14 @@ struct Upgrader {
     paths: BinaryPaths,
     /// What this node last reported.
     state: UpgradeState,
+    /// `<data dir>/upgrade-attempt` (D12.4).
+    marker: std::path::PathBuf,
+    /// This start is an upgrade not yet confirmed: the marker goes once the
+    /// node has synced with a member.
+    confirming: bool,
+    /// The version whose start failed here: not tried again until another
+    /// upgrade is published.
+    failed_version: Option<String>,
     /// The upgrade this node tried, or refused, last: it does not try again
     /// until another one is published.
     tried: Option<state::OpHash>,
@@ -321,14 +441,18 @@ pub(crate) async fn run(node: crate::node::Node) {
             return;
         }
     };
+    let marker = node.upgrade_attempt.clone();
     let mut upgrader = Upgrader {
         node,
         own,
         paths,
         state: UpgradeState::Running,
+        marker,
+        confirming: false,
+        failed_version: None,
         tried: None,
     };
-    upgrader.report(UpgradeState::Running).await;
+    upgrader.start().await;
     let mut snapshots = upgrader.node.state.subscribe();
     let mut events = match upgrader.node.registry.version_events().await {
         Ok(events) => events.boxed(),
@@ -341,7 +465,10 @@ pub(crate) async fn run(node: crate::node::Node) {
     loop {
         tokio::select! {
             changed = snapshots.changed() => if changed.is_err() { return },
-            _ = events.next() => {}
+            event = events.next() => if event.is_none() {
+                // The registry stopped: the daemon is shutting down.
+                return;
+            },
             _ = tick.tick() => {}
         }
         if let Err(e) = upgrader.round().await {
@@ -351,6 +478,58 @@ pub(crate) async fn run(node: crate::node::Node) {
 }
 
 impl Upgrader {
+    /// The first report, after looking at the marker of an upgrade.
+    async fn start(&mut self) {
+        match Attempt::read(&self.marker) {
+            Some(attempt) if attempt.version != crate::VERSION && attempt.failed.is_some() => {
+                // The new binary failed to start and put this one back.
+                let reason = format!(
+                    "{} failed to start: {}",
+                    attempt.version,
+                    attempt.failed.unwrap_or_default()
+                );
+                tracing::warn!(%reason, "the upgrade failed");
+                self.failed_version = Some(attempt.version);
+                self.report(UpgradeState::Failed { reason }).await;
+            }
+            Some(attempt) if attempt.version == crate::VERSION && attempt.failed.is_none() => {
+                self.confirming = true;
+                self.report(UpgradeState::Running).await;
+                self.confirm().await;
+            }
+            Some(_) => {
+                let _ = std::fs::remove_file(&self.marker);
+                self.report(UpgradeState::Running).await;
+            }
+            None => self.report(UpgradeState::Running).await,
+        }
+    }
+
+    /// Ends the upgrade attempt once this node has reported `Running` and
+    /// synced with a member (it sees another member's report), or is the
+    /// only member.
+    async fn confirm(&mut self) {
+        if !self.confirming || self.state != UpgradeState::Running {
+            return;
+        }
+        let synced = async {
+            let members = crate::health::member_ids(&self.node.registry).await?;
+            let reports = self.node.registry.version_reports().await?;
+            anyhow::Ok(
+                members.iter().all(|member| *member == self.own)
+                    || reports.keys().any(|reporter| *reporter != self.own),
+            )
+        };
+        if let Ok(true) = synced.await {
+            tracing::info!(
+                version = crate::VERSION,
+                "the upgrade to this version started"
+            );
+            let _ = std::fs::remove_file(&self.marker);
+            self.confirming = false;
+        }
+    }
+
     async fn report(&mut self, state: UpgradeState) {
         let report = VersionReport {
             node_id: *self.own.as_bytes(),
@@ -365,10 +544,21 @@ impl Upgrader {
     }
 
     async fn round(&mut self) -> anyhow::Result<()> {
+        self.confirm().await;
         let snapshot = self.node.state.snapshot();
         let Some(upgrade) = snapshot.upgrade.as_ref() else {
             return Ok(());
         };
+        if self
+            .failed_version
+            .as_ref()
+            .is_some_and(|failed| *failed != upgrade.version)
+        {
+            // Another upgrade (or a rollback) is published: the failed one
+            // is over.
+            self.failed_version = None;
+            let _ = std::fs::remove_file(&self.marker);
+        }
         let previous = previous_version(&self.paths);
         match decide(upgrade, crate::VERSION, crate::TARGET, previous.as_deref()) {
             Decision::Nothing => self.when_done(upgrade).await,
@@ -381,12 +571,15 @@ impl Upgrader {
                 Ok(())
             }
             decision => {
-                if self.tried == Some(upgrade.op) || !self.my_turn(upgrade).await? {
+                if self.tried == Some(upgrade.op)
+                    || self.failed_version.is_some()
+                    || !self.my_turn(upgrade).await?
+                {
                     return Ok(());
                 }
                 self.tried = Some(upgrade.op);
                 let done = match decision {
-                    Decision::Install(binary) => self.install(&binary).await,
+                    Decision::Install(binary) => self.install_marked(upgrade, &binary).await,
                     _ => restore_previous(&self.paths)
                         .map_err(|e| format!("could not restore orchester.prev: {e}")),
                 };
@@ -425,6 +618,27 @@ impl Upgrader {
         Ok(turn && self.node.sees_majority().await?)
     }
 
+    /// [`Self::install`], with the marker that gives the new binary 60 s
+    /// to start (D12.4) written first, and removed again if it fails.
+    async fn install_marked(
+        &mut self,
+        upgrade: &state::UpgradeInfo,
+        binary: &types::UpgradeBinary,
+    ) -> Result<(), String> {
+        Attempt {
+            version: upgrade.version.clone(),
+            started: now_secs(),
+            failed: None,
+        }
+        .write(&self.marker)
+        .map_err(|e| format!("could not write the upgrade marker: {e}"))?;
+        let installed = self.install(binary).await;
+        if installed.is_err() {
+            let _ = std::fs::remove_file(&self.marker);
+        }
+        installed
+    }
+
     /// Downloads the binary from the members and installs it.
     async fn install(&mut self, binary: &types::UpgradeBinary) -> Result<(), String> {
         self.report(UpgradeState::Downloading).await;
@@ -456,6 +670,16 @@ impl Upgrader {
     /// Reports `Restarting` and exits, so the new binary starts.
     async fn restart(&mut self, version: &str) {
         tracing::info!(%version, "restarting into the new binary");
+        // The 60 s start from now, not from the download's start.
+        if let Some(attempt) = Attempt::read(&self.marker).filter(|a| a.version == version) {
+            let restarted = Attempt {
+                started: now_secs(),
+                ..attempt
+            };
+            if let Err(e) = restarted.write(&self.marker) {
+                tracing::warn!(error = %e, "could not update the upgrade marker");
+            }
+        }
         self.report(UpgradeState::Restarting).await;
         std::process::exit(RESTART_STATUS);
     }
@@ -637,5 +861,62 @@ mod tests {
         assert!(!paths.new.exists());
         assert!(!paths.previous.exists());
         assert!(!paths.previous_version.exists());
+    }
+
+    #[test]
+    fn a_failed_start_restores_the_previous_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = BinaryPaths::of(dir.path().join("orchester"));
+        let marker = dir.path().join("upgrade-attempt");
+        let setup = |started: u64, previous: &str| {
+            std::fs::write(&paths.current, "new").unwrap();
+            std::fs::write(&paths.previous, "old").unwrap();
+            std::fs::write(&paths.previous_version, previous).unwrap();
+            Attempt {
+                version: "2.0.0".to_owned(),
+                started,
+                failed: None,
+            }
+            .write(&marker)
+            .unwrap();
+        };
+        let now = 1_000_000;
+
+        // Within 60 s of the restart: the old binary comes back.
+        setup(now - 5, "1.0.0");
+        assert!(restore_after_failed_start(
+            &paths, &marker, "2.0.0", "no sync", now
+        ));
+        assert_eq!(std::fs::read_to_string(&paths.current).unwrap(), "old");
+        assert!(!paths.previous.exists());
+        assert!(!paths.previous_version.exists());
+        let attempt = Attempt::read(&marker).unwrap();
+        assert_eq!(attempt.version, "2.0.0");
+        assert_eq!(attempt.failed.as_deref(), Some("no sync"));
+
+        // Too late: a failure after 60 s is not the upgrade's.
+        setup(now - 61, "1.0.0");
+        assert!(!restore_after_failed_start(
+            &paths, &marker, "2.0.0", "x", now
+        ));
+        assert_eq!(std::fs::read_to_string(&paths.current).unwrap(), "new");
+
+        // `orchester.prev` is the same version: nothing to go back to.
+        setup(now - 5, "2.0.0");
+        assert!(!restore_after_failed_start(
+            &paths, &marker, "2.0.0", "x", now
+        ));
+        assert_eq!(std::fs::read_to_string(&paths.current).unwrap(), "new");
+
+        // No marker, or one for another version: not an upgrade.
+        setup(now - 5, "1.0.0");
+        assert!(!restore_after_failed_start(
+            &paths, &marker, "3.0.0", "x", now
+        ));
+        std::fs::remove_file(&marker).unwrap();
+        assert!(!restore_after_failed_start(
+            &paths, &marker, "2.0.0", "x", now
+        ));
+        assert_eq!(std::fs::read_to_string(&paths.current).unwrap(), "new");
     }
 }

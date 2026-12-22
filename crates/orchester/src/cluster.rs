@@ -7,7 +7,7 @@ use clap::{Args, Subcommand};
 use orchester_config::AppConfig;
 use state::Operation;
 use std::io::Read;
-use types::{ObjectKey, UpgradeBinary, UpgradeEntry};
+use types::{ObjectKey, UpgradeBinary, UpgradeEntry, VersionEntry};
 
 use crate::iroh_client;
 use crate::known_nodes;
@@ -158,24 +158,55 @@ fn hash_file(path: &std::path::Path) -> anyhow::Result<([u8; 32], u64)> {
 
 /// The published upgrade, as a node reports it.
 async fn published(args: &UpgradeArgs, config: &AppConfig) -> anyhow::Result<Option<UpgradeEntry>> {
+    Ok(ask(args, config, false).await?.0)
+}
+
+/// The published upgrade and, with `reports`, the members' version
+/// reports, from one node.
+async fn ask(
+    args: &UpgradeArgs,
+    config: &AppConfig,
+    reports: bool,
+) -> anyhow::Result<(Option<UpgradeEntry>, Vec<VersionEntry>)> {
     if args.target.local {
-        return ControlSocket(config.control_socket_path()).upgrade().await;
+        let socket = ControlSocket(config.control_socket_path());
+        let upgrade = socket.upgrade().await?;
+        let nodes = match reports {
+            true => socket.upgrade_status().await?,
+            false => Vec::new(),
+        };
+        return Ok((upgrade, nodes));
     }
     let (_, known) = known_nodes::load_in_use(config)?;
     if args.target.iroh {
         let signer = args.root_key.resolve(config)?;
         let client = iroh_client::connect_any(config, &known, None, &signer).await?;
-        let upgrade = client.upgrade().await;
+        let asked = async {
+            let upgrade = client.upgrade().await?;
+            let nodes = match reports {
+                true => client.upgrade_status().await?,
+                false => Vec::new(),
+            };
+            anyhow::Ok((upgrade, nodes))
+        }
+        .await;
         client.close().await;
-        return upgrade;
+        return asked;
     }
     on_any_node(&args.target, &known, None, |remote: &Remote| {
-        remote.upgrade()
+        let upgrade = remote.upgrade()?;
+        let nodes = match reports {
+            true => remote.upgrade_status()?,
+            false => Vec::new(),
+        };
+        Ok((upgrade, nodes))
     })
 }
 
 async fn status(args: &UpgradeArgs, config: &AppConfig) -> anyhow::Result<()> {
-    print!("{}", render_status(published(args, config).await?.as_ref()));
+    let (upgrade, nodes) = ask(args, config, true).await?;
+    print!("{}", render_status(upgrade.as_ref()));
+    print!("{}", render_nodes(&nodes));
     Ok(())
 }
 
@@ -190,6 +221,18 @@ pub(crate) fn render_status(upgrade: Option<&UpgradeEntry>) -> String {
             if upgrade.rollback { ", a rollback" } else { "" }
         ),
     }
+}
+
+/// The table of the members' version reports (D12.4): `NODE  VERSION
+/// STATE`, the full node id in the first column.
+pub(crate) fn render_nodes(nodes: &[VersionEntry]) -> String {
+    let mut table = "NODE  VERSION  STATE\n".to_owned();
+    for node in nodes {
+        let id = iroh::PublicKey::from_bytes(&node.node_id)
+            .map_or_else(|_| "?".to_owned(), |id| id.to_string());
+        table.push_str(&format!("{id}  {}  {}\n", node.version, node.state));
+    }
+    table
 }
 
 /// The rollback from `current`: to the newest earlier upgrade older than
@@ -334,6 +377,33 @@ mod tests {
         let (version, binaries) = rollback_target(&entry("99.0.0", &[]), "0.1.0").unwrap();
         assert_eq!((version.as_str(), binaries.len()), ("0.1.0", 0));
         assert!(rollback_target(&entry("1.0.0", &[]), "1.0.0").is_err());
+    }
+
+    #[test]
+    fn the_status_table_lists_each_node() {
+        let id = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let nodes = [
+            VersionEntry {
+                node_id: *id.as_bytes(),
+                version: "99.0.0".to_owned(),
+                target: "x86_64-unknown-linux-gnu".to_owned(),
+                state: types::UpgradeState::Running,
+            },
+            VersionEntry {
+                node_id: *id.as_bytes(),
+                version: "0.1.0".to_owned(),
+                target: "x86_64-unknown-linux-gnu".to_owned(),
+                state: types::UpgradeState::Failed {
+                    reason: "no binary".to_owned(),
+                },
+            },
+        ];
+        assert_eq!(
+            render_nodes(&nodes),
+            format!(
+                "NODE  VERSION  STATE\n{id}  99.0.0  running\n{id}  0.1.0  failed: no binary\n"
+            )
+        );
     }
 
     #[test]

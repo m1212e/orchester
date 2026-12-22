@@ -49,6 +49,8 @@ pub(crate) struct Node {
     pub(crate) blobs: iroh_blobs::api::Store,
     /// Where `AddBlob` takes files from (D12.2).
     pub(crate) incoming: std::path::PathBuf,
+    /// `<data dir>/upgrade-attempt` (D12.4).
+    pub(crate) upgrade_attempt: std::path::PathBuf,
     /// The node's endpoint, to download upgrade binaries (D12.3).
     pub(crate) endpoint: iroh::Endpoint,
 }
