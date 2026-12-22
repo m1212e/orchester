@@ -75,12 +75,7 @@ impl Db {
         let deadline = std::time::Instant::now() + patience;
         loop {
             match Self::open(config) {
-                Err(e)
-                    if matches!(
-                        e.downcast_ref::<redb::DatabaseError>(),
-                        Some(redb::DatabaseError::DatabaseAlreadyOpen)
-                    ) && std::time::Instant::now() < deadline =>
-                {
+                Err(e) if is_already_open(&e) && std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
                 opened => return opened,
@@ -147,6 +142,15 @@ fn refuse_if_shared(path: &Path, mode: u32, restricted: &str) -> anyhow::Result<
         );
     }
     Ok(())
+}
+
+/// Whether [`Db::open`] failed because another process (normally the
+/// daemon) holds the database.
+pub fn is_already_open(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<redb::DatabaseError>(),
+        Some(redb::DatabaseError::DatabaseAlreadyOpen)
+    )
 }
 
 #[cfg(test)]
