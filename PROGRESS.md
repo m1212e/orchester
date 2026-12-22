@@ -750,7 +750,7 @@ delete earlier entries. Format:
 - Not fixed: `cluster upgrade --status` can answer "No upgrade published" from a node that just restarted (the control server answers before the state is folded); seen once in `an_upgrade_rolls_through_all_nodes`.
 
 ## 2026-12-22 — design pass D19 (supervised)
-- Added the node image orchester-os: `orchester.md` §27, specs S5 and D19.1–D19.11 in Part IV, Q77–Q81 in Part V, and 12 tasks. S5, D19.1–D19.5, D19.8 and D19.10 are `todo`; D19.6, D19.7 and D19.9 wait for the S5 findings, D19.11 is supervised.
+- Added the node image orchester-os: `orchester.md` §27, specs S5 and D19.1–D19.11 in Part IV, Q77–Q82 in Part V, and 12 tasks. S5, D19.1–D19.5, D19.8 and D19.10 are `todo`; D19.6, D19.7 and D19.9 wait for the S5 findings, D19.11 is supervised.
 - Added `just os-image`, `just os-test` and CI's `os` job, which does nothing until D19.1 adds `nix/default.nix`.
 - A probe image (NixOS 26.11) booted in QEMU and ran the daemon and the helper of this branch; polkit works without bash on it.
 - Next: S5, then D19.1.

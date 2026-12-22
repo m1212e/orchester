@@ -1333,6 +1333,8 @@ size = "M"
 done_when = [
     "cargo test -p state fold::tests::os_updates_need_the_upgrade_right",
     "cargo test -p daemon os_update::tests::a_release_waits_for_its_soak_time",
+    "cargo test -p daemon os_update::tests::a_security_release_skips_the_window_and_most_of_the_soak",
+    "cargo test -p daemon os_update::tests::the_second_node_waits_for_the_trial",
     "cargo test -p daemon os_update::tests::nothing_starts_outside_the_window",
     "cargo test -p daemon os_update::tests::nodes_update_one_at_a_time",
     "cargo test -p daemon os_update::tests::an_unsigned_release_does_not_count",

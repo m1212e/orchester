@@ -10,7 +10,7 @@ This file is the single source of truth for orchester: what it is for, how it is
 | [II — How agents work](#part-ii--how-agents-work) | When a task is ready, the session routine, what an agent decides alone, CI rules |
 | [III — Roadmap: order and shared design](#part-iii--roadmap-order-and-shared-design) | Build order, the design several phases share, conventions for D tasks |
 | [IV — Task specs, in build order](#part-iv--task-specs-in-build-order) | R1–R7, the spikes, D0–D14 and D19, one `###` section per task: files, types, steps, named tests |
-| [V — Design questions Q1–Q20](#part-v--design-questions-q1q20-and-felixs-answers) | What the D0–D14 design pass asked and what Felix decided; Q77–Q81 for D19 |
+| [V — Design questions Q1–Q20](#part-v--design-questions-q1q20-and-felixs-answers) | What the D0–D14 design pass asked and what Felix decided; Q77–Q82 for D19 |
 
 Outside this file live only what agents write or machines read: `tasks/tasks.toml` (the task list; its `spec` fields link into Part IV), `PROGRESS.md` (session log), `docs/questions.md` (open questions from agents) and `docs/findings/<id>.md` (spike results).
 
@@ -856,10 +856,11 @@ The setup never overwrites a disk that holds data: it installs to the only empty
 ### Automatic updates
 
 - **What is updated.** The whole system, as one image. `cluster upgrade` (§20) keeps replacing the binary on nodes set up by hand; orchester-os nodes ignore it and have their own version track, because most of their releases change system packages and not orchester.
-- **Where updates come from.** A scheduled workflow raises the nixpkgs pin every week, builds the image, runs the image tests, and publishes a release signed with the release key, without anyone's approval. A new orchester version is released by Felix. The public half is built into the image and the CLI.
-- **Who decides.** An operation `SetOsUpdates` (root key, or a key with the `upgrade` right) turns automatic updates on, once per cluster, with a time window and a soak time (default 24 h after the release). Without it a cluster installs nothing.
-- **How they roll out.** One member checks for releases and puts the signed manifest into the registry; the images travel over `iroh-blobs`. Nodes update one at a time in the order of §20 and only with a majority: move the containers away, write the inactive slot, restart.
+- **Where updates come from.** A scheduled workflow looks every day whether newer packages of the stable NixOS branch close a serious CVE (CVSS 7 or higher) in the last release. If so it releases at once, as a *security release*; everything else waits for a weekly *normal release*. Either way it builds the image, runs the image tests, and publishes a release signed with the release key, without anyone's approval. A new orchester version is released by Felix. The public half is built into the image and the CLI.
+- **Who decides.** An operation `SetOsUpdates` (root key, or a key with the `upgrade` right) turns automatic updates on, once per cluster, with a time window and a soak time. Without it a cluster installs nothing. Normal releases wait 24 h and for the window. Security releases wait 2 h and ignore the window, unless the policy says `--strict-window`.
+- **How they roll out.** One member checks for releases and puts the signed manifest into the registry; the images travel over `iroh-blobs`. The first node is a trial: the others wait until it has run the new version without trouble for 1 h (30 min for a security release). Then nodes update one at a time in the order of §20 and only with a majority: move the containers away, write the inactive slot, restart.
 - **Who checks.** The helper verifies the release signature and every hash itself, and refuses older versions, so a taken-over daemon cannot install a system of its own.
+- **Stability first.** Packages come from the stable NixOS branch and the kernel from its default LTS series; no unstable packages. A release that fails an image test is never published.
 - **Rollback.** A new system counts as good once the daemon, the helper and containerd answer and another member is reachable. After three failed starts systemd-boot goes back to the old slot, and the rollout stops there.
 
 `/var` outlives both slots, so a version must be able to read the data of the version before it and the other way round. The release key weighs almost as much as the root key: with automatic updates on, its holder can run code on every orchester-os node.
@@ -3060,7 +3061,7 @@ the cluster keeps its system packages up to date by itself.
 - **OS version**: `nix/os/version`, semver, on its own track. The image exports it as `IMAGE_VERSION` in `/etc/os-release`.
 - **Managed**: `AppConfig::managed` (`ORCHESTER_MANAGED=true`, default false), set by the image's units: this machine's services come from the image.
 - **Users and paths**: user and group `orchester`, uid and gid 900; `ORCHESTER_DATA_DIR=/var/lib/orchester/data`; `/var/lib/orchester/seed.toml` (0600, `orchester`); `/var/lib/orchester-os/` (root) for what the setup keeps between boots.
-- **Release manifest** (`crates/helper/src/release.rs`, since the helper, the daemon and the CLI all check it): `OsManifest { version: String, target: String, released_at: u64, image: OsFile, store: OsFile, verity: OsFile, uki: OsFile, roothash: [u8; 32] }`, `OsFile { name: String, hash: [u8; 32] /* blake3 */, size: u64 }`. `SignedManifest { manifest: Vec<u8> /* postcard */, signature: String /* PEM sshsig, namespace orchester-os-release */ }` with `verify(&self, key: &PublicKey) -> anyhow::Result<OsManifest>`. The release public key is `crates/helper/src/release.pub`; `ORCHESTER_RELEASE_KEY` replaces it at build time (`option_env!`) for the tests.
+- **Release manifest** (`crates/helper/src/release.rs`, since the helper, the daemon and the CLI all check it): `OsManifest { version: String, target: String, released_at: u64, security: bool, image: OsFile, store: OsFile, verity: OsFile, uki: OsFile, roothash: [u8; 32] }`, `OsFile { name: String, hash: [u8; 32] /* blake3 */, size: u64 }`. `SignedManifest { manifest: Vec<u8> /* postcard */, signature: String /* PEM sshsig, namespace orchester-os-release */ }` with `verify(&self, key: &PublicKey) -> anyhow::Result<OsManifest>`. The release public key is `crates/helper/src/release.pub`; `ORCHESTER_RELEASE_KEY` replaces it at build time (`option_env!`) for the tests.
 
 ---
 
@@ -3248,18 +3249,20 @@ Tests (write first):
 
 Steps:
 
-1. Append `Operation::SetOsUpdates { policy: Option<OsUpdatePolicy>, seq: u64 }`, `OsUpdatePolicy { window: Option<(u16, u16)> /* minutes of the day, UTC */, soak_secs: u64, source: String }`; right `upgrade` for all spaces. `ObjectKey` appends `OsUpdates`, `Snapshot` appends `os_updates`; no anchor. CLI: `orchester cluster os-updates [--window 02:00-05:00] [--soak 24h] [--source <url>] | --off | --status`.
+1. Append `Operation::SetOsUpdates { policy: Option<OsUpdatePolicy>, seq: u64 }`, `OsUpdatePolicy { window: Option<(u16, u16)> /* minutes of the day, UTC */, soak_secs: u64, strict_window: bool, source: String }`; right `upgrade` for all spaces. `ObjectKey` appends `OsUpdates`, `Snapshot` appends `os_updates`; no anchor. CLI: `orchester cluster os-updates [--window 02:00-05:00] [--soak 24h] [--strict-window] [--source <url>] | --off | --status`.
 2. `crates/daemon/src/os_update.rs`, started when managed. The checker is the first `Alive` orchester-os node in `rendezvous_order(b"os-releases", …)`. Every hour it fetches `os-manifest` from `source`, verifies it, writes `os-release/<version>` (the `SignedManifest`) to the registry, and downloads `store`, `verity` and `uki` into the blob store under a tag. The entry counts if the release key signed it.
-3. The target is the highest version among the valid entries with `released_at + soak_secs` in the past.
-4. Each orchester-os node writes `os/<id>` = `OsReport { node_id, version, state: OsState, tpm: bool, secure_boot: bool, encrypted: bool }`, `OsState { Running, Downloading, Draining, Installing, Restarting, Failed { reason } }`.
-5. A node starts when it is in the window, sees a majority, and every orchester-os node before it in `rendezvous_order(blake3(version), …)` runs the target or is `Dead`; reuse `upgrade::may_start`. A failed node stops the rollout until a newer release or `SetOsUpdates`.
+3. The target is the highest version among the valid entries whose soak time is over: `released_at + soak_secs`, or for a security release `released_at + min(soak_secs, 2 h)`.
+4. Each orchester-os node writes `os/<id>` = `OsReport { node_id, version, state: OsState, since: u64 /* unix seconds it runs this version without a restart */, tpm: bool, secure_boot: bool, encrypted: bool }`, `OsState { Running, Downloading, Draining, Installing, Restarting, Failed { reason } }`.
+5. A node starts when it is in the window (a security release ignores the window unless `strict_window`), sees a majority, and every orchester-os node before it in `rendezvous_order(blake3(version), …)` runs the target or is `Dead`; reuse `upgrade::may_start`. The first node in the order is the trial: the second one also waits until the first has been `Alive` and `Running` at the target for 1 h, 30 min for a security release (`OsReport::since`), and a restart of the first starts that time again. A failed node stops the rollout until a newer release or `SetOsUpdates`.
 6. It downloads the files from any member, then reports `Draining`: owners treat that like `NodeState::Draining`. When nothing movable runs on it any more, or after 10 min, it calls `InstallSystem`, reports `Restarting` and restarts. A replica that cannot move (pinned, no room) goes down for the restart.
-7. `may_start` of D12 skips nodes with an `os/` report. `orchester nodes` gets an `OS` column: version, and `no tpm`, `no secure boot`, or the state if it is not `Running`; `-` for other nodes.
+7. `may_start` of D12 skips nodes with an `os/` report. `orchester nodes` gets an `OS` column: version, and `no tpm`, `no secure boot`, or the state if it is not `Running`; `-` for other nodes. A security release that a node has not installed 48 h after `released_at` shows as `security update overdue`, and the daemon logs a warning.
 
 Tests (write first):
 
 - `state fold::tests::os_updates_need_the_upgrade_right`.
 - `daemon os_update::tests::a_release_waits_for_its_soak_time`.
+- `daemon os_update::tests::a_security_release_skips_the_window_and_most_of_the_soak`.
+- `daemon os_update::tests::the_second_node_waits_for_the_trial`.
 - `daemon os_update::tests::nothing_starts_outside_the_window` — also a window across midnight.
 - `daemon os_update::tests::nodes_update_one_at_a_time`.
 - `daemon os_update::tests::an_unsigned_release_does_not_count`.
@@ -3314,10 +3317,15 @@ throwaway `release.pub` of D19.5; no image may be handed out before that.
 Steps:
 
 1. `.github/workflows/os-release.yml`: on a tag `os-v<version>`, build, sign (`nix/sign.nix`), run `just os-test`, and publish a GitHub release with `os-manifest`, the zstd-compressed image and the three `system-parts`. The keys are secrets of a protected environment that only this workflow can use; Felix approves each run.
-2. `.github/workflows/os-packages.yml`: weekly, raise the pin in `nix/nixpkgs.nix` to the newest `nixos-26.11` release and the patch version in `nix/os/version`, run all image tests, and release if they pass, without Felix's approval (Q81). It builds from the last released tag plus the new pin, never from `main`, so no unreleased orchester code gets out this way. The keys are therefore in two environments: one for `os-release.yml` with Felix as required reviewer, one without a reviewer that only this workflow on `main` can use. A failure opens an issue assigned to `m1212e`, and so does a NixOS release that is about to lose support.
+2. `.github/workflows/os-packages.yml`, daily:
+   - Build the last released tag with the newest `nixos-26.11-small` pin. That channel follows the same stable branch as `nixos-26.11`, but moves without waiting for desktop packages; our own image tests take the place of that wait. Never build from `main`, so no unreleased orchester code gets out this way.
+   - Scan the closure of the last release and of the new build with `vulnix`. If the new build closes a CVE of CVSS 7 or higher, release it as a security release (`security: true`, the CVE ids in the release notes). Otherwise release once a week, and only if the closure changed.
+   - Before releasing raise the patch version in `nix/os/version` and run all image tests. No approval is needed (Q81).
+   - Open an issue assigned to `m1212e`, one per cause, when a build or test fails, when a CVE of CVSS 9 or higher has no fix in the branch for 3 days, and 30 days before the NixOS release loses support.
+   - The keys are in two environments: one for `os-release.yml` with Felix as required reviewer, one without a reviewer that only this workflow on `main` can use.
 3. Pin every action to a commit in both workflows; a changed action could otherwise read the keys.
 
-Done when a node in a test cluster has installed a release of the weekly workflow by itself.
+Done when a node in a test cluster has installed a normal and a security release of the daily workflow by itself.
 
 ---
 
@@ -3471,7 +3479,7 @@ what was asked and decided.
 
 ---
 
-## Q77–Q81 — D19 — The node image (2026-12-22)
+## Q77–Q82 — D19 — The node image (2026-12-22)
 
 Q21–Q76 are questions of the implementation, in `docs/questions.md`.
 
@@ -3499,3 +3507,8 @@ Q21–Q76 are questions of the implementation, in `docs/questions.md`.
 
 - Recommendation: no. They are released once the image tests pass; the soak time, the rollout one node at a time and the rollback limit the damage of a bad one. New orchester versions are still released by Felix. With an approval per release, security updates wait for a click.
 - Answer: Recommendation accepted (Felix, 2026-12-22).
+
+### Q82 — How fast do security updates arrive, and how is a bad one contained?
+
+- Context: Felix, 2026-12-22: stability and closing CVEs quickly matter most.
+- Decided from that in this design pass; Felix can veto: a daily check, security releases that wait 2 h instead of 24 h and ignore the window, a trial node before the rest, stable branch and LTS kernel only.
