@@ -332,3 +332,9 @@ Format:
 - Options: (a) `nix` (already in the workspace for the helper) with its `net` feature for `getifaddrs`; loopback, link-local and overlay (`10.213.0.0/16`) addresses are not LAN subnets; the packet goes to the interface's directed broadcast address, from a socket bound to its address, and the interface must contain the target's subnet (equal or narrower); `MarkerPower` writes `suspended`/`hibernated`, then listens on UDP port 9 and on a magic packet for its own MAC writes `woken`, removes the sleep marker and signals the resume, so e2e wakes go through the real `MagicPacketWaker`; without logind the node holds a `NoPower` that refuses every call (it never suspends); `zbus` 6 with only its `tokio` and `proxy` features; (b) read `/proc/net/fib_trie` by hand, and a shared volume for the e2e markers. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q73 — D14.2 — What "neither suspect nor dead" means for an asleep node
+- Context: D14.2 step 3 says an `Asleep` node is neither suspect nor dead until a wake failed, but `Liveness` has only `Alive`, `Suspect` and `Dead`, and the scheduler, the majority and DNS read it. It also does not say how a node learns that a member is asleep, nor how silence counts after a failed wake or after the resume.
+- Options: (a) the tracker reads every `power/` report (on each registry event) and keeps an asleep member `Alive` (it counts for the majority and keeps its placements); once a wake was sent and 60 s passed without `Awake`, it is `Suspect` and dead `dead_after` intervals later, unless heartbeats return; an `Awake` report after sleeping counts as heard at that moment; the scheduler learns asleep nodes from `Tracker::is_asleep`; (b) append `Liveness::Asleep` and teach every reader about it. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

@@ -54,8 +54,9 @@ pub(crate) struct Node {
     /// The node's endpoint, to download upgrade binaries (D12.3).
     pub(crate) endpoint: iroh::Endpoint,
     /// Suspends this machine (D14.1).
-    #[allow(dead_code)] // The power report (D14.2) and the policy (D14.4) use it.
     pub(crate) power: Arc<dyn types::PowerControl>,
+    /// Why this node is about to sleep, for the log (D14.2).
+    pub(crate) sleep_reason: crate::power::SleepReason,
     /// Wakes other machines (D14.1).
     #[allow(dead_code)] // Waking nodes (D14.5) uses it.
     pub(crate) waker: Arc<dyn types::Waker>,

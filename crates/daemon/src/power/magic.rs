@@ -27,7 +27,6 @@ pub(crate) struct Interface {
 
 impl Interface {
     /// The interface's subnet, as (network address, prefix length).
-    #[allow(dead_code)] // The power report (D14.2) reports it.
     pub(crate) fn subnet(&self) -> (Ipv4Addr, u8) {
         (network(self.address, self.prefix_len), self.prefix_len)
     }

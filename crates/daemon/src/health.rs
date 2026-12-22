@@ -6,7 +6,7 @@ use iroh::PublicKey;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use types::Liveness;
+use types::{Liveness, PowerState};
 
 use crate::gossip::messages::HealthMessage;
 use crate::gossip::{Topic, Topics};
@@ -22,6 +22,8 @@ const DEAD_AFTER: u32 = 8;
 const RECOVER_AFTER: u32 = 2;
 /// How often the tracker looks for missed heartbeats.
 const TICK: Duration = Duration::from_secs(1);
+/// How long an asleep node has to report `Awake` after a wake (D14.2).
+const WAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LivenessConfig {
@@ -103,6 +105,13 @@ struct Peer {
     /// while not alive.
     streak: u32,
     capacity: Option<Capacity>,
+    /// Reported `Asleep` (D14.2): silence does not count until a wake
+    /// failed.
+    asleep: bool,
+    /// The wake sent since it went to sleep.
+    wake_sent: Option<Instant>,
+    /// When that wake timed out: silence counts from there.
+    wake_failed: Option<Instant>,
 }
 
 /// The liveness of every member as this node sees it.
@@ -129,6 +138,9 @@ impl Tracker {
             since: now,
             streak: 0,
             capacity: None,
+            asleep: false,
+            wake_sent: None,
+            wake_failed: None,
         }
     }
 
@@ -177,11 +189,28 @@ impl Tracker {
         let suspect = config.interval * config.suspect_after;
         let dead = config.interval * (config.suspect_after + config.dead_after);
         for peer in self.peers.values_mut() {
-            let silent = match peer.last_heard {
-                Some(last) => now.saturating_duration_since(last),
+            if peer.asleep {
+                match (peer.wake_sent, peer.wake_failed) {
+                    (Some(sent), None) if now.saturating_duration_since(sent) > WAKE_TIMEOUT => {
+                        peer.wake_failed = Some(now);
+                        peer.liveness = Liveness::Suspect;
+                        peer.streak = 0;
+                        continue;
+                    }
+                    (_, None) => continue,
+                    (_, Some(_)) => {}
+                }
+            }
+            let silent = match (peer.wake_failed, peer.last_heard) {
+                // Suspect since the wake failed, dead `dead_after` intervals
+                // later.
+                (Some(failed), last) if last.is_none_or(|last| last <= failed) => {
+                    now.saturating_duration_since(failed) + suspect
+                }
+                (_, Some(last)) => now.saturating_duration_since(last),
                 // Never heard: suspect from the start, dead after
                 // `dead_after` intervals.
-                None => now.saturating_duration_since(peer.since) + suspect,
+                (_, None) => now.saturating_duration_since(peer.since) + suspect,
             };
             let next = if silent > dead {
                 Liveness::Dead
@@ -238,6 +267,56 @@ impl Tracker {
         alive > counted.len() / 2
     }
 
+    /// Takes a member's power state from its report (D14.2).
+    /// An asleep node is neither suspect nor dead until a wake was sent
+    /// and it did not report `Awake` within 60 s.
+    pub(crate) fn set_power(&mut self, node: PublicKey, state: PowerState, now: Instant) {
+        if node == self.own_id {
+            return;
+        }
+        let peer = self
+            .peers
+            .entry(node)
+            .or_insert_with(|| Self::new_peer(now));
+        match state {
+            PowerState::Asleep if !peer.asleep => {
+                peer.asleep = true;
+                peer.wake_sent = None;
+                peer.wake_failed = None;
+                peer.liveness = Liveness::Alive;
+                peer.streak = 0;
+            }
+            PowerState::Awake if peer.asleep => {
+                peer.asleep = false;
+                peer.wake_sent = None;
+                // Silence counts from the resume; a node whose wake had
+                // failed recovers through heartbeats as usual.
+                if peer.wake_failed.take().is_none() {
+                    peer.last_heard = Some(now);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Notes that a wake was sent to `node` (D14.5); the first one since it
+    /// went to sleep starts the 60 s it has to report `Awake`.
+    #[allow(dead_code)] // Waking nodes (D14.5) calls it.
+    pub(crate) fn wake_sent(&mut self, node: PublicKey, now: Instant) {
+        if let Some(peer) = self.peers.get_mut(&node)
+            && peer.asleep
+            && peer.wake_sent.is_none()
+        {
+            peer.wake_sent = Some(now);
+        }
+    }
+
+    /// Whether a member reported `Asleep` (D14.2).
+    #[allow(dead_code)] // The scheduler and waking nodes (D14.5) read it.
+    pub(crate) fn is_asleep(&self, node: PublicKey) -> bool {
+        self.peers.get(&node).is_some_and(|peer| peer.asleep)
+    }
+
     /// The capacity a node last reported.
     pub(crate) fn capacity(&self, node: PublicKey) -> Option<Capacity> {
         self.peers.get(&node).and_then(|peer| peer.capacity)
@@ -257,6 +336,20 @@ pub(crate) async fn member_ids(registry: &NodeRegistry) -> anyhow::Result<Vec<Pu
         .collect())
 }
 
+/// Feeds the members' power reports into the tracker (D14.2).
+async fn take_power_reports(registry: &NodeRegistry, tracker: &SharedTracker) {
+    match registry.power_reports().await {
+        Ok(reports) => {
+            let now = Instant::now();
+            let mut tracker = tracker.lock().expect("tracker lock is not poisoned");
+            for (node, report) in reports {
+                tracker.set_power(node, report.state, now);
+            }
+        }
+        Err(e) => tracing::debug!(error = %e, "could not read the power reports"),
+    }
+}
+
 /// Sends a heartbeat every interval, feeds received ones into the tracker
 /// and ticks it every second.
 pub(crate) async fn run(
@@ -266,6 +359,14 @@ pub(crate) async fn run(
     usage: SharedUsage,
 ) {
     let mut received = topics.subscribe(Topic::Health);
+    let mut power_events = match registry.power_events().await {
+        Ok(events) => Some(Box::pin(events)),
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot follow the power reports");
+            None
+        }
+    };
+    take_power_reports(&registry, &tracker).await;
     let mut beat = tokio::time::interval(INTERVAL);
     let mut tick = tokio::time::interval(TICK);
     let mut sequence: u64 = 0;
@@ -291,6 +392,15 @@ pub(crate) async fn run(
                     .expect("tracker lock is not poisoned")
                     .tick(&members, Instant::now()),
                 Err(e) => tracing::debug!(error = %e, "could not list the members"),
+            },
+            event = async {
+                match power_events.as_mut() {
+                    Some(events) => n0_future::StreamExt::next(events).await,
+                    None => std::future::pending().await,
+                }
+            } => match event {
+                Some(()) => take_power_reports(&registry, &tracker).await,
+                None => power_events = None,
             },
             message = received.recv() => match message {
                 Ok((sender, payload)) => match HealthMessage::from_bytes(&payload) {
@@ -402,6 +512,52 @@ mod tests {
         tracker.heartbeat(node, later, Capacity::default());
         tracker.tick(&[node], later);
         assert_eq!(tracker.liveness(node), Liveness::Suspect);
+    }
+
+    #[test]
+    fn an_asleep_node_is_not_suspect_until_a_wake_fails() {
+        let (mut tracker, node, t0) = setup();
+        let last = beat(&mut tracker, node, t0, 3);
+        tracker.set_power(node, PowerState::Asleep, last);
+
+        // Silent for an hour: asleep, not suspect.
+        tick_until(&mut tracker, node, last, last + 3600 * S);
+        assert_eq!(tracker.liveness(node), Liveness::Alive);
+
+        // A wake gets 60 s to bring it back.
+        let wake = last + 3601 * S;
+        tracker.wake_sent(node, wake);
+        tick_until(&mut tracker, node, wake, wake + 60 * S);
+        assert_eq!(tracker.liveness(node), Liveness::Alive);
+        tick_until(&mut tracker, node, wake + 60 * S, wake + 61 * S);
+        assert_eq!(tracker.liveness(node), Liveness::Suspect);
+        // Then the usual rules: dead after eight more intervals.
+        tick_until(&mut tracker, node, wake + 61 * S, wake + 76 * S);
+        assert_eq!(tracker.liveness(node), Liveness::Suspect);
+        tick_until(&mut tracker, node, wake + 76 * S, wake + 78 * S);
+        assert_eq!(tracker.liveness(node), Liveness::Dead);
+
+        // A node that wakes in time stays alive.
+        let (mut tracker, node, t0) = setup();
+        let last = beat(&mut tracker, node, t0, 3);
+        tracker.set_power(node, PowerState::Asleep, last);
+        let wake = last + 600 * S;
+        tick_until(&mut tracker, node, last, wake);
+        tracker.wake_sent(node, wake);
+        tick_until(&mut tracker, node, wake, wake + 20 * S);
+        tracker.set_power(node, PowerState::Awake, wake + 20 * S);
+        let back = beat(&mut tracker, node, wake + 21 * S, 60);
+        assert_eq!(tracker.liveness(node), Liveness::Alive);
+        // Awake again, silence counts again.
+        tick_until(&mut tracker, node, back, back + 7 * S);
+        assert_eq!(tracker.liveness(node), Liveness::Suspect);
+
+        // A node asleep before this node ever heard it is not suspect.
+        let (mut tracker, node, t0) = setup();
+        tracker.tick(&[node], t0);
+        tracker.set_power(node, PowerState::Asleep, t0);
+        tick_until(&mut tracker, node, t0, t0 + 100 * S);
+        assert_eq!(tracker.liveness(node), Liveness::Alive);
     }
 
     #[test]

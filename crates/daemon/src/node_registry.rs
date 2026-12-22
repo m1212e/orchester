@@ -48,6 +48,8 @@ const STATUS_PREFIX: &[u8] = b"status/";
 const NET_PREFIX: &[u8] = b"net/";
 /// The version each node runs and where it stands in an upgrade (D12.3).
 const VERSION_PREFIX: &[u8] = b"version/";
+/// Each node's power report (D14.2), as `types::PowerReport`.
+const POWER_PREFIX: &[u8] = b"power/";
 
 /// The ticket of the state document, written by the founder (D3.3).
 const STATE_DOC_KEY: &[u8] = b"state-doc";
@@ -823,6 +825,51 @@ impl NodeRegistry {
     /// here.
     pub(crate) async fn version_events(&self) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
         self.events_under(VERSION_PREFIX).await
+    }
+
+    /// Records this node's power report (D14.2).
+    pub(crate) async fn report_power(&self, report: &types::PowerReport) -> anyhow::Result<()> {
+        let node_id = PublicKey::from_bytes(&report.node_id)?;
+        self.set_own(
+            prefixed_key(POWER_PREFIX, &node_id),
+            postcard::to_stdvec(report)?,
+        )
+        .await
+    }
+
+    /// The power reports of the members: each counts only if the node it
+    /// names wrote it and is a member, like
+    /// [`NodeRegistry::version_reports`].
+    pub(crate) async fn power_reports(
+        &self,
+    ) -> anyhow::Result<BTreeMap<PublicKey, types::PowerReport>> {
+        let mut reports = BTreeMap::new();
+        for (author, key, bytes) in self.entries_under(POWER_PREFIX).await? {
+            let Some(reporter) = node_of_key(POWER_PREFIX, &key) else {
+                continue;
+            };
+            if author != author_of(reporter) {
+                tracing::debug!(node_id = %reporter, "ignoring a power report written by another node");
+                continue;
+            }
+            match postcard::from_bytes::<types::PowerReport>(&bytes) {
+                Ok(report) if report.node_id == *reporter.as_bytes() => {
+                    if self.is_member(reporter).await? {
+                        reports.insert(reporter, report);
+                    }
+                }
+                Ok(_) => {
+                    tracing::debug!(node_id = %reporter, "ignoring a power report about another node")
+                }
+                Err(e) => tracing::debug!(error = %e, "skipping an invalid power report"),
+            }
+        }
+        Ok(reports)
+    }
+
+    /// Fires whenever a power report (`power/`) arrives or is written here.
+    pub(crate) async fn power_events(&self) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
+        self.events_under(POWER_PREFIX).await
     }
 
     /// Records this node's network report (D6.1).

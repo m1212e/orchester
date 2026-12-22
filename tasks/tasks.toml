@@ -1147,7 +1147,7 @@ done_when = [
     "cargo test -p daemon power::tests::prepare_for_sleep_writes_asleep_then_awake",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D14.3"
