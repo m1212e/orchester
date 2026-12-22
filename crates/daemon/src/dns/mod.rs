@@ -118,6 +118,9 @@ pub(crate) async fn serve(node: Node) {
     let Some(host) = node.net_host.clone() else {
         return;
     };
+    let Some(outside) = node.firewall.clone() else {
+        return;
+    };
     let upstream: Arc<dyn Upstream> = match HostUpstream::from_system() {
         Ok(upstream) => Arc::new(upstream),
         Err(e) => {
@@ -144,6 +147,7 @@ pub(crate) async fn serve(node: Node) {
         zone: node.zone.clone(),
         sources,
         upstream,
+        outside,
         v6_prefix: node.v6_prefix,
         asked: Some(asked),
     };

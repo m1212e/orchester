@@ -29,6 +29,8 @@ pub enum Call {
 pub struct MockContainerRuntime {
     calls: Arc<Mutex<Vec<Call>>>,
     containers: Arc<Mutex<BTreeMap<String, RuntimeContainer>>>,
+    /// Images whose pull fails.
+    missing: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockContainerRuntime {
@@ -48,6 +50,20 @@ impl MockContainerRuntime {
     /// a node finds at start.
     pub fn insert(&self, container: RuntimeContainer) {
         self.held().insert(container.id.0.clone(), container);
+    }
+
+    /// Has the container's process end by itself with `status`.
+    pub fn exit(&self, id: &ContainerId, status: ContainerStatus) {
+        self.set_status(id, status)
+            .expect("only a container it holds exits");
+    }
+
+    /// Makes every pull of `image` fail.
+    pub fn refuse_image(&self, image: &str) {
+        self.missing
+            .lock()
+            .expect("missing lock is not poisoned")
+            .push(image.to_owned());
     }
 
     fn held(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, RuntimeContainer>> {
@@ -88,6 +104,10 @@ impl ContainerRuntime for MockContainerRuntime {
     fn pull_image<'a>(&'a self, image: &'a str) -> BoxFuture<'a, Result<(), RuntimeError>> {
         Box::pin(async move {
             self.record(Call::PullImage(image.to_owned()));
+            let missing = self.missing.lock().expect("missing lock is not poisoned");
+            if missing.iter().any(|refused| refused == image) {
+                return Err(RuntimeError::Other(format!("there is no {image}")));
+            }
             Ok(())
         })
     }

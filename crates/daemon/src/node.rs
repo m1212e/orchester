@@ -29,6 +29,8 @@ pub(crate) struct Node {
         tokio::sync::watch::Receiver<std::collections::BTreeMap<iroh::PublicKey, [u8; 3]>>,
     /// The helper's network requests; `None` runs without a network (D6.2).
     pub(crate) net_host: Option<Arc<dyn crate::net::host::NetHost>>,
+    /// The isolation and egress rules of this node's containers (D6.5).
+    pub(crate) firewall: Option<Arc<crate::net::firewall::Firewall>>,
     /// The node's overlay address while `orch0` has it (D6.2).
     pub(crate) tun: tokio::sync::watch::Receiver<Option<std::net::Ipv4Addr>>,
     /// The cluster's IPv6 /48 (D6.9).

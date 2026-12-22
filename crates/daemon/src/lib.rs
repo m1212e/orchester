@@ -247,6 +247,7 @@ async fn run_until_on(
     let net_protocol = net::forward::NetProtocol::default();
     let host = power::Host::read();
     let (power, waker) = power::select(host.mac).await;
+    let v6_prefix = net::v6::cluster_prefix(&cluster_id);
     let node = Node {
         registry: node_registry.clone(),
         state,
@@ -258,9 +259,16 @@ async fn run_until_on(
         usage: Arc::default(),
         subnet: subnet_rx,
         subnets: subnets_rx,
+        firewall: net_host.clone().map(|host| {
+            Arc::new(net::firewall::Firewall::new(
+                host,
+                node_registry.clone(),
+                v6_prefix,
+            ))
+        }),
         net_host,
         tun: tun_rx,
-        v6_prefix: net::v6::cluster_prefix(&cluster_id),
+        v6_prefix,
         net_paths: Arc::default(),
         net_relay: Arc::default(),
         forwarder: net_protocol.forwarder.clone(),
@@ -449,7 +457,7 @@ async fn run_until_on(
     tokio::spawn(power::wake::run(node.clone(), host, cluster_id));
     tokio::spawn(scheduler::run(node.clone()));
     tokio::spawn(reconciler::run(node.clone()));
-    tokio::spawn(net::keep_firewall(node.clone()));
+    tokio::spawn(net::firewall::keep(node.clone()));
     tokio::spawn(net::wireguard::keep_wireguard(node.clone(), wg_private));
     tokio::spawn(net::path::watch_relays(node.clone()));
     tokio::spawn(net::keep_reachable(node.clone(), reachable_tx));

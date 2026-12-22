@@ -74,9 +74,13 @@ pub fn netns_path(id: &HelperContainerId) -> PathBuf {
     PathBuf::from(format!("/run/netns/orchester-{}", id.hash()))
 }
 
-/// Where the helper writes a container's `resolv.conf`.
+/// Where the helper writes a container's `resolv.conf`: on disk, as a
+/// container that is started again after a reboot still mounts it.
 pub fn resolv_conf_path(id: &HelperContainerId) -> PathBuf {
-    PathBuf::from(format!("/run/orchester/resolv/{}.conf", id.hash()))
+    PathBuf::from(format!(
+        "/var/lib/orchester-helper/resolv/{}.conf",
+        id.hash()
+    ))
 }
 
 /// The runtime spec of the container `id`: `oci-spec`'s defaults (the

@@ -1,7 +1,9 @@
 //! Space isolation on the host (D6.5): the nftables table `inet
 //! orchester`, replaced as a whole with every `ApplyFirewall`.
 
-use crate::net::OVERLAY_PREFIX;
+use crate::net::{OVERLAY_PREFIX, TUN};
+use crate::protocol::{ContainerEgress, Reach};
+use crate::wireguard::WG;
 use nftables::schema::Nftables;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -166,6 +168,301 @@ pub fn ruleset_dual(
         .expect("the ruleset matches nftables' schema")
 }
 
+/// The /48 the IPv6 counterparts of a cluster's overlay addresses lie in.
+fn overlay_v6(address: Ipv6Addr) -> Value {
+    let s = address.segments();
+    let network = Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0);
+    json!({"prefix": {"addr": network.to_string(), "len": 48}})
+}
+
+/// The name of the set of addresses outside the overlay `src` may reach.
+fn egress_set_name(src: IpAddr) -> String {
+    set_name(src).replacen("allowed", "egress", 1)
+}
+
+/// [`ruleset_dual`] plus what each local container may reach outside the
+/// overlay: rules in `forward` for what it sends through the host, in
+/// `input` for what it sends to the host itself (a restricted container
+/// gets no more than the resolver), and in `postrouting` the source
+/// address translation that lets answers from outside find their way back.
+/// The egress rules only drop, before the rules for the target, so an
+/// allowed address never opens a container of another space.
+pub fn ruleset_isolation(
+    allowed: &BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>,
+    allowed_v6: &BTreeMap<Ipv6Addr, BTreeSet<Ipv6Addr>>,
+    egress: &BTreeMap<Ipv4Addr, ContainerEgress>,
+) -> Nftables<'static> {
+    let base = serde_json::to_value(ruleset_dual(allowed, allowed_v6))
+        .expect("a ruleset always serializes");
+    let mut objects = base["nftables"]
+        .as_array()
+        .expect("a ruleset is a list")
+        .clone();
+    let rule = |chain: &str, expr: Vec<Value>| json!({"add": {"rule": {"family": "inet", "table": TABLE, "chain": chain, "expr": expr}}});
+    let test = |op: &str, left: Value, right: Value| json!({"match": {"op": op, "left": left, "right": right}});
+    let ip = |of: IpAddr, field: &str| {
+        let protocol = if of.is_ipv4() { "ip" } else { "ip6" };
+        json!({"payload": {"protocol": protocol, "field": field}})
+    };
+    let from_container = || test("==", json!({"meta": {"key": "iifname"}}), json!("oc*"));
+    let established = || json!({"match": {"op": "in", "left": {"ct": {"key": "state"}}, "right": ["established", "related"]}});
+    let drop = || json!({"drop": null});
+    let accept = || json!({"accept": null});
+    let any_v4 = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let any_v6 = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+    let overlay_v4 =
+        json!({"prefix": {"addr": OVERLAY_PREFIX.0.to_string(), "len": OVERLAY_PREFIX.1}});
+    let set = |name: &str, kind: &str, elements: Vec<String>| {
+        let mut set = json!({"family": "inet", "table": TABLE, "name": name, "type": kind});
+        if !elements.is_empty() {
+            set["elem"] = json!(elements);
+        }
+        json!({"add": {"set": set}})
+    };
+
+    let mut sets = vec![
+        set(
+            "containers",
+            "ipv4_addr",
+            egress.keys().map(Ipv4Addr::to_string).collect(),
+        ),
+        set(
+            "containers6",
+            "ipv6_addr",
+            egress.values().map(|e| e.address_v6.to_string()).collect(),
+        ),
+    ];
+    // A container nobody described reaches nothing.
+    let unknown = |chain: &str| {
+        [
+            rule(
+                chain,
+                vec![
+                    from_container(),
+                    test("!=", ip(any_v4, "saddr"), json!("@containers")),
+                    drop(),
+                ],
+            ),
+            rule(
+                chain,
+                vec![
+                    from_container(),
+                    test("!=", ip(any_v6, "saddr"), json!("@containers6")),
+                    drop(),
+                ],
+            ),
+        ]
+    };
+    let mut forward = Vec::from(unknown("forward"));
+    let mut input = vec![
+        json!({"add": {"chain": {
+            "family": "inet", "table": TABLE, "name": "input",
+            "type": "filter", "hook": "input", "prio": 0, "policy": "accept"
+        }}}),
+        rule("input", vec![established(), accept()]),
+        // Without these no container finds its IPv6 gateway.
+        rule(
+            "input",
+            vec![
+                from_container(),
+                test(
+                    "==",
+                    json!({"payload": {"protocol": "icmpv6", "field": "type"}}),
+                    json!({"set": ["nd-neighbor-solicit", "nd-neighbor-advert"]}),
+                ),
+                accept(),
+            ],
+        ),
+    ];
+    input.extend(unknown("input"));
+
+    for (address, container) in egress {
+        if container.reach == Reach::All {
+            continue;
+        }
+        for source in [IpAddr::V4(*address), IpAddr::V6(container.address_v6)] {
+            let overlay = match source {
+                IpAddr::V4(_) => overlay_v4.clone(),
+                IpAddr::V6(v6) => overlay_v6(v6),
+            };
+            let from = || {
+                vec![
+                    from_container(),
+                    test("==", ip(source, "saddr"), json!(source.to_string())),
+                ]
+            };
+            let mut outside = from();
+            if container.reach != Reach::None {
+                outside.push(test("!=", ip(source, "daddr"), overlay.clone()));
+            }
+            if let Reach::Addresses(addresses) = &container.reach {
+                let name = egress_set_name(source);
+                let kind = if source.is_ipv4() {
+                    "ipv4_addr"
+                } else {
+                    "ipv6_addr"
+                };
+                sets.push(set(
+                    &name,
+                    kind,
+                    addresses
+                        .iter()
+                        .filter(|to| to.is_ipv4() == source.is_ipv4())
+                        .map(IpAddr::to_string)
+                        .collect(),
+                ));
+                outside.push(test("!=", ip(source, "daddr"), json!(format!("@{name}"))));
+            }
+            outside.push(drop());
+            forward.push(rule("forward", outside));
+
+            if container.reach != Reach::None {
+                // The nodes' own addresses end in 1. What listens there is
+                // the host's, not another container's.
+                let (host_bits, node) = match source {
+                    IpAddr::V4(_) => ("0.0.0.255", "0.0.0.1"),
+                    IpAddr::V6(_) => ("::ffff:ffff:ffff:ffff", "::1"),
+                };
+                let mut other_nodes = from();
+                other_nodes.push(test("==", ip(source, "daddr"), overlay.clone()));
+                other_nodes.push(test(
+                    "==",
+                    json!({"&": [ip(source, "daddr"), host_bits]}),
+                    json!(node),
+                ));
+                other_nodes.push(drop());
+                forward.push(rule("forward", other_nodes));
+
+                for protocol in ["udp", "tcp"] {
+                    let mut dns = from();
+                    dns.push(test("==", ip(source, "daddr"), overlay.clone()));
+                    dns.push(test(
+                        "==",
+                        json!({"payload": {"protocol": protocol, "field": "dport"}}),
+                        json!(53),
+                    ));
+                    dns.push(accept());
+                    input.push(rule("input", dns));
+                }
+            }
+            let mut rest = from();
+            rest.push(drop());
+            input.push(rule("input", rest));
+        }
+    }
+
+    // The egress rules come right after the one for established traffic,
+    // which is the first of `forward`.
+    let first = objects
+        .iter()
+        .position(|object| object["add"]["rule"]["chain"] == "forward")
+        .expect("forward has rules");
+    sets.extend(forward);
+    objects.splice(first + 1..first + 1, sets);
+    objects.extend(input);
+
+    objects.push(json!({"add": {"chain": {
+        "family": "inet", "table": TABLE, "name": "postrouting",
+        "type": "nat", "hook": "postrouting", "prio": 100, "policy": "accept"
+    }}}));
+    let mut overlays = vec![(any_v4, overlay_v4)];
+    overlays.extend(
+        egress
+            .values()
+            .next()
+            .map(|container| (any_v6, overlay_v6(container.address_v6))),
+    );
+    for (family, overlay) in overlays {
+        let mut out = vec![
+            test("==", ip(family, "saddr"), overlay.clone()),
+            test("!=", ip(family, "daddr"), overlay),
+        ];
+        for interface in ["oc*", TUN, WG] {
+            out.push(test(
+                "!=",
+                json!({"meta": {"key": "oifname"}}),
+                json!(interface),
+            ));
+        }
+        out.push(json!({"masquerade": null}));
+        objects.push(rule("postrouting", out));
+    }
+    serde_json::from_value(json!({"nftables": objects}))
+        .expect("the ruleset matches nftables' schema")
+}
+
+/// Refuses containers outside the overlay, or whose IPv6 address is not
+/// the counterpart of their IPv4 one.
+fn validate_egress(egress: &BTreeMap<Ipv4Addr, ContainerEgress>) -> anyhow::Result<()> {
+    for (address, container) in egress {
+        anyhow::ensure!(
+            crate::net::in_overlay(*address),
+            "The container address {address} is outside the overlay {}/{}",
+            OVERLAY_PREFIX.0,
+            OVERLAY_PREFIX.1
+        );
+        crate::net::validate_mirror(*address, container.address_v6)?;
+    }
+    let addresses: Vec<Ipv6Addr> = egress.values().map(|e| e.address_v6).collect();
+    crate::net::validate_same_prefix(&addresses)
+}
+
+/// Where `iptables` and `ip6tables` may be.
+const IPTABLES_DIRS: &[&str] = &["/usr/sbin", "/sbin", "/usr/bin", "/bin"];
+
+/// Lets the containers' packets through a host whose `FORWARD` chain drops
+/// by default, as Docker and ufw set it: this table's own rules decide
+/// about them. Docker keeps `DOCKER-USER` for rules like these.
+/// `run` runs `iptables` with the arguments and returns its output, or
+/// `None` when it failed.
+fn open_forward_chain(run: impl Fn(&[&str]) -> Option<String>) {
+    let chain = if run(&["-S", "DOCKER-USER"]).is_some() {
+        "DOCKER-USER"
+    } else if run(&["-S", "FORWARD"])
+        .is_some_and(|rules| rules.lines().any(|line| line == "-P FORWARD DROP"))
+    {
+        "FORWARD"
+    } else {
+        return;
+    };
+    for direction in ["-i", "-o"] {
+        let rule = [chain, direction, "oc+", "-j", "ACCEPT"];
+        let there = run(&[&["-C"], &rule[..]].concat()).is_some();
+        if !there && run(&[&["-I"], &rule[..]].concat()).is_none() {
+            tracing::warn!(
+                chain,
+                "could not let the containers' packets through iptables"
+            );
+        }
+    }
+}
+
+/// [`open_forward_chain`] with the host's `iptables` and `ip6tables`,
+/// where it has them.
+fn open_host_forward_chains() {
+    for name in ["iptables", "ip6tables"] {
+        let Some(binary) = IPTABLES_DIRS
+            .iter()
+            .map(|dir| std::path::Path::new(dir).join(name))
+            .find(|path| path.exists())
+        else {
+            continue;
+        };
+        open_forward_chain(|args| {
+            let output = std::process::Command::new(&binary)
+                .arg("-w")
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .ok()?;
+            output
+                .status
+                .success()
+                .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+        });
+    }
+}
+
 /// Where `nft` may be: the helper runs no command by a name from `PATH`.
 const NFT_PATHS: &[&str] = &["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft", "/bin/nft"];
 
@@ -181,14 +478,35 @@ pub async fn apply_dual(
 ) -> anyhow::Result<()> {
     validate(&allowed)?;
     validate_v6(&allowed_v6)?;
+    replace_table(move || ruleset_dual(&allowed, &allowed_v6)).await
+}
+
+/// Replaces the table with [`ruleset_isolation`], atomically, and makes
+/// sure the host's own firewall lets the containers' packets through.
+pub async fn apply_isolation(
+    allowed: BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>,
+    allowed_v6: BTreeMap<Ipv6Addr, BTreeSet<Ipv6Addr>>,
+    egress: BTreeMap<Ipv4Addr, ContainerEgress>,
+) -> anyhow::Result<()> {
+    validate(&allowed)?;
+    validate_v6(&allowed_v6)?;
+    validate_egress(&egress)?;
+    replace_table(move || ruleset_isolation(&allowed, &allowed_v6, &egress)).await?;
+    tokio::task::spawn_blocking(open_host_forward_chains).await?;
+    Ok(())
+}
+
+/// Applies a ruleset that replaces the table.
+async fn replace_table(
+    ruleset: impl FnOnce() -> Nftables<'static> + Send + 'static,
+) -> anyhow::Result<()> {
     let nft = NFT_PATHS
         .iter()
         .find(|path| std::path::Path::new(path).exists())
         .ok_or_else(|| anyhow::anyhow!("nftables' `nft` is not installed"))?;
     tokio::task::spawn_blocking(move || {
-        let ruleset = ruleset_dual(&allowed, &allowed_v6);
         nftables::helper::apply_ruleset_with_args(
-            &ruleset,
+            &ruleset(),
             Some(*nft),
             nftables::helper::DEFAULT_ARGS,
         )
@@ -327,6 +645,184 @@ mod tests {
                 BTreeSet::from(["2001:db8::1".parse().unwrap()])
             )]))
             .is_err()
+        );
+    }
+
+    fn container(last: u8, reach: Reach) -> (Ipv4Addr, ContainerEgress) {
+        let v6 = Ipv6Addr::new(0xfd12, 0x3456, 0x789a, 1, 0, 0, 0, last.into());
+        (
+            Ipv4Addr::new(10, 213, 1, last),
+            ContainerEgress {
+                address_v6: v6,
+                reach,
+            },
+        )
+    }
+
+    /// The rules of `chain` that test for the source `address`.
+    fn rules_from(ruleset: &Value, chain: &str, address: &str) -> Vec<Value> {
+        rules(ruleset, chain)
+            .into_iter()
+            .filter(|rule| {
+                rule.as_array().unwrap().iter().any(|statement| {
+                    statement["match"]["left"]["payload"]["field"] == "saddr"
+                        && statement["match"]["right"] == address
+                })
+            })
+            .collect()
+    }
+
+    fn drops(rule: &Value) -> bool {
+        rule.as_array().unwrap().last() == Some(&json!({"drop": null}))
+    }
+
+    #[test]
+    fn each_container_reaches_what_its_egress_says() {
+        let web: IpAddr = "93.184.216.34".parse().unwrap();
+        let web6: IpAddr = "2606:2800::1".parse().unwrap();
+        let egress = BTreeMap::from([
+            container(2, Reach::All),
+            container(3, Reach::Addresses(BTreeSet::from([web, web6]))),
+            container(4, Reach::Overlay),
+            container(5, Reach::None),
+        ]);
+        let ruleset = serde_json::to_value(ruleset_isolation(
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &egress,
+        ))
+        .unwrap();
+        let overlay = json!({"prefix": {"addr": "10.213.0.0", "len": 16}});
+
+        for chain in ["forward", "input"] {
+            assert_eq!(
+                rules_from(&ruleset, chain, "10.213.1.2"),
+                Vec::<Value>::new()
+            );
+        }
+
+        let domains = rules_from(&ruleset, "forward", "10.213.1.3");
+        assert_eq!(domains.len(), 2);
+        assert_eq!(domains[0][2]["match"]["op"], "!=");
+        assert_eq!(domains[0][2]["match"]["right"], overlay);
+        assert_eq!(domains[0][3]["match"]["op"], "!=");
+        assert_eq!(domains[0][3]["match"]["right"], "@egress_10_213_1_3");
+        assert!(drops(&domains[0]));
+        let set = |name: &str| {
+            ruleset["nftables"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|object| object.get("add")?.get("set"))
+                .find(|set| set["name"] == name)
+                .unwrap_or_else(|| panic!("a set {name}"))
+                .clone()
+        };
+        assert_eq!(set("egress_10_213_1_3")["elem"], json!([web.to_string()]));
+        assert_eq!(
+            set("egress6_fd12_3456_789a_0001_0000_0000_0000_0003")["elem"],
+            json!([web6.to_string()])
+        );
+        assert_eq!(set("containers")["elem"].as_array().unwrap().len(), 4);
+
+        let overlay_only = rules_from(&ruleset, "forward", "10.213.1.4");
+        assert_eq!(overlay_only.len(), 2);
+        assert_eq!(overlay_only[0].as_array().unwrap().len(), 4);
+        assert_eq!(overlay_only[0][2]["match"]["right"], overlay);
+        assert!(drops(&overlay_only[0]));
+        assert_eq!(
+            overlay_only[1][3]["match"]["right"], "0.0.0.1",
+            "nor another node's own address"
+        );
+        assert!(drops(&overlay_only[1]));
+
+        let none = rules_from(&ruleset, "forward", "10.213.1.5");
+        assert_eq!(none.len(), 1);
+        assert_eq!(none[0].as_array().unwrap().len(), 3, "whatever the target");
+        assert!(drops(&none[0]));
+
+        // To the host itself: the resolver, or nothing.
+        let resolver = rules_from(&ruleset, "input", "10.213.1.4");
+        assert_eq!(resolver.len(), 3, "udp, tcp, and a drop");
+        assert_eq!(resolver[0][3]["match"]["right"], 53);
+        assert!(drops(&resolver[2]));
+        let none = rules_from(&ruleset, "input", "10.213.1.5");
+        assert_eq!(none.len(), 1);
+        assert!(drops(&none[0]));
+
+        // An unknown container is cut off before anything else is asked.
+        let forward = rules(&ruleset, "forward");
+        assert_eq!(forward[0][1], json!({"accept": null}), "established");
+        assert_eq!(forward[1][1]["match"]["right"], "@containers");
+        assert!(drops(&forward[1]) && drops(&forward[2]));
+    }
+
+    #[test]
+    fn traffic_that_leaves_the_overlay_is_masqueraded() {
+        let egress = BTreeMap::from([container(2, Reach::All)]);
+        let ruleset = serde_json::to_value(ruleset_isolation(
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &egress,
+        ))
+        .unwrap();
+        let nat = rules(&ruleset, "postrouting");
+        assert_eq!(nat.len(), 2, "one per family");
+        for rule in &nat {
+            let statements = rule.as_array().unwrap();
+            assert_eq!(statements[0]["match"]["op"], "==");
+            assert_eq!(statements[1]["match"]["op"], "!=");
+            let stays: Vec<&Value> = statements[2..5]
+                .iter()
+                .map(|statement| &statement["match"]["right"])
+                .collect();
+            assert_eq!(stays, ["oc*", TUN, WG]);
+            assert!(statements[5].get("masquerade").is_some());
+        }
+    }
+
+    #[test]
+    fn containers_pass_a_host_firewall_that_drops_forwarded_packets() {
+        let run = |answers: &'static [(&'static str, &'static str)]| {
+            let asked = std::cell::RefCell::new(Vec::new());
+            open_forward_chain(|args| {
+                let line = args.join(" ");
+                let answer = answers
+                    .iter()
+                    .find(|(asked, _)| *asked == line)
+                    .map(|(_, output)| (*output).to_owned());
+                let inserts = line.starts_with("-I");
+                asked.borrow_mut().push(line);
+                answer.or(inserts.then(String::new))
+            });
+            let mut asked = asked.into_inner();
+            asked.retain(|line| line.starts_with("-I"));
+            asked
+        };
+        let inserts = |chain: &str| {
+            ["-i", "-o"].map(|direction| format!("-I {chain} {direction} oc+ -j ACCEPT"))
+        };
+
+        assert_eq!(run(&[("-S FORWARD", "-P FORWARD ACCEPT")]), [""; 0]);
+        assert_eq!(
+            run(&[("-S FORWARD", "-P FORWARD DROP\n-A FORWARD -j ufw")]),
+            inserts("FORWARD")
+        );
+        assert_eq!(
+            run(&[
+                ("-S DOCKER-USER", "-N DOCKER-USER"),
+                ("-S FORWARD", "-P FORWARD DROP")
+            ]),
+            inserts("DOCKER-USER")
+        );
+        // The rules are there already.
+        assert_eq!(
+            run(&[
+                ("-S DOCKER-USER", "-N DOCKER-USER"),
+                ("-C DOCKER-USER -i oc+ -j ACCEPT", ""),
+                ("-C DOCKER-USER -o oc+ -j ACCEPT", ""),
+            ]),
+            [""; 0]
         );
     }
 

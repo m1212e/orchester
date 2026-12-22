@@ -35,12 +35,30 @@ pub(crate) trait Upstream: Send + Sync + 'static {
 /// The space of the container with an address, if it is one.
 pub(crate) type Sources = Arc<dyn Fn(IpAddr) -> Option<SpacePath> + Send + Sync>;
 
+/// What the containers may ask about names outside `internal.`, by their
+/// egress ([`crate::net::firewall::Firewall`]).
+pub(crate) trait Outside: Send + Sync + 'static {
+    /// Whether the container at `source` may ask for `name`. An address
+    /// that is no container of this node may not: another node's resolver
+    /// is no way around a container's own.
+    fn allows(&self, source: IpAddr, name: &str) -> bool;
+
+    /// Lets the container reach `addresses`, which it is about to get as
+    /// an answer.
+    fn learn<'a>(
+        &'a self,
+        source: IpAddr,
+        addresses: &'a [IpAddr],
+    ) -> BoxFuture<'a, anyhow::Result<()>>;
+}
+
 /// Answers DNS questions for the containers of this node.
 #[derive(Clone)]
 pub(crate) struct DnsHandler {
     pub(crate) zone: SharedZone,
     pub(crate) sources: Sources,
     pub(crate) upstream: Arc<dyn Upstream>,
+    pub(crate) outside: Arc<dyn Outside>,
     /// The cluster's IPv6 /48, for the AAAA records (D6.9).
     pub(crate) v6_prefix: Ipv6Addr,
     /// Told of every container a name of the zone is asked for, so a
@@ -58,7 +76,7 @@ impl DnsHandler {
     ) -> Answer {
         let asked = normalize(&name.to_ascii());
         if !in_zone(&asked) {
-            return self.upstream.lookup(name.clone(), record_type).await;
+            return self.forward(source, name, &asked, record_type).await;
         }
         // A name of the zone exists only for a container that may reach it.
         let Some(space) = (self.sources)(source) else {
@@ -85,6 +103,36 @@ impl DnsHandler {
                 .collect(),
             _ => Vec::new(),
         })
+    }
+
+    /// The host's resolvers' answer to a name outside the zone, if the
+    /// container at `source` may ask for it.
+    async fn forward(
+        &self,
+        source: IpAddr,
+        name: &Name,
+        asked: &str,
+        record_type: RecordType,
+    ) -> Answer {
+        if !self.outside.allows(source, asked) {
+            return Answer::Code(ResponseCode::NXDomain);
+        }
+        let answer = self.upstream.lookup(name.clone(), record_type).await;
+        if let Answer::Records(records) = &answer {
+            let addresses: Vec<IpAddr> = records
+                .iter()
+                .filter_map(|record| match record.data {
+                    RData::A(A(a)) => Some(IpAddr::V4(a)),
+                    RData::AAAA(AAAA(a)) => Some(IpAddr::V6(a)),
+                    _ => None,
+                })
+                .collect();
+            if let Err(e) = self.outside.learn(source, &addresses).await {
+                tracing::warn!(%source, error = %e, "could not open the addresses of a name for a container");
+                return Answer::Code(ResponseCode::ServFail);
+            }
+        }
+        answer
     }
 
     /// Answers one request on `handle`.
@@ -232,6 +280,33 @@ mod tests {
         }
     }
 
+    /// `my-app/api` may ask for anything, `my-app` for example.com only;
+    /// remembers the addresses it opened.
+    #[derive(Default)]
+    struct FakeOutside {
+        opened: Mutex<Vec<(IpAddr, Vec<IpAddr>)>>,
+    }
+
+    impl Outside for FakeOutside {
+        fn allows(&self, source: IpAddr, name: &str) -> bool {
+            source == IpAddr::V4(API) || (source == IpAddr::V4(WEB) && name == "example.com.")
+        }
+
+        fn learn<'a>(
+            &'a self,
+            source: IpAddr,
+            addresses: &'a [IpAddr],
+        ) -> BoxFuture<'a, anyhow::Result<()>> {
+            Box::pin(async move {
+                self.opened
+                    .lock()
+                    .unwrap()
+                    .push((source, addresses.to_vec()));
+                Ok(())
+            })
+        }
+    }
+
     fn handler(upstream: Arc<FakeUpstream>) -> DnsHandler {
         let mut zone = Zone::default();
         zone.announce(
@@ -253,6 +328,7 @@ mod tests {
             zone: Arc::new(Mutex::new(zone)),
             sources: Arc::new(move |source| sources.get(&source).cloned()),
             upstream,
+            outside: Arc::new(FakeOutside::default()),
             v6_prefix: "fd12:3456:789a::".parse().unwrap(),
             asked: None,
         }
@@ -339,6 +415,38 @@ mod tests {
         );
         // Names of the zone never leave the node.
         assert!(upstream.asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn names_outside_are_answered_as_the_egress_says() {
+        let upstream = Arc::new(FakeUpstream::default());
+        let outside = Arc::new(FakeOutside::default());
+        let handler = DnsHandler {
+            outside: outside.clone(),
+            ..handler(upstream.clone())
+        };
+        let web = IpAddr::V4(WEB);
+        let address = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+
+        let listed = handler
+            .answer(web, &name("example.com."), RecordType::A)
+            .await;
+        assert_eq!(addresses(&listed), [address]);
+        assert_eq!(*outside.opened.lock().unwrap(), [(web, vec![address])]);
+
+        for source in [web, IpAddr::V4(Ipv4Addr::new(10, 213, 9, 9))] {
+            assert_eq!(
+                handler
+                    .answer(source, &name("other.example."), RecordType::A)
+                    .await,
+                Answer::Code(ResponseCode::NXDomain)
+            );
+        }
+        assert_eq!(
+            *upstream.asked.lock().unwrap(),
+            [(name("example.com."), RecordType::A)],
+            "a refused name never leaves the node"
+        );
     }
 
     #[tokio::test]

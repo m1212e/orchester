@@ -181,11 +181,19 @@ impl Service {
                 crate::firewall::apply_dual(allowed, allowed_v6).await?;
                 HelperResponse::Done
             }
-            // The connection answers it itself: the socket travels next to
-            // the response (`server::connection`).
+            HelperRequest::ApplyIsolation {
+                allowed,
+                allowed_v6,
+                egress,
+            } => {
+                crate::firewall::apply_isolation(allowed, allowed_v6, egress).await?;
+                HelperResponse::Done
+            }
             HelperRequest::Exec { id, command } => HelperResponse::Exited {
                 code: containerd().await?.exec(&id, &command).await?,
             },
+            // The connection answers it itself: the socket travels next to
+            // the response (`server::connection`).
             HelperRequest::BindPort { .. } => {
                 anyhow::bail!("BindPort is answered on the connection, not by a handler")
             }

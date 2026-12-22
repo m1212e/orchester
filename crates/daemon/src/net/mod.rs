@@ -1,6 +1,7 @@
 //! The container network (D6, §17): subnet claims, the helper's devices,
 //! the iroh path and space isolation.
 
+pub(crate) mod firewall;
 pub(crate) mod forward;
 pub(crate) mod host;
 pub(crate) mod isolation;
@@ -308,70 +309,4 @@ pub(crate) async fn keep_reachable(
             changed
         });
     }
-}
-
-/// How often the isolation rules are recomputed without a report change.
-const FIREWALL_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Keeps the isolation rules (D6.5) in step with the containers' addresses
-/// in the `status/` reports: recomputes them on every change of a report
-/// and applies them when they differ from the last applied ones.
-pub(crate) async fn keep_firewall(node: crate::node::Node) {
-    use n0_future::StreamExt;
-    let Some(host) = node.net_host.clone() else {
-        return;
-    };
-    let mut tun = node.tun.clone();
-    if tun.wait_for(Option::is_some).await.is_err() {
-        return;
-    }
-    let events = match node.registry.status_report_events().await {
-        Ok(events) => events,
-        Err(e) => {
-            tracing::error!(error = %e, "cannot watch the container reports");
-            return;
-        }
-    };
-    let mut events = std::pin::pin!(events);
-    let mut applied: Option<host::Allowed> = None;
-    loop {
-        match firewall_rules(&node.registry).await {
-            Ok(allowed) if applied.as_ref() != Some(&allowed) => {
-                let allowed_v6 = isolation::allowed_sources_v6(node.v6_prefix, &allowed);
-                match host.apply_firewall(allowed.clone(), allowed_v6).await {
-                    Ok(()) => {
-                        tracing::debug!(containers = allowed.len(), "applied the isolation rules");
-                        applied = Some(allowed);
-                    }
-                    Err(e) => tracing::warn!(error = %e, "could not apply the isolation rules"),
-                }
-            }
-            Ok(_) => {}
-            Err(e) => tracing::warn!(error = %e, "could not compute the isolation rules"),
-        }
-        tokio::select! {
-            event = events.next() => if event.is_none() { return },
-            () = tokio::time::sleep(FIREWALL_EVERY) => {}
-        }
-    }
-}
-
-/// The isolation rules for this node's containers, from every member's
-/// `status/` report.
-async fn firewall_rules(
-    registry: &crate::node_registry::NodeRegistry,
-) -> anyhow::Result<host::Allowed> {
-    let own = registry.own_id()?;
-    let reports = registry.container_reports().await?;
-    let addressed =
-        |report: &crate::node_registry::NodeContainers| -> Vec<(Ipv4Addr, types::SpacePath)> {
-            report
-                .containers
-                .iter()
-                .filter_map(|c| Some((c.address?, c.container.space.clone())))
-                .collect()
-        };
-    let local = reports.get(&own).map(addressed).unwrap_or_default();
-    let all: Vec<_> = reports.values().flat_map(addressed).collect();
-    Ok(isolation::allowed_sources(&local, &all))
 }
