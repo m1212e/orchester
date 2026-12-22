@@ -241,6 +241,10 @@ pub(crate) async fn run(node: crate::node::Node, host: Host) {
     let registry = node.registry.clone();
     follow_sleep(&*node.power, &host, node_id, &node.sleep_reason, |report| {
         let registry = registry.clone();
+        node.asleep.store(
+            report.state == PowerState::Asleep,
+            std::sync::atomic::Ordering::SeqCst,
+        );
         async move {
             if let Err(e) = registry.report_power(&report).await {
                 tracing::warn!(error = %e, "could not write this node's power report");

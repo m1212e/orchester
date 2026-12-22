@@ -644,18 +644,19 @@ impl Upgrader {
         self.report(UpgradeState::Downloading).await;
         tracing::info!(target = %binary.target, "downloading the new binary");
         let hash = iroh_blobs::Hash::from_bytes(binary.hash);
-        let providers: Vec<iroh::PublicKey> = crate::health::member_ids(&self.node.registry)
-            .await
-            .map_err(|e| format!("cannot list the members: {e:#}"))?
-            .into_iter()
-            .filter(|id| *id != self.own)
-            .collect();
-        let downloader = self.node.blobs.downloader(&self.node.endpoint);
-        match tokio::time::timeout(DOWNLOAD_WITHIN, downloader.download(hash, providers)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(format!("could not download the binary: {e:#}")),
-            Err(_) => return Err("could not download the binary within 5 minutes".to_owned()),
-        }
+        // The member that published the binary may be restarting into it
+        // right now, so a failed attempt is tried again.
+        let downloader = crate::content::downloader(&self.node.blobs, &self.node.endpoint);
+        let registry = &self.node.registry;
+        let own = self.own;
+        crate::content::download_within(
+            &downloader,
+            hash,
+            move || registry.content_providers(own),
+            DOWNLOAD_WITHIN,
+        )
+        .await
+        .map_err(|e| format!("could not download the binary within 5 minutes: {e:#}"))?;
         let downloaded = self.paths.new.with_extension("download");
         let _ = std::fs::remove_file(&downloaded);
         let exported = self.node.blobs.export(hash, &downloaded).await;

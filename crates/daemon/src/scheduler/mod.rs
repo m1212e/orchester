@@ -39,6 +39,12 @@ async fn plan_once(
     node: &Node,
     drained: &mut BTreeMap<ContainerPath, Instant>,
 ) -> anyhow::Result<()> {
+    // An asleep machine plans nothing (D14.5): the awake members own its
+    // containers meanwhile and wake it when they need it. Only the fake
+    // power control (e2e) keeps the daemon running then.
+    if node.asleep.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(());
+    }
     let own_id = node.registry.own_id()?;
     let snapshot = node.state.snapshot();
     let placements = node.placements.all().await?;

@@ -203,16 +203,22 @@ impl ClusterState {
     async fn wait_for_document(self, docs: DocsApi) {
         let opened = async {
             let mut events: LiveEvents = self.inner.registry.subscribe().await?;
+            // The entry's content may also come from the content fetcher.
+            let fetched = self.inner.registry.fetched_events();
+            let mut fetched = std::pin::pin!(fetched);
             loop {
                 if let Some(ticket) = self.inner.registry.state_ticket().await? {
                     let doc = docs.import_namespace(ticket.capability).await?;
                     return self.attach(doc, ticket.nodes).await;
                 }
-                match events.next().await {
-                    Some(event) => {
-                        event?;
-                    }
-                    None => anyhow::bail!("the registry stopped"),
+                tokio::select! {
+                    event = events.next() => match event {
+                        Some(event) => {
+                            event?;
+                        }
+                        None => anyhow::bail!("the registry stopped"),
+                    },
+                    _ = fetched.next() => {}
                 }
             }
         };
@@ -242,6 +248,26 @@ impl ClusterState {
         // Even without peers, so the others can sync with this node.
         doc.start_sync(peers).await?;
         Ok(())
+    }
+
+    /// Fetches from `providers` the content of the operations a sync left
+    /// out of the state document, and folds them; returns how many it
+    /// fetched.
+    pub(crate) async fn fetch_missing(
+        &self,
+        downloader: &iroh_blobs::api::downloader::Downloader,
+        providers: Vec<PublicKey>,
+    ) -> anyhow::Result<usize> {
+        let Some(doc) = self.inner.doc.get() else {
+            return Ok(0);
+        };
+        let fetched =
+            crate::content::fetch_missing(doc, self.inner.registry.blobs(), downloader, providers)
+                .await?;
+        if fetched > 0 {
+            self.reread().await?;
+        }
+        Ok(fetched)
     }
 
     /// Reads the document again whenever an entry or its content arrives.
@@ -500,7 +526,7 @@ impl ClusterState {
         }
     }
 
-    #[cfg(test)]
+    /// The state document, once this node has it.
     pub(crate) fn doc(&self) -> Option<&Doc> {
         self.inner.doc.get()
     }
@@ -629,7 +655,7 @@ mod tests {
                 .await
                 .unwrap();
         registry
-            .finish_first_sync(&node.db, first_sync.unwrap())
+            .finish_first_sync(&node.db, first_sync.unwrap(), &node.endpoint)
             .await
             .unwrap();
         (node, registry)
@@ -712,6 +738,48 @@ mod tests {
             eventually(|| b_state.snapshot().outcomes.get(&hash) == Some(&Outcome::Applied)).await,
             "B never fetched the announced operation"
         );
+    }
+
+    #[tokio::test]
+    async fn an_operation_a_sync_left_without_content_is_fetched_and_folded() {
+        let key = root_key();
+        let provider = test_node().await;
+        let lookup = iroh::address_lookup::MemoryLookup::new();
+        lookup.add_endpoint_info(provider.endpoint.addr());
+        let node = test_node_with_lookup(Some(lookup)).await;
+        let cluster_id = ClusterId::founded_by(provider.id());
+        node.db
+            .enter_cluster(key.public_key(), cluster_id.as_bytes(), None)
+            .unwrap();
+        let registry = node.registry().await;
+        let state = ClusterState::new(&registry);
+        let doc = node.docs.create().await.unwrap();
+        state.attach(doc.clone(), Vec::new()).await.unwrap();
+        // The provider holds an operation; this node only its entry, as a
+        // sync whose download failed leaves it.
+        let operation = signed(&key, &deploy("my-app", 1));
+        let bytes = operation.to_bytes();
+        let tag = provider.blobs.add_bytes(bytes.clone()).await.unwrap();
+        let author = node.docs.author_default().await.unwrap();
+        doc.set_hash(
+            author,
+            key_of(operation.hash()),
+            tag.hash,
+            bytes.len() as u64,
+        )
+        .await
+        .unwrap();
+        let app = "my-app".parse().unwrap();
+        assert!(!state.snapshot().deployments.contains_key(&app));
+
+        let downloader = crate::content::downloader(registry.blobs(), &node.endpoint);
+        let fetched = state
+            .fetch_missing(&downloader, vec![provider.id()])
+            .await
+            .unwrap();
+
+        assert_eq!(fetched, 1);
+        assert!(state.snapshot().deployments.contains_key(&app));
     }
 
     #[tokio::test]

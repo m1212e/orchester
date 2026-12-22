@@ -55,6 +55,9 @@ const POWER_PREFIX: &[u8] = b"power/";
 const STATE_DOC_KEY: &[u8] = b"state-doc";
 
 const FIRST_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+/// How many rounds in a row may fetch nothing before a joining node stops
+/// waiting for the content its first sync left out.
+const FIRST_CONTENT_TRIES: u32 = 5;
 
 /// The iroh-docs document holding the cluster's node registry, shared by all
 /// nodes of the cluster.
@@ -81,6 +84,13 @@ pub struct NodeRegistry {
     /// The nodes that let this node join. They count as members until the
     /// first sync brought the registry, which then lists them.
     bootstrap: Arc<Mutex<HashSet<PublicKey>>>,
+    /// The nodes this node joined through. Unlike `bootstrap` they stay:
+    /// not as members, but as peers to fetch content from that a sync left
+    /// out, when the registry lists no other member yet.
+    joined_through: Arc<Vec<PublicKey>>,
+    /// Told whenever content a sync left out was fetched, since iroh-docs
+    /// raises no event for it.
+    fetched: tokio::sync::broadcast::Sender<()>,
 }
 
 pub(crate) type LiveEvents = Pin<Box<dyn Stream<Item = anyhow::Result<LiveEvent>> + Send>>;
@@ -113,6 +123,15 @@ impl NodeRegistry {
         let store = db.registry();
         let mut bootstrap = HashSet::new();
         let mut first_sync = None;
+        let joined_through = match store.ticket()? {
+            Some(ticket) => ticket
+                .parse::<DocTicket>()?
+                .nodes
+                .iter()
+                .map(|node| node.id)
+                .collect(),
+            None => Vec::new(),
+        };
 
         let doc = if let Some(id) = store.id()? {
             docs.open(NamespaceId::from(id))
@@ -147,6 +166,8 @@ impl NodeRegistry {
             revoked: Arc::default(),
             cluster_id,
             bootstrap: Arc::new(Mutex::new(bootstrap)),
+            joined_through: Arc::new(joined_through),
+            fetched: tokio::sync::broadcast::channel(16).0,
         };
         registry.refresh_chain().await?;
         Ok((registry, first_sync))
@@ -160,12 +181,21 @@ impl NodeRegistry {
     /// cluster in its own right (founder, or admitted with a join token).
     /// If not, the node keeps neither the registry nor its trust in the
     /// peer.
-    pub async fn finish_first_sync(&self, db: &Db, first_sync: FirstSync) -> anyhow::Result<()> {
+    ///
+    /// Content the sync could not download (iroh-docs gives a provider 1 s
+    /// to connect) is fetched from the peer again before that.
+    pub async fn finish_first_sync(
+        &self,
+        db: &Db,
+        first_sync: FirstSync,
+        endpoint: &iroh::Endpoint,
+    ) -> anyhow::Result<()> {
         let peers: Vec<PublicKey> = first_sync.peers.iter().map(|peer| peer.id).collect();
         self.doc.start_sync(first_sync.peers).await?;
         tokio::time::timeout(FIRST_SYNC_TIMEOUT, wait_for_sync(first_sync.events))
             .await
             .map_err(|_| anyhow::anyhow!("Timed out syncing with the cluster"))??;
+        self.complete_first_sync(&peers, endpoint).await?;
 
         for peer in peers {
             if !self.is_recorded_member(peer).await? {
@@ -182,6 +212,86 @@ impl NodeRegistry {
             .expect("bootstrap lock is not poisoned")
             .clear();
         Ok(())
+    }
+
+    /// Fetches from `peers` the content the first sync left out, a round a
+    /// second until none is missing, giving up after
+    /// [`FIRST_CONTENT_TRIES`] rounds in a row that fetched nothing; the
+    /// background fetcher (`content::keep_registry_complete`) goes on.
+    async fn complete_first_sync(
+        &self,
+        peers: &[PublicKey],
+        endpoint: &iroh::Endpoint,
+    ) -> anyhow::Result<()> {
+        let downloader = crate::content::downloader(&self.blobs, endpoint);
+        let mut fruitless = 0;
+        loop {
+            let missing = crate::content::missing(&self.doc, &self.blobs).await?;
+            if missing.is_empty() {
+                return Ok(());
+            }
+            let fetched = crate::content::fetch(&downloader, missing.clone(), peers.to_vec()).await;
+            if fetched > 0 {
+                tracing::info!(fetched, "fetched registry content the first sync left out");
+                self.content_fetched();
+                fruitless = 0;
+                continue;
+            }
+            fruitless += 1;
+            if fruitless >= FIRST_CONTENT_TRIES {
+                tracing::warn!(
+                    missing = missing.len(),
+                    "could not fetch all registry content after the first sync; trying again in the background"
+                );
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// The peers to fetch registry content from that a sync left out: the
+    /// listed members, the nodes this node joined through and the peers it
+    /// synced the registry with; not this node.
+    pub(crate) async fn content_providers(
+        &self,
+        own_id: PublicKey,
+    ) -> anyhow::Result<Vec<PublicKey>> {
+        let mut providers: Vec<PublicKey> = self
+            .peers(own_id)
+            .await?
+            .into_iter()
+            .map(|peer| peer.id)
+            .collect();
+        let others = self
+            .joined_through
+            .iter()
+            .copied()
+            .chain(crate::content::sync_peers(&self.doc).await);
+        for peer in others {
+            if peer != own_id && !providers.contains(&peer) {
+                providers.push(peer);
+            }
+        }
+        Ok(providers)
+    }
+
+    /// Tells the watchers of the registry that content a sync left out
+    /// arrived.
+    pub(crate) fn content_fetched(&self) {
+        // Nobody may be listening.
+        let _ = self.fetched.send(());
+    }
+
+    /// Fires whenever content a sync left out was fetched.
+    pub(crate) fn fetched_events(&self) -> impl Stream<Item = ()> + Send + use<> {
+        n0_future::stream::unfold(self.fetched.subscribe(), |mut fetched| async move {
+            match fetched.recv().await {
+                Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    Some(((), fetched))
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+            }
+        })
     }
 
     /// Starts syncing with the other nodes in the registry.
@@ -351,28 +461,31 @@ impl NodeRegistry {
     /// Announces each root rotation that arrives, once its content is here.
     pub(crate) async fn rotation_events(&self) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
         let events = self.doc.subscribe().await?;
+        let fetched = self.fetched_events();
         let mut pending = HashSet::new();
-        Ok(events.filter_map(move |event| {
-            let (entry, ready) = match event.ok()? {
-                LiveEvent::InsertLocal { entry } => (entry, true),
-                LiveEvent::InsertRemote {
-                    entry,
-                    content_status,
-                    ..
-                } => (entry, content_status == ContentStatus::Complete),
-                LiveEvent::ContentReady { hash } => return pending.remove(&hash).then_some(()),
-                _ => return None,
-            };
-            if !entry.key().starts_with(ROTATIONS_PREFIX) {
-                return None;
-            }
-            if ready {
-                Some(())
-            } else {
-                pending.insert(entry.content_hash());
-                None
-            }
-        }))
+        Ok(events
+            .filter_map(move |event| {
+                let (entry, ready) = match event.ok()? {
+                    LiveEvent::InsertLocal { entry } => (entry, true),
+                    LiveEvent::InsertRemote {
+                        entry,
+                        content_status,
+                        ..
+                    } => (entry, content_status == ContentStatus::Complete),
+                    LiveEvent::ContentReady { hash } => return pending.remove(&hash).then_some(()),
+                    _ => return None,
+                };
+                if !entry.key().starts_with(ROTATIONS_PREFIX) {
+                    return None;
+                }
+                if ready {
+                    Some(())
+                } else {
+                    pending.insert(entry.content_hash());
+                    None
+                }
+            })
+            .or(fetched))
     }
 
     /// Records the addresses and capabilities a node reports for itself.
@@ -480,7 +593,10 @@ impl NodeRegistry {
     /// a member.
     pub async fn remove_any(&self, removal: &AnyRemoval) -> anyhow::Result<bool> {
         let node_id = self.verify_any_stored_removal(removal)?;
-        if !self.is_member(node_id).await? {
+        // A node told of its own removal records it even while its first
+        // sync has not brought its own join token yet: it must not start
+        // again as a member.
+        if node_id != self.own_id()? && !self.is_member(node_id).await? {
             return Ok(false);
         }
         let prefix = match removal {
@@ -556,32 +672,23 @@ impl NodeRegistry {
     pub async fn removal_candidates(
         &self,
     ) -> anyhow::Result<impl Stream<Item = PublicKey> + use<>> {
-        let events = self.doc.subscribe().await?;
+        // `None`: content a sync left out was fetched.
+        let events = self
+            .doc
+            .subscribe()
+            .await?
+            .map(Some)
+            .or(self.fetched_events().map(|()| None));
         // Removals synced from other nodes whose content is still
         // downloading, by content hash.
         let mut pending = HashMap::new();
-        Ok(events.filter_map(move |event| {
-            let (entry, ready) = match event.ok()? {
-                LiveEvent::InsertLocal { entry } => (entry, true),
-                LiveEvent::InsertRemote {
-                    entry,
-                    content_status,
-                    ..
-                } => (entry, content_status == ContentStatus::Complete),
-                LiveEvent::ContentReady { hash } => return pending.remove(&hash),
-                _ => return None,
+        Ok(events.flat_map(move |event| {
+            let candidates: Vec<PublicKey> = match event {
+                // Any of them may have arrived; each is checked anyway.
+                None => pending.values().copied().collect(),
+                Some(event) => removal_candidate(event, &mut pending).into_iter().collect(),
             };
-            let id = entry
-                .key()
-                .strip_prefix(REMOVED_PREFIX)
-                .or_else(|| entry.key().strip_prefix(REMOVED_ENDORSED_PREFIX))?;
-            let id: PublicKey = std::str::from_utf8(id).ok()?.parse().ok()?;
-            if ready {
-                Some(id)
-            } else {
-                pending.insert(entry.content_hash(), id);
-                None
-            }
+            n0_future::stream::iter(candidates)
         }))
     }
 
@@ -990,28 +1097,31 @@ impl NodeRegistry {
         prefix: &'static [u8],
     ) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
         let events = self.doc.subscribe().await?;
+        let fetched = self.fetched_events();
         let mut pending = std::collections::HashSet::new();
-        Ok(events.filter_map(move |event| {
-            let (entry, ready) = match event.ok()? {
-                LiveEvent::InsertLocal { entry } => (entry, true),
-                LiveEvent::InsertRemote {
-                    entry,
-                    content_status,
-                    ..
-                } => (entry, content_status == ContentStatus::Complete),
-                LiveEvent::ContentReady { hash } => return pending.remove(&hash).then_some(()),
-                _ => return None,
-            };
-            if !entry.key().starts_with(prefix) {
-                return None;
-            }
-            if ready {
-                Some(())
-            } else {
-                pending.insert(entry.content_hash());
-                None
-            }
-        }))
+        Ok(events
+            .filter_map(move |event| {
+                let (entry, ready) = match event.ok()? {
+                    LiveEvent::InsertLocal { entry } => (entry, true),
+                    LiveEvent::InsertRemote {
+                        entry,
+                        content_status,
+                        ..
+                    } => (entry, content_status == ContentStatus::Complete),
+                    LiveEvent::ContentReady { hash } => return pending.remove(&hash).then_some(()),
+                    _ => return None,
+                };
+                if !entry.key().starts_with(prefix) {
+                    return None;
+                }
+                if ready {
+                    Some(())
+                } else {
+                    pending.insert(entry.content_hash());
+                    None
+                }
+            })
+            .or(fetched))
     }
 
     /// Writes a node report as the node `key` itself would, for tests of
@@ -1185,6 +1295,35 @@ impl NodeRegistry {
             })
             .await?;
         Ok(endorsed.is_some())
+    }
+}
+
+/// The node a registry event announces as possibly removed, once the
+/// removal's content is here; notes it in `pending` until then.
+fn removal_candidate(
+    event: anyhow::Result<LiveEvent>,
+    pending: &mut HashMap<iroh_blobs::Hash, PublicKey>,
+) -> Option<PublicKey> {
+    let (entry, ready) = match event.ok()? {
+        LiveEvent::InsertLocal { entry } => (entry, true),
+        LiveEvent::InsertRemote {
+            entry,
+            content_status,
+            ..
+        } => (entry, content_status == ContentStatus::Complete),
+        LiveEvent::ContentReady { hash } => return pending.remove(&hash),
+        _ => return None,
+    };
+    let id = entry
+        .key()
+        .strip_prefix(REMOVED_PREFIX)
+        .or_else(|| entry.key().strip_prefix(REMOVED_ENDORSED_PREFIX))?;
+    let id: PublicKey = std::str::from_utf8(id).ok()?.parse().ok()?;
+    if ready {
+        Some(id)
+    } else {
+        pending.insert(entry.content_hash(), id);
+        None
     }
 }
 
@@ -1468,7 +1607,11 @@ pub(crate) mod tests {
         assert!(joining.db.registry().id().unwrap().is_none());
 
         imported
-            .finish_first_sync(&joining.db, first_sync.expect("joining node syncs first"))
+            .finish_first_sync(
+                &joining.db,
+                first_sync.expect("joining node syncs first"),
+                &joining.endpoint,
+            )
             .await
             .unwrap();
 
@@ -1502,6 +1645,114 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn content_the_first_sync_could_not_download_is_fetched_from_the_peer_joined_through() {
+        let key = root_key();
+        let (founder, serving) = crate::test_support::test_node_serving_blobs_later().await;
+        let cluster_id = founder.found(&key);
+        let founder_registry = founder.registry().await;
+        founder_registry
+            .register(founder.id(), Vec::new(), Vec::new())
+            .await
+            .unwrap();
+        let joining = test_node().await;
+        founder_registry
+            .admit(joining.id(), &token(&key, cluster_id, joining.id()))
+            .await
+            .unwrap();
+        let (registry, first_sync) =
+            join_through(&joining, &founder_registry, &key, cluster_id).await;
+        // The downloads of the sync fail; a moment later the founder
+        // serves its content again.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            serving.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        registry
+            .finish_first_sync(&joining.db, first_sync, &joining.endpoint)
+            .await
+            .unwrap();
+
+        let listed: Vec<[u8; 32]> = registry
+            .list_nodes()
+            .await
+            .unwrap()
+            .iter()
+            .map(|entry| entry.node_id)
+            .collect();
+        assert_eq!(listed, vec![*founder.id().as_bytes()]);
+        assert!(registry.is_member(joining.id()).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_peer_joined_through_provides_content_while_no_member_is_listed() {
+        let key = root_key();
+        let founder = test_node().await;
+        let cluster_id = founder.found(&key);
+        let founder_registry = founder.registry().await;
+        let joining = test_node().await;
+        founder_registry
+            .admit(joining.id(), &token(&key, cluster_id, joining.id()))
+            .await
+            .unwrap();
+        let (registry, _first_sync) =
+            join_through(&joining, &founder_registry, &key, cluster_id).await;
+        assert!(registry.list_nodes().await.unwrap().is_empty());
+
+        let providers = registry.content_providers(joining.id()).await.unwrap();
+
+        assert_eq!(providers, vec![founder.id()]);
+    }
+
+    #[tokio::test]
+    async fn fetched_content_wakes_the_registry_watchers() {
+        let key = root_key();
+        let node = test_node().await;
+        node.found(&key);
+        let registry = node.registry().await;
+        let reports = registry.node_report_events().await.unwrap();
+        let mut reports = std::pin::pin!(reports);
+        let removals = registry.removal_candidates().await.unwrap();
+        let mut removals = std::pin::pin!(removals);
+
+        registry.content_fetched();
+
+        let woke = tokio::time::timeout(Duration::from_secs(5), reports.next()).await;
+        assert_eq!(woke, Ok(Some(())));
+        // No removal is pending, so none is announced.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), removals.next())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_node_removed_before_its_first_sync_records_its_removal() {
+        let key = root_key();
+        let founder = test_node().await;
+        let cluster_id = founder.found(&key);
+        let founder_registry = founder.registry().await;
+        let joining = test_node().await;
+        founder_registry
+            .admit(joining.id(), &token(&key, cluster_id, joining.id()))
+            .await
+            .unwrap();
+        let (registry, _first_sync) =
+            join_through(&joining, &founder_registry, &key, cluster_id).await;
+        // Its own join token has not arrived yet.
+        assert!(!registry.is_member(joining.id()).await.unwrap());
+
+        let recorded = registry
+            .remove_any(&AnyRemoval::Root(removal(&key, cluster_id, joining.id())))
+            .await
+            .unwrap();
+
+        assert!(recorded);
+        assert!(registry.is_removed(joining.id()).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn first_sync_fails_if_the_peer_is_no_member() {
         let key = root_key();
         // X runs a registry of its own cluster, under the same root key.
@@ -1518,7 +1769,7 @@ pub(crate) mod tests {
         let (registry, first_sync) = join_through(&joining, &x_registry, &key, cluster_id).await;
 
         let error = registry
-            .finish_first_sync(&joining.db, first_sync)
+            .finish_first_sync(&joining.db, first_sync, &joining.endpoint)
             .await
             .unwrap_err();
 
@@ -1545,7 +1796,7 @@ pub(crate) mod tests {
         let (member_registry, first_sync) =
             join_through(&member, &founder_registry, &key, cluster_id).await;
         member_registry
-            .finish_first_sync(&member.db, first_sync)
+            .finish_first_sync(&member.db, first_sync, &member.endpoint)
             .await
             .unwrap();
 
@@ -1566,7 +1817,7 @@ pub(crate) mod tests {
         );
 
         registry
-            .finish_first_sync(&joining.db, first_sync)
+            .finish_first_sync(&joining.db, first_sync, &joining.endpoint)
             .await
             .unwrap();
 

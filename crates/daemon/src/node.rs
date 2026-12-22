@@ -57,6 +57,10 @@ pub(crate) struct Node {
     pub(crate) power: Arc<dyn types::PowerControl>,
     /// Why this node is about to sleep, for the log (D14.2).
     pub(crate) sleep_reason: crate::power::SleepReason,
+    /// Whether this machine is asleep, from `PrepareForSleep` (D14.2). A
+    /// sleeping machine runs nothing; with the fake power control the
+    /// daemon goes on, and must not plan meanwhile.
+    pub(crate) asleep: Arc<std::sync::atomic::AtomicBool>,
     /// The node's own work in progress, which keeps it awake (D14.4).
     pub(crate) own_work: crate::power::idle::OwnWork,
     /// `[power] wake_hook` of the node's own config (D14.3).

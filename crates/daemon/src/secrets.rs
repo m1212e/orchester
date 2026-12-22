@@ -473,7 +473,7 @@ mod tests {
         // B joins, syncs, and unwraps what A wrote for it.
         let (b_registry, first_sync) = join_through(&b, &a_registry, &key, cluster_id).await;
         b_registry
-            .finish_first_sync(&b.db, first_sync)
+            .finish_first_sync(&b.db, first_sync, &b.endpoint)
             .await
             .unwrap();
         let b_keys = SecretsKeys::new(b.key.clone());

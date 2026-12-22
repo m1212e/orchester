@@ -273,6 +273,7 @@ async fn run_until_on(
         endpoint: endpoint.clone(),
         power,
         sleep_reason: Default::default(),
+        asleep: Default::default(),
         own_work: Default::default(),
         wake_hook: config.power.wake_hook.clone(),
         wakes: Default::default(),
@@ -365,8 +366,22 @@ async fn run_until_on(
         .spawn();
 
     // Only after the router is up, so the other nodes can sync back.
+    // A node removed while it syncs for the first time stops at once; it
+    // recorded its removal, so it does not start again.
     if let Some(first_sync) = first_sync {
-        node_registry.finish_first_sync(db, first_sync).await?;
+        let synced = tokio::select! {
+            synced = node_registry.finish_first_sync(db, first_sync, &endpoint) => synced,
+            _ = removed.notified() => Err(anyhow::anyhow!("{REMOVED}")),
+        };
+        if let Err(e) = synced {
+            // Shut down cleanly, so the documents keep what this node wrote,
+            // such as its own removal, which keeps it from starting again.
+            router.shutdown().await?;
+            if let Some(member_relay) = member_relay {
+                member_relay.shutdown().await;
+            }
+            return Err(e);
+        }
     }
     node_registry.start_sync(endpoint.id()).await?;
     // After the first sync, so the node sees the published upgrade and the
@@ -400,6 +415,16 @@ async fn run_until_on(
     tokio::spawn(content::keep_registry_complete(
         node_registry.clone(),
         endpoint.clone(),
+    ));
+    tokio::spawn(content::keep_state_complete(
+        node.state.clone(),
+        node_registry.clone(),
+        endpoint.clone(),
+    ));
+    tokio::spawn(content::keep_synced(
+        node.state.clone(),
+        node_registry.clone(),
+        own_id,
     ));
     let topics = node.topics.clone();
     tokio::spawn(peers::keep_fresh(
