@@ -356,3 +356,63 @@ Format:
 - Options: (a) append `ControlRequest::PowerStates` → `ControlResponse::PowerStates { reports }` (any session); `nodes` shows `POWER` after `STATUS` when a node knows power reports; for planning an asleep member counts as `Suspect` (keeps its placements, takes nothing new, owns nothing); an owner wakes the asleep node a pin names, or, for a replica with nowhere to go, the first asleep active member in the container's rendezvous order; a DNS lookup of a name wakes the first node of its replicas when all of them sleep; a node sends at most one wake per target every 30 s; a member with a wake hook runs it for every wake, one without sends the magic packet only to targets on its subnet; `WakeNode` for a non-member fails; `SleepSent` means passed on (the target checks and decides in the background); a sleep request skips the idle timeout but not the rest of `decide`, so a node without a power policy or the keeper stays awake; check wakes go out every minute to members asleep over 24 h that are still `Alive`; `node sleep`/`node wake` take a node id like `node drain`; the e2e test sleeps node2, or node3 when node2 is the keeper; (b) a `power` field on `NodeStatusEntry` and name arguments. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q83 — D6.5 — What `egress` in the compose file means
+- Context: `egress` lets a container reach everything outside, certain domains, only the overlay, or nothing. The values were asked for; the default and the details were not.
+- Options: (a) `container(#{ egress: … })` takes `Egress::All` (the default, as with other container engines), `Egress::Domains(["example.com", "*.example.com"])` (which includes the overlay; `*.` covers the names below, not the domain itself), `Egress::Overlay` and `Egress::None` (no outgoing connection at all, other containers included). Answers to connections others opened always pass. The space isolation stays in force on top. A container with anything but `All` reaches of its node only the DNS port, and nothing of the other nodes' own addresses; (b) `Overlay` as the default, so every deployment names what it needs. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-86pqxn: (a).
+- Answer: (Felix)
+
+## Q84 — D6.5 — How domains are enforced
+- Context: The firewall knows addresses, not names.
+- Options: (a) the node's resolver answers a container only for names it may reach (`NXDOMAIN` else) and opens the addresses of its answers for that container, for an hour after the last answer. Limits: a domain that shares its address with others (a CDN) opens those too; a program that brings its own addresses, or a resolver of its own, reaches nothing; (b) a proxy that checks the server name of every TLS connection. I'd pick (a), and (b) later if the CDN limit matters. A host firewall of its own that drops forwarded packets in another nftables table (firewalld) still has to allow the overlay's interfaces; Docker's and the iptables `FORWARD DROP` policy are handled.
+- Decided provisionally on branch claude/project-thread-86pqxn: (a).
+- Answer: (Felix)
+
+## Q85 — D8.5 — A container that exits
+- Context: Nothing said what happens when a container's process ends; it stayed down.
+- Options: (a) it is started again whatever its exit status, in place (its files and log stay), after 0, 2, 4, … at most 300 s; ten minutes of running start the count again. A node that comes back starts what it ran before only after it saw a majority of the members for 5 s (or after 30 s without one), as they may have moved it meanwhile; (b) a `restart` field with never / on failure / always. I'd pick (a) now; (b) fits jobs and can come with them.
+- Decided provisionally on branch claude/project-thread-86pqxn: (a).
+- Answer: (Felix)
+
+## Q86 — D4.6 — Deployments of delegated keys after a root rotation
+- Context: A root rotation kept only what the root key itself had signed, so what delegated keys had deployed vanished with it.
+- Options: (a) the rotation's keep list names the current operations of every key, so the deployments stay; the delegated keys themselves have to be granted again; (b) what a delegated key deployed ends with the rotation. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-86pqxn: (a).
+- Answer: (Felix)
+
+## Q87 — D4.6 — Two rotations signed by the same retired key
+- Context: Whoever holds a retired root key can sign another rotation, and nodes ordered them by sequence alone, so a node could be moved to another chain after the fact.
+- Options: (a) a node stores the rotations it followed and only goes on from there; a node that joins later follows what its peers followed as far as it can tell; (b) as before. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-86pqxn: (a).
+- Answer: (Felix)
+
+## Q88 — D12.3 — What an upgrade checks and where the helper runs from
+- Context: A node installed whatever binary was published under a version, and the root helper ran the binary the daemon's user can replace.
+- Options: (a) `self-check` has to print the published version and the node's target, else the upgrade fails; the helper runs from its own copy, `/usr/local/libexec/orchester-helper`, that only root can write. So an upgrade does not reach the helper: `sudo orchester helper install` on the node does, and is needed for this change and whenever the helper protocol grows; (b) the helper follows the daemon's binary as before. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-86pqxn: (a).
+- Answer: (Felix)
+
+## Q89 — D3.2 — Limits and stored formats
+- Context: `ContainerSpec` gained `egress`, and a few inputs had no limit.
+- Options: (a) the stored format of a deployment changes: deployments made with an earlier build of this branch's base cannot be read any more and have to be deployed again (nothing on main stores any yet); at most 1000 replicas and 256 domains per container; node names, host names and capabilities hold only letters, digits, `.`, `_` and `-` (63 bytes); a response to a client is at most 64 MiB. (b) an appended `Deploy` variant that keeps the old ones readable. I'd pick (a) while this is a prototype.
+- Decided provisionally on branch claude/project-thread-86pqxn: (a).
+- Answer: (Felix)
+
+## Q90 — D6.3 — Fragments on the iroh path
+- Context: `orch0` has an MTU of 1280, but a QUIC datagram often holds less, so full-size packets were dropped.
+- Options: (a) such a packet travels in fragments (hop byte with bit 0x80, id, index, count), put together per connection within 5 s; nodes of older versions drop them, as they dropped the packet before. The node's own iroh packets never go into `orch0`: iroh finds the overlay's addresses by itself and would carry a connection inside itself; (b) a smaller MTU for the overlay, below IPv6's minimum of 1280. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-86pqxn: (a).
+- Answer: (Felix)
+
+## Q91 — D7.3 — Hardening and housekeeping of containers
+- Context: Containers ran without a seccomp profile, their logs grew without limit, and a tag kept naming the image first pulled into a space.
+- Options: (a) Docker's default seccomp profile for every container; a log over 10 MiB keeps its last 10 MiB in `<log>.1` and starts empty (output written in that moment is lost); a container is created from the image its tag names now; the helper answers within 60 s, or 30 min for a pull; (b) make them configurable per container. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-86pqxn: (a).
+- Answer: (Felix)
+
+## Q92 — D14.4 — What keeps a node awake, and its last report
+- Context: Any delay lock counted as an inhibitor (NetworkManager always holds one, so such a machine never slept), and `docker0` counted as a shared network.
+- Options: (a) only `block` locks hold a node; only interfaces that lead outside count (a network card, a bridge, bond or VLAN on one, or the default route's); before it sleeps a node waits 2 s so its `Asleep` report reaches the others; (b) wait until a member confirmed the report. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-86pqxn: (a).
+- Answer: (Felix)

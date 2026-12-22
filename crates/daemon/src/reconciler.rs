@@ -3,7 +3,7 @@
 //! stops containers until they match.
 
 use iroh::PublicKey;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,6 +32,12 @@ const CHECK_EVERY: Duration = Duration::from_secs(5);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// A replica that ran this long starts over with no wait when it exits.
 const SETTLED_AFTER: Duration = Duration::from_secs(600);
+/// How long after its start the node waits at most before it starts what it
+/// ran before (see [`Recalled`]).
+const RECALL_AFTER: Duration = Duration::from_secs(30);
+/// How long the node has to see a majority of the members until then: by
+/// that time their placements arrived.
+const RECALL_SETTLES: Duration = Duration::from_secs(5);
 /// How long an image pull may take.
 const PULL_WITHIN: Duration = Duration::from_secs(1800);
 /// How many images the node pulls at once.
@@ -323,8 +329,27 @@ struct Exits {
     again: Option<Instant>,
 }
 
+/// The placements this node knew when it started. While it was down the
+/// others may have moved them, and started them elsewhere: it starts none
+/// of them before it could learn that. New placements do not wait.
+struct Recalled {
+    placements: BTreeSet<(Key, u64)>,
+    since: Instant,
+    /// Since when it sees a majority of the members.
+    majority_since: Option<Instant>,
+}
+
+/// Whether the node may start what it ran before: at once when it is the
+/// only member, else once it saw a majority for a while. A node that sees
+/// none waits only so long: its containers matter more than a second copy.
+fn may_recall(alone: bool, saw_majority_for: Option<Duration>, waited: Duration) -> bool {
+    alone || saw_majority_for.is_some_and(|seen| seen >= RECALL_SETTLES) || waited >= RECALL_AFTER
+}
+
 /// What the reconciling task keeps between rounds.
 struct Reconciler {
+    /// `None` before the first round.
+    recalled: Option<Recalled>,
     node: Node,
     own_id: PublicKey,
     running: BTreeMap<Key, RunningReplica>,
@@ -356,6 +381,7 @@ pub(crate) async fn run(node: Node) {
         }
     };
     let mut reconciler = Reconciler {
+        recalled: None,
         node,
         own_id,
         running: BTreeMap::new(),
@@ -633,6 +659,7 @@ impl Reconciler {
     async fn round(&mut self) -> anyhow::Result<bool> {
         let desired = self.desired().await?;
         self.begin_guarding(&desired);
+        self.check_recalled(&desired).await?;
         let mut changed = self.check_exits().await;
 
         // Replicas started before the network was up, or in a subnet this
@@ -683,7 +710,8 @@ impl Reconciler {
         let now = Instant::now();
         for desired in &starts {
             let key = (desired.container.clone(), desired.replica);
-            let waits = self.starting.contains_key(&key)
+            let waits = self.is_recalled(&key, desired.fencing)
+                || self.starting.contains_key(&key)
                 || self
                     .failed
                     .get(&key)
@@ -707,6 +735,52 @@ impl Reconciler {
         changed |= self.failed.len() != before;
         self.count_usage(&desired);
         Ok(changed)
+    }
+
+    /// Remembers in the first round what is placed here, and forgets it
+    /// once [`may_recall`] allows it.
+    async fn check_recalled(&mut self, desired: &[DesiredReplica]) -> anyhow::Result<()> {
+        let recalled = self.recalled.get_or_insert_with(|| Recalled {
+            placements: desired
+                .iter()
+                .map(|d| ((d.container.clone(), d.replica), d.fencing))
+                .chain(
+                    self.running
+                        .iter()
+                        .map(|(key, running)| (key.clone(), running.fencing)),
+                )
+                .collect(),
+            since: Instant::now(),
+            majority_since: None,
+        });
+        if recalled.placements.is_empty() {
+            return Ok(());
+        }
+        if !self.node.sees_majority().await? {
+            recalled.majority_since = None;
+        } else if recalled.majority_since.is_none() {
+            recalled.majority_since = Some(Instant::now());
+        }
+        let members = crate::health::member_ids(&self.node.registry).await?;
+        if may_recall(
+            members.iter().all(|member| *member == self.own_id),
+            recalled.majority_since.map(|since| since.elapsed()),
+            recalled.since.elapsed(),
+        ) {
+            recalled.placements.clear();
+        }
+        Ok(())
+    }
+
+    /// Whether the replica was placed here under `fencing` when the node
+    /// started, and the node cannot tell yet whether it still is.
+    fn is_recalled(&self, key: &Key, fencing: u64) -> bool {
+        self.recalled.as_ref().is_some_and(|recalled| {
+            recalled
+                .placements
+                .iter()
+                .any(|(known, under)| known == key && *under == fencing)
+        })
     }
 
     /// Tells the firewall what ran before the daemon started, once. A
@@ -807,7 +881,10 @@ impl Reconciler {
             .iter()
             .filter(|(key, exits)| {
                 exits.again.is_some_and(|again| again <= now)
-                    && self.running.contains_key(*key)
+                    && self
+                        .running
+                        .get(*key)
+                        .is_some_and(|running| !self.is_recalled(key, running.fencing))
                     && !self.starting.contains_key(*key)
             })
             .map(|(key, _)| key.clone())
@@ -1120,6 +1197,16 @@ mod tests {
             power: None,
             egress: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_returning_node_waits_for_the_others_before_it_starts_what_it_ran() {
+        let secs = Duration::from_secs;
+        assert!(may_recall(true, None, secs(0)));
+        assert!(!may_recall(false, None, secs(29)));
+        assert!(!may_recall(false, Some(secs(1)), secs(6)));
+        assert!(may_recall(false, Some(secs(5)), secs(7)));
+        assert!(may_recall(false, None, secs(30)));
     }
 
     fn desired(name: &str, replica: u32, fencing: u64) -> DesiredReplica {

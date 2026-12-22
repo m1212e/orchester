@@ -202,14 +202,55 @@ impl RequestHandler for DnsHandler {
     }
 }
 
-/// The host's resolvers, from `/etc/resolv.conf`.
-pub(crate) struct HostUpstream(hickory_resolver::TokioResolver);
+const RESOLV_CONF: &str = "/etc/resolv.conf";
+
+/// The host's resolvers, from `/etc/resolv.conf`, read again when the file
+/// changes: a laptop moves to another network, or the network comes up
+/// after the daemon.
+pub(crate) struct HostUpstream {
+    current: std::sync::Mutex<Resolvers>,
+}
+
+#[derive(Default)]
+struct Resolvers {
+    /// When the file they come from was changed.
+    changed: Option<std::time::SystemTime>,
+    resolver: Option<hickory_resolver::TokioResolver>,
+}
 
 impl HostUpstream {
-    pub(crate) fn from_system() -> anyhow::Result<Self> {
-        Ok(Self(
-            hickory_resolver::TokioResolver::builder_tokio()?.build()?,
-        ))
+    pub(crate) fn from_system() -> Self {
+        let upstream = Self {
+            current: Default::default(),
+        };
+        upstream.resolver();
+        upstream
+    }
+
+    /// The resolvers the file names now; `None` while it names none.
+    fn resolver(&self) -> Option<hickory_resolver::TokioResolver> {
+        let changed = std::fs::metadata(RESOLV_CONF)
+            .and_then(|file| file.modified())
+            .ok();
+        let mut current = self.current.lock().expect("resolvers lock");
+        if current.resolver.is_none() || current.changed != changed {
+            let read = hickory_resolver::TokioResolver::builder_tokio()
+                .and_then(|builder| builder.build());
+            match read {
+                Ok(resolver) => {
+                    *current = Resolvers {
+                        changed,
+                        resolver: Some(resolver),
+                    }
+                }
+                Err(e) if current.changed != changed => {
+                    tracing::warn!(error = %e, "cannot read the host's resolvers; other names than those under internal. do not resolve");
+                    current.changed = changed;
+                }
+                Err(_) => {}
+            }
+        }
+        current.resolver.clone()
     }
 }
 
@@ -217,7 +258,10 @@ impl Upstream for HostUpstream {
     fn lookup(&self, name: Name, record_type: RecordType) -> BoxFuture<'_, Answer> {
         Box::pin(async move {
             use hickory_resolver::net::{DnsError, NetError};
-            match self.0.lookup(name, record_type).await {
+            let Some(resolver) = self.resolver() else {
+                return Answer::Code(ResponseCode::ServFail);
+            };
+            match resolver.lookup(name, record_type).await {
                 Ok(lookup) => Answer::Records(lookup.answers().to_vec()),
                 Err(NetError::Dns(DnsError::NoRecordsFound(none))) => match none.response_code {
                     ResponseCode::NoError => Answer::Records(Vec::new()),

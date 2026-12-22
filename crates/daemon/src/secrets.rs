@@ -286,7 +286,7 @@ pub(crate) async fn run(
         }
         tokio::select! {
             changed = snapshots.changed() => if changed.is_err() { return },
-            _ = wraps.next() => {}
+            event = wraps.next() => if event.is_none() { return },
             _ = every.tick() => {}
         }
     }

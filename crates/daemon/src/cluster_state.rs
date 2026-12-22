@@ -218,7 +218,9 @@ impl ClusterState {
                         }
                         None => anyhow::bail!("the registry stopped"),
                     },
-                    _ = fetched.next() => {}
+                    event = fetched.next() => if event.is_none() {
+                        anyhow::bail!("the registry stopped");
+                    }
                 }
             }
         };
