@@ -749,6 +749,15 @@ delete earlier entries. Format:
 - Verified: `just check`; `power.rs` with its clusters in parallel: before 4 of 8 + 3 of 9 debug runs failed; after 8 of 8 (first fix) and 8 of 8 with the final build (4 of them under load from the affected tests). The six other affected tests together, with `power.rs` in parallel, 4 rounds: 24 of 24 passed (before the last three fixes, `a_removed_node…` failed 4 of 4, `an_upgrade_rolls…` 2 of 2, the partition test 1 of 4). Full e2e (`--no-fail-fast`): 55 passed, only the three host-limited tests failed.
 - Not fixed: `cluster upgrade --status` can answer "No upgrade published" from a node that just restarted (the control server answers before the state is folded); seen once in `an_upgrade_rolls_through_all_nodes`.
 
+## 2026-12-22 14:14 UTC — FIX: orchester id waits for a starting daemon
+- CI's e2e run on b5400d2 failed `a_machine_joins_over_ssh`, `a_node_does_not_join_a_second_cluster` and `nodes_lists_all_members` with "Could not reach the daemon, and could not read the database instead: Database already open". The daemon holds the database from its start, but on a slow runner it listens on the control socket only after more than the 2 s `orchester id` waited.
+- `orchester id` now keeps trying the socket and the database for up to 30 s while the database is locked; other errors fail at once. `db::is_already_open` is shared with `Db::open_waiting`.
+- Test: `id::tests::node_info_waits_for_a_starting_daemon` (holds the database 4 s), red before the change.
+
+## 2026-12-22 14:27 UTC — FIX: e2e nodes enable cgroup controllers despite health checks
+- CI (cgroup v2) e2e on 8248eb1: node3 of `a_join_token_only_works_for_the_node_it_was_signed_for` exited at start with "sed: couldn't flush stdout: Device or resource busy". The entrypoint moves every process out of the root cgroup and then writes `cgroup.subtree_control`; a Docker health check process started in between makes the write fail with EBUSY.
+- `node-entrypoint` now moves the processes and writes again, up to 50 times 100 ms apart. Not reproducible here (this host is cgroup v1, see S3); CI proves it.
+
 ## 2026-12-22 — design pass D19 (supervised)
 - Added the node image orchester-os: `orchester.md` §27, specs S5 and D19.1–D19.11 in Part IV, Q77–Q82 in Part V, and 12 tasks. S5, D19.1–D19.5, D19.8 and D19.10 are `todo`; D19.6, D19.7 and D19.9 wait for the S5 findings, D19.11 is supervised.
 - Added `just os-image`, `just os-test` and CI's `os` job, which does nothing until D19.1 adds `nix/default.nix`.

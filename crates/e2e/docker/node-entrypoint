@@ -29,10 +29,21 @@ if [ -n "${CONTAINERD:-}" ]; then
     # if no process sits in this container's root cgroup, so move there into
     # a child first, as docker's own dind entrypoint does.
     if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+        # Docker's health checks start processes in the root cgroup at any
+        # time, and one landing between the move and the write fails it with
+        # EBUSY, so move and write again until it holds.
         mkdir -p /sys/fs/cgroup/init
-        xargs -rn1 </sys/fs/cgroup/cgroup.procs >/sys/fs/cgroup/init/cgroup.procs 2>/dev/null || true
-        sed -e 's/ / +/g' -e 's/^/+/' </sys/fs/cgroup/cgroup.controllers \
-            >/sys/fs/cgroup/cgroup.subtree_control || exit 1
+        controllers=$(sed -e 's/ / +/g' -e 's/^/+/' </sys/fs/cgroup/cgroup.controllers)
+        enabled=
+        for _ in $(seq 1 50); do
+            xargs -rn1 </sys/fs/cgroup/cgroup.procs >/sys/fs/cgroup/init/cgroup.procs 2>/dev/null || true
+            if echo "$controllers" >/sys/fs/cgroup/cgroup.subtree_control 2>/dev/null; then
+                enabled=1
+                break
+            fi
+            sleep 0.1
+        done
+        [ -n "$enabled" ] || { echo "could not enable the cgroup controllers" >&2; exit 1; }
     fi
     # Docker may hand its client's proxy settings to the container; the
     # registry is local.
