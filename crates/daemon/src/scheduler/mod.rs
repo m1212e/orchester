@@ -59,10 +59,19 @@ async fn plan_once(
         .filter_map(|member| Some((*member, tracker.capacity(*member)?)))
         .collect();
     capacity.insert(own_id, node.own_capacity());
+    // An asleep node keeps what it has, but takes nothing new and owns
+    // nothing (D14.5): as if it were suspect.
+    let liveness = |member| {
+        if tracker.is_asleep(member) {
+            types::Liveness::Suspect
+        } else {
+            tracker.liveness(member)
+        }
+    };
     let written = owner::plan(
         &snapshot,
         &placements,
-        &|member| tracker.liveness(member),
+        &liveness,
         &capacity,
         &members,
         own_id,
@@ -70,6 +79,48 @@ async fn plan_once(
         &names,
         &node_states,
     );
+    let asleep: Vec<PublicKey> = members
+        .iter()
+        .copied()
+        .filter(|member| tracker.is_asleep(*member))
+        .collect();
+    if !asleep.is_empty() {
+        let alive: Vec<PublicKey> = members
+            .iter()
+            .copied()
+            .filter(|member| liveness(*member) == types::Liveness::Alive)
+            .collect();
+        let mut unplaced: std::collections::BTreeSet<ContainerPath> = written
+            .iter()
+            .filter(|placement| placement.node.is_none())
+            .map(|placement| placement.container.clone())
+            .collect();
+        unplaced.extend(
+            placements
+                .iter()
+                .filter(|placement| {
+                    placement.node.is_none()
+                        && owner::owner(&placement.container, &alive) == Some(own_id)
+                })
+                .map(|placement| placement.container.clone()),
+        );
+        for target in owner::to_wake(
+            &snapshot,
+            &unplaced,
+            &members,
+            &names,
+            &asleep,
+            &node_states,
+        ) {
+            crate::power::wake::wake(
+                node,
+                &node.host,
+                target,
+                "a replica has nowhere else to run",
+            )
+            .await;
+        }
+    }
     let now = Instant::now();
     drained.retain(|_, at| now.duration_since(*at) < DRAIN_EVERY);
     for placement in written {

@@ -58,6 +58,12 @@ pub(crate) enum HealthMessage {
         free_cpu_millicores: u32,
         containers: u32,
     },
+    /// Wake the node (D14.5): a member on its subnet sends the magic
+    /// packet, or runs its wake hook.
+    Wake { node: [u8; 32] },
+    /// An admin's signed request that a node sleeps (D14.5): a postcard
+    /// `Statement<SleepClaims>`, checked by the node it names.
+    Sleep { statement: Vec<u8> },
 }
 
 impl HealthMessage {

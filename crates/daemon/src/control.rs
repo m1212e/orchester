@@ -104,9 +104,35 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = anyhow::Result<Vec<types::VersionEntry>>> + Send;
     /// The applied cluster config (D14.3).
     fn cluster_config(&self) -> Option<types::ClusterConfig>;
+    /// Wakes a member (D14.5).
+    fn wake_node(&self, node: [u8; 32]) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// Passes a sleep request on to the members (D14.5).
+    fn sleep_node(&self, statement: Vec<u8>) -> impl Future<Output = ()> + Send;
+    /// The members' power reports (D14.5).
+    fn power_states(&self) -> impl Future<Output = anyhow::Result<Vec<types::PowerReport>>> + Send;
 }
 
 impl Cluster for Node {
+    async fn wake_node(&self, node: [u8; 32]) -> anyhow::Result<()> {
+        let target = PublicKey::from_bytes(&node)?;
+        if !crate::health::member_ids(&self.registry)
+            .await?
+            .contains(&target)
+        {
+            anyhow::bail!("{target} is not a member of the cluster");
+        }
+        crate::power::wake::wake(self, &self.host, target, "an admin asked for it").await;
+        Ok(())
+    }
+
+    async fn sleep_node(&self, statement: Vec<u8>) {
+        crate::power::wake::request_sleep(self, &self.host, self.cluster_id, statement).await;
+    }
+
+    async fn power_states(&self) -> anyhow::Result<Vec<types::PowerReport>> {
+        Ok(self.registry.power_reports().await?.into_values().collect())
+    }
+
     fn cluster_config(&self) -> Option<types::ClusterConfig> {
         self.state
             .snapshot()
@@ -644,6 +670,22 @@ pub(crate) async fn respond(
         ControlRequest::ClusterConfig => ControlResponse::ClusterConfig {
             config: cluster.cluster_config(),
         },
+        ControlRequest::WakeNode { node } => match cluster.wake_node(node).await {
+            Ok(()) => ControlResponse::WakeSent,
+            Err(e) => ControlResponse::Error {
+                message: format!("{e:#}"),
+            },
+        },
+        ControlRequest::SleepNode { statement } => {
+            cluster.sleep_node(statement).await;
+            ControlResponse::SleepSent
+        }
+        ControlRequest::PowerStates => match cluster.power_states().await {
+            Ok(reports) => ControlResponse::PowerStates { reports },
+            Err(e) => ControlResponse::Error {
+                message: format!("{e:#}"),
+            },
+        },
     }
 }
 
@@ -837,6 +879,31 @@ pub async fn add_blob(path: &Path, file: &Path) -> anyhow::Result<([u8; 32], u64
 pub async fn upgrade_status(path: &Path) -> anyhow::Result<Vec<types::VersionEntry>> {
     match request(path, &ControlRequest::UpgradeStatus).await? {
         ControlResponse::UpgradeStatus { nodes } => Ok(nodes),
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` to wake `node` (D14.5).
+pub async fn wake_node(path: &Path, node: [u8; 32]) -> anyhow::Result<()> {
+    match request(path, &ControlRequest::WakeNode { node }).await? {
+        ControlResponse::WakeSent => Ok(()),
+        response => unexpected(response),
+    }
+}
+
+/// Hands the daemon listening on `path` a sleep request (D14.5).
+pub async fn sleep_node(path: &Path, statement: Vec<u8>) -> anyhow::Result<()> {
+    match request(path, &ControlRequest::SleepNode { statement }).await? {
+        ControlResponse::SleepSent => Ok(()),
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` for the members' power reports
+/// (D14.5).
+pub async fn power_states(path: &Path) -> anyhow::Result<Vec<types::PowerReport>> {
+    match request(path, &ControlRequest::PowerStates).await? {
+        ControlResponse::PowerStates { reports } => Ok(reports),
         response => unexpected(response),
     }
 }
@@ -1161,6 +1228,16 @@ pub(crate) mod tests {
 
         fn cluster_config(&self) -> Option<types::ClusterConfig> {
             None
+        }
+
+        async fn wake_node(&self, _node: [u8; 32]) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn sleep_node(&self, _statement: Vec<u8>) {}
+
+        async fn power_states(&self) -> anyhow::Result<Vec<types::PowerReport>> {
+            Ok(Vec::new())
         }
     }
 

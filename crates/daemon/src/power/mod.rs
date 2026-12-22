@@ -6,6 +6,7 @@ pub(crate) mod idle;
 pub(crate) mod logind;
 pub(crate) mod magic;
 pub(crate) mod policy;
+pub(crate) mod wake;
 
 use std::sync::Arc;
 use types::{
@@ -372,6 +373,7 @@ mod tests {
 
     impl PowerControl for FakePower {
         fn suspend(&self) -> BoxFuture<'_, Result<(), PowerError>> {
+            self.log.lock().unwrap().push("suspend".into());
             Box::pin(async { Ok(()) })
         }
 
@@ -405,6 +407,192 @@ mod tests {
                 Ok(signals)
             })
         }
+    }
+
+    /// A waker that records whom it woke.
+    #[derive(Default)]
+    struct FakeWaker(Mutex<Vec<[u8; 32]>>);
+
+    impl Waker for FakeWaker {
+        fn wake<'a>(&'a self, target: &'a PowerReport) -> BoxFuture<'a, Result<(), PowerError>> {
+            self.0.lock().unwrap().push(target.node_id);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn report(state: PowerState, since_ms: u64, subnets: &[(&str, u8)]) -> PowerReport {
+        PowerReport {
+            node_id: *iroh::SecretKey::generate().public().as_bytes(),
+            state,
+            since_ms,
+            mac: Some([2, 0, 0, 0, 0, 1]),
+            interface: Some("eth0".into()),
+            wol_armed: true,
+            subnets: subnets
+                .iter()
+                .map(|(address, len)| (address.parse().unwrap(), *len))
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wake_request_is_sent_by_a_member_on_the_same_subnet() {
+        let own = vec![("192.168.1.0".parse().unwrap(), 24)];
+        let target = report(PowerState::Asleep, 0, &[("192.168.1.0", 24)]);
+        let waker = FakeWaker::default();
+        assert!(wake::send_wake(&own, &target, &waker, None).await.unwrap());
+        assert_eq!(*waker.0.lock().unwrap(), [target.node_id]);
+
+        // A member on another subnet cannot reach it with a broadcast.
+        let elsewhere = report(PowerState::Asleep, 0, &[("10.0.0.0", 24)]);
+        assert!(
+            !wake::send_wake(&own, &elsewhere, &waker, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(waker.0.lock().unwrap().len(), 1);
+
+        // A wake hook runs instead, with the target's id and MAC.
+        let hook = format!(
+            "test \"$ORCHESTER_WAKE_MAC\" = 02:00:00:00:00:01 && test \"$ORCHESTER_WAKE_NODE\" = {}",
+            iroh::PublicKey::from_bytes(&elsewhere.node_id).unwrap()
+        );
+        assert!(
+            wake::send_wake(&own, &elsewhere, &waker, Some(&hook))
+                .await
+                .unwrap()
+        );
+        assert!(
+            wake::send_wake(&own, &elsewhere, &waker, Some("exit 3"))
+                .await
+                .is_err()
+        );
+        assert_eq!(waker.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_node_asleep_for_a_day_gets_a_check_wake() {
+        let hour = 3600 * 1000;
+        let now = 100 * 24 * hour;
+        let day_and_hour = report(PowerState::Asleep, now - 25 * hour, &[]);
+        let night = report(PowerState::Asleep, now - 23 * hour, &[]);
+        let awake = report(PowerState::Awake, now - 48 * hour, &[]);
+        let id = |report: &PowerReport| iroh::PublicKey::from_bytes(&report.node_id).unwrap();
+        let reports: std::collections::BTreeMap<_, _> = [&day_and_hour, &night, &awake]
+            .into_iter()
+            .map(|report| (id(report), report.clone()))
+            .collect();
+        assert_eq!(
+            wake::check_wakes(&reports, now, wake::CHECK_WAKE_AFTER),
+            [id(&day_and_hour)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sleep_request_without_a_valid_statement_is_ignored() {
+        use crate::signed::{Endorsed, SleepClaims, Statement, tests::delegated};
+        use std::collections::BTreeSet;
+        let root = crate::signed::test_root_key();
+        let cluster_id =
+            crate::cluster_id::ClusterId::founded_by(iroh::SecretKey::generate().public());
+        let lan = ("192.168.1.0".parse().unwrap(), 24);
+        // Two nodes on one subnet; the other one keeps it awake.
+        let (keeper, own) = loop {
+            let (a, b) = (
+                iroh::SecretKey::generate().public(),
+                iroh::SecretKey::generate().public(),
+            );
+            if crate::scheduler::owner::rendezvous_order(&policy::subnet_key(lan), &[a, b])[0] == a
+            {
+                break (a, b);
+            }
+        };
+        let now = 2_000_000_000;
+        let claims = |node: iroh::PublicKey, expires_at| SleepClaims {
+            cluster_id,
+            node: *node.as_bytes(),
+            force: false,
+            expires_at,
+        };
+        let encode = |statement: &Statement<SleepClaims>| postcard::to_stdvec(statement).unwrap();
+        let root_signed = |claims: &SleepClaims| {
+            encode(&Statement::Root(crate::signed::Signed::sign(&root, claims)))
+        };
+        let revoked = BTreeSet::new();
+        let check = wake::SleepCheck {
+            root: root.public_key(),
+            revoked: &revoked,
+            cluster_id,
+            own,
+            now,
+        };
+        // An idle node that may sleep: the keeper of its subnet is awake.
+        let input = || policy::PolicyInput {
+            policy: types::PowerPolicy {
+                enabled: true,
+                ..Default::default()
+            },
+            idle_since: None,
+            own_work: false,
+            inhibitors_or_sessions: false,
+            holding_containers: false,
+            island: vec![(keeper, vec![lan], PowerState::Awake, types::Liveness::Alive)],
+            own_subnets: vec![lan],
+            own,
+            has_wake_hook: false,
+        };
+        let power = FakePower::new();
+        let reason = SleepReason::default();
+        let suspends = |power: &FakePower| power.log().iter().filter(|e| *e == "suspend").count();
+
+        let unsigned = b"not a statement".to_vec();
+        let (no_right_key, no_right) = delegated(&root, "right(\"deploy\");\nall_spaces(true);");
+        let without_nodes = encode(&Statement::Endorsed(Endorsed::sign(
+            &no_right_key,
+            no_right,
+            &claims(own, now + 60),
+        )));
+        let other_key = crate::signed::test_root_key();
+        let by_another_root = encode(&Statement::Root(crate::signed::Signed::sign(
+            &other_key,
+            &claims(own, now + 60),
+        )));
+        for (what, statement) in [
+            ("unsigned", unsigned),
+            ("signed by a key without nodes", without_nodes),
+            ("signed by another root key", by_another_root),
+            ("for another node", root_signed(&claims(keeper, now + 60))),
+            ("expired", root_signed(&claims(own, now - 1))),
+            ("too far ahead", root_signed(&claims(own, now + 600))),
+        ] {
+            let slept = wake::obey_sleep(&statement, &check, Some(input()), &power, &reason).await;
+            assert!(!slept, "{what}");
+            assert_eq!(suspends(&power), 0, "{what}");
+        }
+
+        // A valid one from a key with `nodes` for all spaces does.
+        let (nodes_key, nodes_token) = delegated(&root, "right(\"nodes\");\nall_spaces(true);");
+        let endorsed = encode(&Statement::Endorsed(Endorsed::sign(
+            &nodes_key,
+            nodes_token,
+            &claims(own, now + 60),
+        )));
+        assert!(wake::obey_sleep(&endorsed, &check, Some(input()), &power, &reason).await);
+        assert_eq!(suspends(&power), 1);
+        // Not while a container holds it, unless forced.
+        let mut held = input();
+        held.holding_containers = true;
+        assert!(!wake::obey_sleep(&endorsed, &check, Some(held.clone()), &power, &reason).await);
+        let forced = root_signed(&SleepClaims {
+            force: true,
+            ..claims(own, now + 60)
+        });
+        assert!(wake::obey_sleep(&forced, &check, Some(held), &power, &reason).await);
+        // Never during its own work.
+        let mut working = input();
+        working.own_work = true;
+        assert!(!wake::obey_sleep(&forced, &check, Some(working), &power, &reason).await);
+        assert_eq!(suspends(&power), 2);
     }
 
     #[test]

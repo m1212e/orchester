@@ -105,6 +105,14 @@ pub enum ControlRequest {
     UpgradeStatus,
     /// Asks for the applied cluster config (D14.3).
     ClusterConfig,
+    /// Wakes a node (D14.5): this node, and the members on the node's
+    /// subnet it relays the request to, send the magic packet.
+    WakeNode { node: [u8; 32] },
+    /// An admin's signed request that a node sleeps (D14.5): a postcard
+    /// `Statement<SleepClaims>`, relayed to the node it names.
+    SleepNode { statement: Vec<u8> },
+    /// Asks for the members' power reports (D14.5).
+    PowerStates,
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -200,6 +208,14 @@ pub enum ControlResponse {
     /// The applied cluster config; `None` before the first (D14.3).
     ClusterConfig {
         config: Option<crate::ClusterConfig>,
+    },
+    /// The wake was sent (D14.5).
+    WakeSent,
+    /// The sleep request was passed on (D14.5).
+    SleepSent,
+    /// The members' power reports (D14.5).
+    PowerStates {
+        reports: Vec<crate::PowerReport>,
     },
 }
 

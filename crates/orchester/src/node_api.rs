@@ -46,6 +46,12 @@ pub(crate) trait NodeApi {
     async fn upgrade_status(&self) -> anyhow::Result<Vec<types::VersionEntry>>;
     /// The applied cluster config (D14.3).
     async fn cluster_config(&self) -> anyhow::Result<Option<types::ClusterConfig>>;
+    /// Wakes a member (D14.5).
+    async fn wake_node(&self, node: [u8; 32]) -> anyhow::Result<()>;
+    /// Hands the node a sleep request (D14.5).
+    async fn sleep_node(&self, statement: Vec<u8>) -> anyhow::Result<()>;
+    /// The members' power reports (D14.5).
+    async fn power_states(&self) -> anyhow::Result<Vec<types::PowerReport>>;
 }
 
 /// The daemon on this machine, through its control socket.
@@ -119,6 +125,18 @@ impl NodeApi for ControlSocket {
 
     async fn cluster_config(&self) -> anyhow::Result<Option<types::ClusterConfig>> {
         control::cluster_config(&self.0).await
+    }
+
+    async fn wake_node(&self, node: [u8; 32]) -> anyhow::Result<()> {
+        control::wake_node(&self.0, node).await
+    }
+
+    async fn sleep_node(&self, statement: Vec<u8>) -> anyhow::Result<()> {
+        control::sleep_node(&self.0, statement).await
+    }
+
+    async fn power_states(&self) -> anyhow::Result<Vec<types::PowerReport>> {
+        control::power_states(&self.0).await
     }
 }
 
@@ -266,6 +284,30 @@ impl NodeApi for IrohClient {
     async fn cluster_config(&self) -> anyhow::Result<Option<types::ClusterConfig>> {
         match self.request(&ControlRequest::ClusterConfig).await? {
             ControlResponse::ClusterConfig { config } => Ok(config),
+            response => unexpected(response),
+        }
+    }
+
+    async fn wake_node(&self, node: [u8; 32]) -> anyhow::Result<()> {
+        match self.request(&ControlRequest::WakeNode { node }).await? {
+            ControlResponse::WakeSent => Ok(()),
+            response => unexpected(response),
+        }
+    }
+
+    async fn sleep_node(&self, statement: Vec<u8>) -> anyhow::Result<()> {
+        match self
+            .request(&ControlRequest::SleepNode { statement })
+            .await?
+        {
+            ControlResponse::SleepSent => Ok(()),
+            response => unexpected(response),
+        }
+    }
+
+    async fn power_states(&self) -> anyhow::Result<Vec<types::PowerReport>> {
+        match self.request(&ControlRequest::PowerStates).await? {
+            ControlResponse::PowerStates { reports } => Ok(reports),
             response => unexpected(response),
         }
     }

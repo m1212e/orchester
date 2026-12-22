@@ -61,8 +61,13 @@ pub(crate) struct Node {
     pub(crate) own_work: crate::power::idle::OwnWork,
     /// `[power] wake_hook` of the node's own config (D14.3).
     pub(crate) wake_hook: Option<String>,
+    /// When this node last sent a wake to each node (D14.5).
+    pub(crate) wakes: crate::power::wake::Wakes,
+    /// What this machine reports about its power (D14.2).
+    pub(crate) host: crate::power::Host,
+    /// The cluster this node is a member of.
+    pub(crate) cluster_id: crate::cluster_id::ClusterId,
     /// Wakes other machines (D14.1).
-    #[allow(dead_code)] // Waking nodes (D14.5) uses it.
     pub(crate) waker: Arc<dyn types::Waker>,
 }
 

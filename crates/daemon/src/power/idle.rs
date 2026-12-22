@@ -38,99 +38,125 @@ impl Drop for WorkGuard {
     }
 }
 
+/// What [`decide`] needs, as this node sees it now, with `idle_since`
+/// unset; `None` when the node has no power policy or is asleep already
+/// (the fake keeps running while "asleep").
+pub(crate) async fn gather(
+    node: &Node,
+    host: &Host,
+    snapshot: &state::Snapshot,
+) -> Option<PolicyInput> {
+    let own = node.endpoint.id();
+    let policy = super::own_policy(node, snapshot).await?;
+    let reports = match node.registry.power_reports().await {
+        Ok(reports) => reports,
+        Err(e) => {
+            tracing::debug!(error = %e, "could not read the power reports");
+            return None;
+        }
+    };
+    if reports
+        .get(&own)
+        .is_some_and(|report| report.state == PowerState::Asleep)
+    {
+        return None;
+    }
+    let (holding_containers, own_work, inhibitors_or_sessions) =
+        tokio::join!(holding_containers(node, snapshot), own_work(node), async {
+            node.power.held_by_others().await.unwrap_or(false)
+        },);
+    let island = {
+        let tracker = node.health.lock().expect("tracker lock is not poisoned");
+        reports
+            .iter()
+            .filter(|(id, report)| {
+                **id != own && report.subnets.iter().any(|s| host.subnets.contains(s))
+            })
+            .map(|(id, report)| {
+                let liveness = tracker.liveness(*id);
+                (*id, report.subnets.clone(), report.state, liveness)
+            })
+            .collect::<Vec<IslandMember>>()
+    };
+    Some(PolicyInput {
+        policy,
+        idle_since: None,
+        own_work,
+        inhibitors_or_sessions,
+        holding_containers,
+        island,
+        own_subnets: host.subnets.clone(),
+        own,
+        has_wake_hook: node.wake_hook.is_some(),
+    })
+}
+
+/// Suspends (or hibernates, per the policy) if [`decide`] allows it, with
+/// `why` as the reason in the log; returns whether it asked to sleep.
+pub(crate) async fn act(
+    power: &dyn types::PowerControl,
+    sleep_reason: &super::SleepReason,
+    input: &PolicyInput,
+    why: &str,
+) -> bool {
+    match decide(input) {
+        Decision::StayAwake(reason) => {
+            tracing::info!(%reason, "staying awake");
+            false
+        }
+        Decision::Suspend => {
+            *sleep_reason
+                .lock()
+                .expect("sleep reason lock is not poisoned") = Some(why.to_owned());
+            let slept = match input.policy.mode {
+                PowerMode::Suspend => power.suspend().await,
+                PowerMode::Hibernate => power.hibernate().await,
+            };
+            if let Err(e) = slept {
+                tracing::warn!(error = %e, "could not put this node to sleep");
+                sleep_reason
+                    .lock()
+                    .expect("sleep reason lock is not poisoned")
+                    .take();
+                return false;
+            }
+            true
+        }
+    }
+}
+
 /// Checks every 30 s and suspends (or hibernates) once [`decide`] allows
 /// it.
 pub(crate) async fn run(node: Node, host: Host) {
-    let own = node.endpoint.id();
     let mut idle_from: Option<Instant> = None;
     let mut last_reason = String::new();
     let mut tick = tokio::time::interval(CHECK_EVERY);
     loop {
         tick.tick().await;
         let snapshot = node.state.snapshot();
-        let Some(policy) = super::own_policy(&node, &snapshot).await else {
+        let Some(mut input) = gather(&node, &host, &snapshot).await else {
             idle_from = None;
             continue;
         };
-        let reports = match node.registry.power_reports().await {
-            Ok(reports) => reports,
-            Err(e) => {
-                tracing::debug!(error = %e, "could not read the power reports");
-                continue;
-            }
-        };
-        // Asleep already (the fake keeps running while "asleep").
-        if reports
-            .get(&own)
-            .is_some_and(|report| report.state == PowerState::Asleep)
-        {
-            idle_from = None;
-            continue;
-        }
-        let (holding_containers, own_work, inhibitors_or_sessions) = tokio::join!(
-            holding_containers(&node, &snapshot),
-            own_work(&node),
-            async { node.power.held_by_others().await.unwrap_or(false) },
-        );
-        let busy = holding_containers || own_work || inhibitors_or_sessions;
         let now = Instant::now();
-        if busy {
+        if input.own_work || input.inhibitors_or_sessions || input.holding_containers {
             idle_from = None;
         } else {
             idle_from.get_or_insert(now);
         }
-        let island = {
-            let tracker = node.health.lock().expect("tracker lock is not poisoned");
-            reports
-                .iter()
-                .filter(|(id, report)| {
-                    **id != own && report.subnets.iter().any(|s| host.subnets.contains(s))
-                })
-                .map(|(id, report)| {
-                    let liveness = tracker.liveness(*id);
-                    (*id, report.subnets.clone(), report.state, liveness)
-                })
-                .collect::<Vec<IslandMember>>()
-        };
-        let input = PolicyInput {
-            policy,
-            idle_since: idle_from.map(|from| now.saturating_duration_since(from)),
-            own_work,
-            inhibitors_or_sessions,
-            holding_containers,
-            island,
-            own_subnets: host.subnets.clone(),
-            own,
-            has_wake_hook: node.wake_hook.is_some(),
-        };
-        match decide(&input) {
-            Decision::StayAwake(reason) => {
-                if reason != last_reason {
-                    tracing::debug!(%reason, "staying awake");
-                    last_reason = reason;
-                }
+        input.idle_since = idle_from.map(|from| now.saturating_duration_since(from));
+        if let Decision::StayAwake(reason) = decide(&input) {
+            if reason != last_reason {
+                tracing::info!(%reason, "staying awake");
+                last_reason = reason;
             }
-            Decision::Suspend => {
-                let idle = input.idle_since.unwrap_or_default();
-                *node
-                    .sleep_reason
-                    .lock()
-                    .expect("sleep reason lock is not poisoned") =
-                    Some(format!("idle for {}", humanize(idle)));
-                let slept = match policy.mode {
-                    PowerMode::Suspend => node.power.suspend().await,
-                    PowerMode::Hibernate => node.power.hibernate().await,
-                };
-                if let Err(e) = slept {
-                    tracing::warn!(error = %e, "could not put this node to sleep");
-                    node.sleep_reason
-                        .lock()
-                        .expect("sleep reason lock is not poisoned")
-                        .take();
-                }
-                // After the resume, idleness counts anew.
-                idle_from = None;
-            }
+            continue;
+        }
+        let idle = input.idle_since.unwrap_or_default();
+        let why = format!("idle for {}", humanize(idle));
+        if act(&*node.power, &node.sleep_reason, &input, &why).await {
+            // After the resume, idleness counts anew.
+            idle_from = None;
         }
     }
 }

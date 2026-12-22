@@ -211,6 +211,55 @@ pub(crate) fn plan(
     written
 }
 
+/// The asleep members to wake for the containers in `unplaced` (D14.5):
+/// the one a container's pin names, if it is asleep; for one without a
+/// pin, the asleep member first in its rendezvous order that takes
+/// containers (not enough awake capacity).
+pub(crate) fn to_wake(
+    snapshot: &Snapshot,
+    unplaced: &std::collections::BTreeSet<ContainerPath>,
+    members: &[PublicKey],
+    names: &BTreeMap<PublicKey, String>,
+    asleep: &[PublicKey],
+    node_states: &BTreeMap<PublicKey, NodeState>,
+) -> std::collections::BTreeSet<PublicKey> {
+    let mut wake = std::collections::BTreeSet::new();
+    let containers = snapshot
+        .deployments
+        .values()
+        .flat_map(|deployment| deployment.containers.iter());
+    for container in containers {
+        let path = container.path();
+        if !unplaced.contains(&path) {
+            continue;
+        }
+        match effective_pin(snapshot, container)
+            .as_ref()
+            .map(|pin| resolve_pin(pin, members, names))
+        {
+            Some(Ok(Some(pinned))) => {
+                if asleep.contains(&pinned) {
+                    wake.insert(pinned);
+                }
+            }
+            Some(Err(_)) => {}
+            Some(Ok(None)) | None => {
+                let open: Vec<PublicKey> = asleep
+                    .iter()
+                    .copied()
+                    .filter(|node| {
+                        node_states.get(node).copied().unwrap_or_default() == NodeState::Active
+                    })
+                    .collect();
+                if let Some(first) = rendezvous_order(path.to_string().as_bytes(), &open).first() {
+                    wake.insert(*first);
+                }
+            }
+        }
+    }
+    wake
+}
+
 /// Unplaces the placed replicas at or above `replicas`.
 fn unplace_extra(
     existing: &BTreeMap<u32, &Placement>,

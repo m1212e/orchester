@@ -46,11 +46,25 @@ pub async fn handle(args: &NodesArgs, config: &AppConfig) -> anyhow::Result<()> 
 async fn table_of(node: &impl NodeApi) -> anyhow::Result<String> {
     match node.node_status().await {
         // A node without a network, or one that does not know `NetPaths`
-        // yet, gets no NET column.
-        Ok(nodes) => Ok(match node.net_paths().await {
-            Ok(paths) if !paths.0.is_empty() => render_with_paths(&nodes, &paths),
-            _ => render_status(&nodes),
-        }),
+        // yet, gets no NET column; one that does not know `PowerStates`
+        // yet, or knows no power report, no POWER column (D14.5).
+        Ok(nodes) => {
+            let paths = match node.net_paths().await {
+                Ok(paths) if !paths.0.is_empty() => Some(paths),
+                _ => None,
+            };
+            let power = match node.power_states().await {
+                Ok(reports) if !reports.is_empty() => Some(reports),
+                _ => None,
+            };
+            Ok(match (paths, power) {
+                (paths, Some(reports)) => {
+                    render_with_power(&nodes, paths.as_ref(), &reports, now_ms())
+                }
+                (Some(paths), None) => render_with_paths(&nodes, &paths),
+                (None, None) => render_status(&nodes),
+            })
+        }
         Err(status_error) => match node.nodes().await {
             Ok(nodes) => Ok(render(&nodes)),
             Err(_) => Err(status_error),
@@ -114,11 +128,52 @@ fn render_status(nodes: &[NodeStatusEntry]) -> String {
     render_rows(nodes)
 }
 
-/// [`render_status`] with a NET column last (D6.7): the path the asked
-/// node's overlay traffic takes to each node.
-fn render_with_paths(nodes: &[NodeStatusEntry], paths: &types::NetPaths) -> String {
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// A node's POWER column (D14.5): `awake`, `asleep 2h` (how long, in its
+/// largest unit), or `-` without a report.
+pub(crate) fn power_text(report: Option<&types::PowerReport>, now_ms: u64) -> String {
+    let Some(report) = report else {
+        return "-".to_owned();
+    };
+    match report.state {
+        types::PowerState::Awake => "awake".to_owned(),
+        types::PowerState::Asleep => {
+            let secs = now_ms.saturating_sub(report.since_ms) / 1000;
+            let since = match secs {
+                0..60 => format!("{secs}s"),
+                60..3600 => format!("{}m", secs / 60),
+                3600..172_800 => format!("{}h", secs / 3600),
+                _ => format!("{}d", secs / 86_400),
+            };
+            format!("asleep {since}")
+        }
+    }
+}
+
+/// [`render_status`], or [`render_with_paths`], with a POWER column after
+/// STATUS (D14.5).
+fn render_with_power(
+    nodes: &[NodeStatusEntry],
+    paths: Option<&types::NetPaths>,
+    reports: &[types::PowerReport],
+    now_ms: u64,
+) -> String {
+    let power = |id: &[u8; 32]| power_text(reports.iter().find(|r| r.node_id == *id), now_ms);
+    match paths {
+        Some(paths) => render_rows_full(nodes, Some(&net_of(paths)), Some(&power)),
+        None => render_rows_full(nodes, None, Some(&power)),
+    }
+}
+
+/// The NET column's text for each node id (D6.7).
+fn net_of(paths: &types::NetPaths) -> impl Fn(&[u8; 32]) -> String + '_ {
     let (paths, relayed) = paths;
-    let net = |id: &[u8; 32]| -> String {
+    move |id: &[u8; 32]| -> String {
         match paths
             .iter()
             .find(|(peer, _)| peer == id)
@@ -132,8 +187,13 @@ fn render_with_paths(nodes: &[NodeStatusEntry], paths: &types::NetPaths) -> Stri
                 Some((_, true)) => "iroh (relay)!".to_owned(),
             },
         }
-    };
-    render_rows_with(nodes, Some(&net))
+    }
+}
+
+/// [`render_status`] with a NET column last (D6.7): the path the asked
+/// node's overlay traffic takes to each node.
+fn render_with_paths(nodes: &[NodeStatusEntry], paths: &types::NetPaths) -> String {
+    render_rows_with(nodes, Some(&net_of(paths)))
 }
 
 fn render_rows(nodes: &[impl NodeRow]) -> String {
@@ -144,6 +204,14 @@ fn render_rows(nodes: &[impl NodeRow]) -> String {
 type NetOf<'a> = &'a dyn Fn(&[u8; 32]) -> String;
 
 fn render_rows_with(nodes: &[impl NodeRow], net: Option<NetOf<'_>>) -> String {
+    render_rows_full(nodes, net, None)
+}
+
+fn render_rows_full(
+    nodes: &[impl NodeRow],
+    net: Option<NetOf<'_>>,
+    power: Option<NetOf<'_>>,
+) -> String {
     let list = |items: Vec<String>| {
         if items.is_empty() {
             "-".to_owned()
@@ -156,13 +224,17 @@ fn render_rows_with(nodes: &[impl NodeRow], net: Option<NetOf<'_>>) -> String {
         .map(|node| {
             let entry = node.entry();
             let path = net.map(|net| net(&entry.node_id)).unwrap_or_default();
+            let status = match power {
+                Some(power) => format!("{:<7}  {:<10}", node.status(), power(&entry.node_id)),
+                None => node.status(),
+            };
             let id = iroh::PublicKey::from_bytes(&entry.node_id)
                 .map_or_else(|_| "(invalid node id)".to_owned(), |id| id.to_string());
             let addrs = entry.addrs.iter().map(ToString::to_string).collect();
             (
                 id,
                 node.name().unwrap_or("-").to_owned(),
-                node.status(),
+                status,
                 list(addrs),
                 list(entry.capabilities.clone()),
                 path,
@@ -171,9 +243,13 @@ fn render_rows_with(nodes: &[impl NodeRow], net: Option<NetOf<'_>>) -> String {
         .collect();
     rows.sort();
 
+    let status_header = match power {
+        Some(_) => format!("{:<7}  {:<10}", "STATUS", "POWER"),
+        None => "STATUS".to_owned(),
+    };
     let mut table = format!(
         "{:<64}  {:<16}  {:<7}  {:<30}  CAPABILITIES",
-        "NODE ID", "NAME", "STATUS", "ADDRESSES"
+        "NODE ID", "NAME", status_header, "ADDRESSES"
     );
     // NET starts after the longest capabilities.
     let width = rows
@@ -229,6 +305,55 @@ mod tests {
         assert!(table.contains("10.0.0.1:11204"));
         assert!(table.contains("containerd,wireguard"));
         assert!(lines.iter().any(|line| line.ends_with("  -")));
+    }
+
+    #[test]
+    fn the_power_column_shows_awake_or_how_long_asleep() {
+        let report = |state, since_ms| types::PowerReport {
+            node_id: [1; 32],
+            state,
+            since_ms,
+            mac: None,
+            interface: None,
+            wol_armed: false,
+            subnets: Vec::new(),
+        };
+        let now = 10_000_000_000;
+        let asleep = |secs: u64| report(types::PowerState::Asleep, now - secs * 1000);
+        assert_eq!(power_text(None, now), "-");
+        assert_eq!(
+            power_text(Some(&report(types::PowerState::Awake, 0)), now),
+            "awake"
+        );
+        assert_eq!(power_text(Some(&asleep(30)), now), "asleep 30s");
+        assert_eq!(power_text(Some(&asleep(300)), now), "asleep 5m");
+        assert_eq!(power_text(Some(&asleep(2 * 3600 + 59)), now), "asleep 2h");
+        assert_eq!(power_text(Some(&asleep(3 * 86_400)), now), "asleep 3d");
+
+        let node = NodeStatusEntry {
+            entry: entry(1, &[], &[]),
+            name: Some("node1".into()),
+            liveness: Liveness::Alive,
+            state: NodeState::Active,
+        };
+        let mut reports = vec![asleep(7200)];
+        reports[0].node_id = node.entry.node_id;
+        let table = render_with_power(&[node], None, &reports, now);
+        let lines: Vec<&str> = table.lines().collect();
+        let header: Vec<&str> = lines[0].split_whitespace().collect();
+        assert_eq!(
+            header,
+            [
+                "NODE",
+                "ID",
+                "NAME",
+                "STATUS",
+                "POWER",
+                "ADDRESSES",
+                "CAPABILITIES"
+            ]
+        );
+        assert!(lines[1].contains("alive    asleep 2h"), "{}", lines[1]);
     }
 
     #[test]

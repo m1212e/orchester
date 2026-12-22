@@ -43,6 +43,9 @@ pub(crate) struct DnsHandler {
     pub(crate) upstream: Arc<dyn Upstream>,
     /// The cluster's IPv6 /48, for the AAAA records (D6.9).
     pub(crate) v6_prefix: Ipv6Addr,
+    /// Told of every container a name of the zone is asked for, so a
+    /// container whose replicas all sleep gets woken (D14.5).
+    pub(crate) asked: Option<Arc<dyn Fn(types::ContainerPath) + Send + Sync>>,
 }
 
 impl DnsHandler {
@@ -63,6 +66,9 @@ impl DnsHandler {
         };
         let found = match super::zone::container_of(&asked) {
             Some(container) if crate::net::isolation::related(&space, &container.space) => {
+                if let Some(told) = &self.asked {
+                    told(container);
+                }
                 super::lock(&self.zone).lookup(&asked)
             }
             _ => Vec::new(),
@@ -248,6 +254,7 @@ mod tests {
             sources: Arc::new(move |source| sources.get(&source).cloned()),
             upstream,
             v6_prefix: "fd12:3456:789a::".parse().unwrap(),
+            asked: None,
         }
     }
 

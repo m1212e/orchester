@@ -83,6 +83,33 @@ const TCP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the node waits before asking the helper again for its port.
 const BIND_AGAIN_AFTER: Duration = Duration::from_secs(10);
 
+/// Wakes one node of `container`'s replicas when all of them sit on
+/// asleep nodes (D14.5).
+async fn wake_for(node: &Node, container: &types::ContainerPath) {
+    let Ok(placements) = node.placements.all().await else {
+        return;
+    };
+    let on: Vec<iroh::PublicKey> = placements
+        .iter()
+        .filter(|placement| placement.container == *container)
+        .filter_map(crate::placement::Placement::node_id)
+        .collect();
+    let target = {
+        let tracker = node.health.lock().expect("tracker lock is not poisoned");
+        if on.is_empty() || !on.iter().all(|n| tracker.is_asleep(*n)) {
+            return;
+        }
+        on[0]
+    };
+    crate::power::wake::wake(
+        node,
+        &node.host,
+        target,
+        "a name of its replicas was looked up",
+    )
+    .await;
+}
+
 /// Runs the resolver on UDP and TCP port 53 of the node's address (D11.2)
 /// while `orch0` has it; the helper binds the ports. Without a network
 /// there is nothing to serve.
@@ -108,11 +135,17 @@ pub(crate) async fn serve(node: Node) {
             .find(|(_, _, address)| *address == source)
             .map(|(container, _, _)| container.space.clone())
     });
+    let waking = node.clone();
+    let asked: Arc<dyn Fn(types::ContainerPath) + Send + Sync> = Arc::new(move |container| {
+        let node = waking.clone();
+        tokio::spawn(async move { wake_for(&node, &container).await });
+    });
     let handler = DnsHandler {
         zone: node.zone.clone(),
         sources,
         upstream,
         v6_prefix: node.v6_prefix,
+        asked: Some(asked),
     };
     let mut tun = node.tun.clone();
     loop {

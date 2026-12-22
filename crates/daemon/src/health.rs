@@ -301,7 +301,6 @@ impl Tracker {
 
     /// Notes that a wake was sent to `node` (D14.5); the first one since it
     /// went to sleep starts the 60 s it has to report `Awake`.
-    #[allow(dead_code)] // Waking nodes (D14.5) calls it.
     pub(crate) fn wake_sent(&mut self, node: PublicKey, now: Instant) {
         if let Some(peer) = self.peers.get_mut(&node)
             && peer.asleep
@@ -312,7 +311,6 @@ impl Tracker {
     }
 
     /// Whether a member reported `Asleep` (D14.2).
-    #[allow(dead_code)] // The scheduler and waking nodes (D14.5) read it.
     pub(crate) fn is_asleep(&self, node: PublicKey) -> bool {
         self.peers.get(&node).is_some_and(|peer| peer.asleep)
     }
@@ -411,6 +409,8 @@ pub(crate) async fn run(
                             Capacity { free_memory_mb, free_cpu_millicores, containers },
                         );
                     }
+                    // Wakes and sleep requests are the power task's (D14.5).
+                    Ok(HealthMessage::Wake { .. } | HealthMessage::Sleep { .. }) => {}
                     Err(e) => tracing::debug!(%sender, error = %e, "dropping a health message"),
                 },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}

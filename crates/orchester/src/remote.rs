@@ -140,6 +140,19 @@ impl Remote {
         Ok(())
     }
 
+    /// Asks the remote node to wake `node` (D14.5).
+    pub fn wake_node(&self, node: &iroh::PublicKey) -> anyhow::Result<()> {
+        self.run(&format!("{} node wake --local {node}", self.bin), None)?;
+        Ok(())
+    }
+
+    /// Hands the remote node a signed sleep request, hex-encoded (D14.5).
+    pub fn sleep_node(&self, node: &iroh::PublicKey, statement: &str) -> anyhow::Result<()> {
+        let command = format!("{} node sleep --local {node} --statement-file -", self.bin);
+        self.run(&command, Some(statement))?;
+        Ok(())
+    }
+
     /// Asks the remote node for the members of the cluster, as text.
     pub fn nodes(&self) -> anyhow::Result<String> {
         self.run(&format!("{} nodes --local", self.bin), None)

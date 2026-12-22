@@ -34,6 +34,32 @@ pub enum NodeCommand {
         #[command(flatten)]
         root_key: RootKeyArgs,
     },
+    /// wake a sleeping node: the members on its subnet send it a Wake-on-LAN packet.
+    Wake {
+        #[arg(value_name = "NODE_ID", help = "The id of the node to wake")]
+        node_id: iroh::PublicKey,
+        #[command(flatten)]
+        target: TargetArgs,
+        #[command(flatten)]
+        root_key: RootKeyArgs,
+    },
+    /// put a node to sleep now, if its power policy lets it; signed with the root key or a key with the `nodes` right.
+    Sleep {
+        #[arg(value_name = "NODE_ID", help = "The id of the node to put to sleep")]
+        node_id: iroh::PublicKey,
+        #[arg(
+            long,
+            help = "Sleep even while containers hold the node (never during its own work)"
+        )]
+        force: bool,
+        #[command(flatten)]
+        target: TargetArgs,
+        #[command(flatten)]
+        root_key: RootKeyArgs,
+        // How a request signed on the admin's machine reaches the node over SSH.
+        #[arg(long, hide = true, requires = "local")]
+        statement_file: Option<PathBuf>,
+    },
     /// keep new containers away from a node, without moving the ones it runs.
     Cordon {
         #[arg(value_name = "NODE_ID", help = "The id of the node to cordon")]
@@ -106,7 +132,126 @@ pub async fn handle(command: &NodeCommand, config: &AppConfig) -> anyhow::Result
             target,
             root_key,
         } => set_state(*node_id, NodeState::Cordoned, target, root_key, config).await,
+        NodeCommand::Wake {
+            node_id,
+            target,
+            root_key,
+        } => wake(*node_id, target, root_key, config).await,
+        NodeCommand::Sleep {
+            node_id,
+            force,
+            target,
+            root_key,
+            statement_file,
+        } => {
+            sleep(
+                *node_id,
+                *force,
+                target,
+                root_key,
+                statement_file.as_deref(),
+                config,
+            )
+            .await
+        }
     }
+}
+
+/// Asks a node to wake `node_id` (D14.5).
+async fn wake(
+    node_id: iroh::PublicKey,
+    target: &TargetArgs,
+    root_key: &RootKeyArgs,
+    config: &AppConfig,
+) -> anyhow::Result<()> {
+    if target.local {
+        crate::node_api::ControlSocket(config.control_socket_path())
+            .wake_node(*node_id.as_bytes())
+            .await?;
+    } else {
+        let (_, known) = crate::known_nodes::load_in_use(config)?;
+        let except = node_id.to_string();
+        if target.iroh {
+            let signer = root_key.resolve(config)?;
+            let client = iroh_client::connect_any(config, &known, Some(&except), &signer).await?;
+            let woken = client.wake_node(*node_id.as_bytes()).await;
+            client.close().await;
+            woken?;
+        } else {
+            on_any_node(target, &known, Some(&except), |remote| {
+                remote.wake_node(&node_id)
+            })?;
+        }
+    }
+    println!("Sent a wake to node {node_id}");
+    Ok(())
+}
+
+/// Signs a sleep request for `node_id` and hands it to a node, which
+/// passes it on (D14.5).
+async fn sleep(
+    node_id: iroh::PublicKey,
+    force: bool,
+    target: &TargetArgs,
+    root_key: &RootKeyArgs,
+    statement_file: Option<&Path>,
+    config: &AppConfig,
+) -> anyhow::Result<()> {
+    let sign = |cluster_id| -> anyhow::Result<Vec<u8>> {
+        let signer = root_key.resolve(config)?;
+        let claims = daemon::signed::SleepClaims {
+            cluster_id,
+            node: *node_id.as_bytes(),
+            force,
+            expires_at: now_secs() + 60,
+        };
+        Ok(postcard::to_stdvec(&root_key::sign_statement(
+            &signer, &claims,
+        )?)?)
+    };
+    if target.local {
+        let socket = config.control_socket_path();
+        let statement = match statement_file {
+            Some(path) => crate::op::decode_hex(&read_removal(path)?, "sleep request")?,
+            None => {
+                let cluster_id = control::node_info(&socket)
+                    .await
+                    .context("Could not reach the daemon on this machine")?
+                    .cluster_id
+                    .ok_or_else(|| anyhow::anyhow!("This node is not part of a cluster."))?;
+                sign(cluster_id)?
+            }
+        };
+        crate::node_api::ControlSocket(socket)
+            .sleep_node(statement)
+            .await?;
+        if statement_file.is_some() {
+            return Ok(());
+        }
+    } else {
+        let (known, cluster_id) = token::known_cluster(config)?;
+        let statement = sign(cluster_id)?;
+        if target.iroh {
+            let signer = root_key.resolve(config)?;
+            let client = iroh_client::connect_any(config, &known, None, &signer).await?;
+            let sent = client.sleep_node(statement).await;
+            client.close().await;
+            sent?;
+        } else {
+            let encoded = crate::op::encode_hex(&statement);
+            on_any_node(target, &known, None, |remote| {
+                remote.sleep_node(&node_id, &encoded)
+            })?;
+        }
+    }
+    println!("Asked node {node_id} to sleep; it sleeps if its power policy lets it");
+    Ok(())
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// Cordons or drains a node, or lets it take containers again (D8.8).

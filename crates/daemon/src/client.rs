@@ -218,7 +218,13 @@ pub fn access(request: &ControlRequest) -> Access {
         | ControlRequest::Secrets { .. }
         | ControlRequest::Upgrade
         | ControlRequest::UpgradeStatus
-        | ControlRequest::ClusterConfig => Access::AnySession,
+        | ControlRequest::ClusterConfig
+        | ControlRequest::PowerStates => Access::AnySession,
+        // Costs power on another machine.
+        ControlRequest::WakeNode { .. } => Access::Right {
+            right: "nodes",
+            space: None,
+        },
         // Names a path on the node's disk.
         ControlRequest::AddBlob { .. } => Access::LocalOnly,
         // Container output can hold secrets.
@@ -229,7 +235,8 @@ pub fn access(request: &ControlRequest) -> Access {
         // The payload carries its own signature, checked as over SSH.
         ControlRequest::RemoveNode { .. }
         | ControlRequest::SubmitOperation { .. }
-        | ControlRequest::RotateRoot { .. } => Access::AnySession,
+        | ControlRequest::RotateRoot { .. }
+        | ControlRequest::SleepNode { .. } => Access::AnySession,
     }
 }
 
@@ -678,6 +685,18 @@ mod tests {
         assert_eq!(access(&ControlRequest::Upgrade), Access::AnySession);
         assert_eq!(access(&ControlRequest::UpgradeStatus), Access::AnySession);
         assert_eq!(access(&ControlRequest::ClusterConfig), Access::AnySession);
+        assert_eq!(access(&ControlRequest::PowerStates), Access::AnySession);
+        assert_eq!(
+            access(&ControlRequest::SleepNode { statement: vec![] }),
+            Access::AnySession
+        );
+        assert_eq!(
+            access(&ControlRequest::WakeNode { node: [0; 32] }),
+            Access::Right {
+                right: "nodes",
+                space: None
+            }
+        );
         assert_eq!(
             access(&ControlRequest::AddBlob {
                 path: "/tmp/x".to_owned()

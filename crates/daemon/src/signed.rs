@@ -211,6 +211,28 @@ impl<C: Endorsable> Statement<C> {
     }
 }
 
+/// An admin's request that a node sleeps (D14.5): `orchester node sleep`.
+/// Root-signed, or endorsed by a key with the `nodes` right for all spaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SleepClaims {
+    pub cluster_id: crate::cluster_id::ClusterId,
+    pub node: [u8; 32],
+    /// Sleep even while containers hold the node (never its own work).
+    pub force: bool,
+    /// Seconds since the Unix epoch; the request is dropped after it.
+    pub expires_at: u64,
+}
+
+impl Claims for SleepClaims {
+    const NAMESPACE: &'static str = "orchester-sleep";
+}
+
+impl Endorsable for SleepClaims {
+    fn time(&self) -> u64 {
+        self.expires_at
+    }
+}
+
 /// A new root key, for tests.
 #[cfg(any(test, feature = "test-util"))]
 pub fn test_root_key() -> ssh_key::PrivateKey {
