@@ -6,7 +6,7 @@ use crate::{Container, ContainerPath, SecretPath, SpacePath};
 
 /// An object of cluster state, versioned by its own sequence number. Grows
 /// at the end (D8, D10, D12, D14).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ObjectKey {
     Deployment(SpacePath),
     /// A delegated key, by name (D4.2).

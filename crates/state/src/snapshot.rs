@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use types::{Container, ContainerPath, NodeState, Pin, SecretPath, SpacePath};
+use types::{Container, ContainerPath, NodeState, ObjectKey, Pin, SecretPath, SpacePath};
 
 use crate::OpHash;
 
@@ -38,6 +38,10 @@ pub struct Snapshot {
     pub upgrade: Option<UpgradeInfo>,
     /// The cluster's config (D14.3), once one was applied.
     pub cluster_config: Option<ClusterConfigInfo>,
+    /// The highest `seq` any operation took of each object, also one that
+    /// turned out `Invalid`: the next change must be numbered above it, or
+    /// it would lose to the refused one for good.
+    pub last_seq: BTreeMap<ObjectKey, u64>,
 }
 
 /// The cluster config the newest valid `ApplyClusterConfig` set (D14.3).

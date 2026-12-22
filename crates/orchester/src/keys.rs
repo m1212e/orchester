@@ -199,16 +199,28 @@ async fn add(args: &AddArgs, config: &AppConfig) -> anyhow::Result<()> {
     // The root key goes with the token: a node joined with a token of this
     // key learns the root key from it (D4.8).
     let contents = crate::root_key::token_file(&token.to_base64()?, &root)?;
-    write_private(&out, contents.as_bytes())?;
+    // Under another name until the key is registered: `out` may hold the
+    // token of the key that has this name now.
+    let mut unregistered = out.clone().into_os_string();
+    unregistered.push(".new");
+    write_private(Path::new(&unregistered), contents.as_bytes())?;
 
     let root_signer = SigningKey::agent(root);
     let name = args.name.clone();
-    let (_, status) = ops::submit_as(
+    let taken = std::cell::Cell::new(false);
+    let submitted = ops::submit_as(
         &args.target,
         config,
         &root_signer,
         ObjectKey::Key(name.clone()),
-        |seq, _| {
+        |seq, live| {
+            // Replacing the entry would leave the old token valid, with no
+            // name left to revoke it by.
+            taken.set(live);
+            anyhow::ensure!(
+                !live,
+                "There is already a key named {name}. Revoke it first with `orchester keys revoke {name}`, or pick another name."
+            );
             Ok(Operation::RegisterKey {
                 name: name.clone(),
                 key: key_text(&key),
@@ -220,7 +232,15 @@ async fn add(args: &AddArgs, config: &AppConfig) -> anyhow::Result<()> {
             })
         },
     )
-    .await?;
+    .await;
+    if taken.get() {
+        // Nothing was registered; the token is of no use.
+        let _ = std::fs::remove_file(&unregistered);
+    } else {
+        std::fs::rename(&unregistered, &out)
+            .with_context(|| format!("Failed to write {}", out.display()))?;
+    }
+    let (_, status) = submitted?;
     ops::expect_applied(&format!("key {name}"), status, "key")?;
     println!("Added key {name}; its token is in {}", out.display());
     Ok(())
@@ -286,10 +306,8 @@ async fn revoke(
         config,
         &root_key.args(),
         ObjectKey::Key(name.to_owned()),
-        |seq, live| {
-            if !live {
-                anyhow::bail!("No key named {name}");
-            }
+        // An expired key, or one of a retired root key, can be revoked too.
+        |seq, _| {
             Ok(Operation::RevokeKey {
                 name: name.to_owned(),
                 revocation_ids: vec![revocation.revocation_id.clone()],

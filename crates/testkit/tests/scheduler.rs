@@ -22,6 +22,7 @@ fn deploy(replicas: u32) -> Operation {
                 backend: None,
                 command: None,
                 power: None,
+                egress: Default::default(),
             },
         }],
         seq: 1,

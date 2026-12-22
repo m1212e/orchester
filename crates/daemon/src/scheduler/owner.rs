@@ -460,6 +460,7 @@ mod tests {
             backend: None,
             command: None,
             power: None,
+            egress: Default::default(),
         }
     }
 

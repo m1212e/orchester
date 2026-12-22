@@ -445,19 +445,32 @@ impl ClusterState {
         self.inner.snapshot.subscribe()
     }
 
-    /// The applied operations the current root key signed without a token:
-    /// what a root rotation keeps (D4.7).
+    /// Whether the current root key itself signed the operation `hash`.
+    pub(crate) fn signed_by_current_root(&self, hash: &OpHash) -> bool {
+        let root = self.inner.registry.root_key();
+        let ops = self.inner.ops.lock().expect("ops lock is not poisoned");
+        ops.get(hash).is_some_and(|op| {
+            op.signer()
+                .is_ok_and(|signer| signer.key_data() == root.key_data())
+        })
+    }
+
+    /// The applied operations the current root key signed, or a delegated
+    /// key with a token the current root key minted: what a root rotation
+    /// keeps (D4.7), so nothing that runs stops with the rotation.
     pub(crate) fn root_signed_operations(&self) -> Vec<OpHash> {
         let snapshot = self.snapshot();
-        let root = self.inner.registry.root_key();
+        let authority = self.authority();
         let ops = self.inner.ops.lock().expect("ops lock is not poisoned");
         ops.iter()
             .filter(|(hash, _)| snapshot.outcomes.get(hash) == Some(&Outcome::Applied))
             .filter(|(_, op)| {
-                op.token.is_empty()
-                    && op
-                        .signer()
-                        .is_ok_and(|signer| signer.key_data() == root.key_data())
+                if op.token.is_empty() {
+                    op.signer()
+                        .is_ok_and(|signer| signer.key_data() == authority.root_key.key_data())
+                } else {
+                    state::auth::minted_by_current_root(&op.token, &authority)
+                }
             })
             .map(|(hash, _)| *hash)
             .collect()
@@ -604,6 +617,7 @@ mod tests {
                     backend: None,
                     command: None,
                     power: None,
+                    egress: Default::default(),
                 },
             }],
             seq,

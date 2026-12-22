@@ -2,7 +2,7 @@
 //! the same operations computes the same snapshot.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use types::{ContainerPath, Pin, SecretPath, SpacePath, is_valid_segment};
+use types::{ContainerPath, ObjectKey, Pin, SecretPath, SpacePath, is_valid_segment};
 
 use crate::auth::{authorize, retired_refusal};
 use crate::retention::classify;
@@ -25,6 +25,22 @@ pub(crate) enum ObjectId {
     Secret(SecretPath),
     Upgrade,
     ClusterConfig,
+}
+
+impl ObjectId {
+    /// The object as the CLI names it.
+    fn key(&self) -> ObjectKey {
+        match self.clone() {
+            Self::Deployment(root) => ObjectKey::Deployment(root),
+            Self::Key(name) => ObjectKey::Key(name),
+            Self::Pin(container) => ObjectKey::Pin(container),
+            Self::NodeState(node) => ObjectKey::NodeState(node),
+            Self::SecretsKey => ObjectKey::SecretsKey,
+            Self::Secret(path) => ObjectKey::Secret(path),
+            Self::Upgrade => ObjectKey::Upgrade,
+            Self::ClusterConfig => ObjectKey::ClusterConfig,
+        }
+    }
 }
 
 /// The object an operation changes. No `_` arm: a new variant must name its
@@ -145,6 +161,10 @@ fn validate(operation: &Operation) -> Result<(), String> {
                 if !seen.insert((space, name)) {
                     return Err(format!("container {space}/{name} is defined twice"));
                 }
+                container
+                    .spec
+                    .validate()
+                    .map_err(|e| format!("container {space}/{name}: {e}"))?;
             }
             Ok(())
         }
@@ -413,6 +433,9 @@ pub fn fold(ops: &BTreeMap<OpHash, SignedOperation>, authority: &Authority) -> S
     }
 
     for (object, candidates) in &objects {
+        if let Some(last) = candidates.iter().map(Candidate::seq).max() {
+            snapshot.last_seq.insert(object.key(), last);
+        }
         let mut first_of_seq: Option<(u64, OpHash)> = None;
         let mut pruned = Vec::new();
         for candidate in candidates {
@@ -806,6 +829,7 @@ pub(crate) mod tests {
                 backend: None,
                 command: None,
                 power: None,
+                egress: Default::default(),
             },
         }
     }
@@ -1764,6 +1788,49 @@ pub(crate) mod tests {
         let forward = signer.sign(upgrade("2.0.0", 0, true, 3), 7);
         let snapshot = fold(&set(&[&first, &newer, &forward]), &signer.authority());
         invalid(&snapshot, &forward);
+    }
+
+    #[test]
+    fn a_refused_operation_does_not_block_the_next_one() {
+        let signer = Signer::new();
+        let first = signer.sign(upgrade("1.3.0", 1, false, 1), 1);
+        let refused = signer.sign(upgrade("1.2.0", 1, false, 2), 2);
+        let snapshot = fold(&set(&[&first, &refused]), &signer.authority());
+        invalid(&snapshot, &refused);
+        let next = snapshot.last_seq[&ObjectKey::Upgrade] + 1;
+
+        let after = signer.sign(upgrade("1.4.0", 1, false, next), 3);
+        let snapshot = fold(&set(&[&first, &refused, &after]), &signer.authority());
+
+        assert_eq!(snapshot.outcomes[&after.hash()], Outcome::Applied);
+        assert_eq!(target(&snapshot), Some(("1.4.0".to_owned(), false)));
+    }
+
+    #[test]
+    fn hotfixes_after_a_rollback_never_bring_the_broken_version_back() {
+        let signer = Signer::new();
+        let mut published = vec![("4.0.0", false), ("5.0.0", false), ("4.0.0", true)];
+        published.extend(
+            [
+                "4.1.0", "4.2.0", "4.3.0", "4.4.0", "4.5.0", "4.6.0", "4.7.0",
+            ]
+            .map(|v| (v, false)),
+        );
+        let ops: Vec<SignedOperation> = published
+            .iter()
+            .zip(1..)
+            .map(|((version, rollback), seq)| signer.sign(upgrade(version, 1, *rollback, seq), seq))
+            .collect();
+        for n in 1..=ops.len() {
+            let snapshot = fold(
+                &set(&ops[..n].iter().collect::<Vec<_>>()),
+                &signer.authority(),
+            );
+            assert_eq!(
+                target(&snapshot),
+                Some((published[n - 1].0.to_owned(), published[n - 1].1))
+            );
+        }
     }
 
     #[test]

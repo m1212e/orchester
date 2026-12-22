@@ -2,14 +2,16 @@
 //! checking of the values; nothing is validated by hand per field.
 
 use rhai::serde::{from_dynamic, to_dynamic};
-use rhai::{Dynamic, Engine, EvalAltResult, Map, Module, module_resolvers::DummyModuleResolver};
+use rhai::{
+    Array, Dynamic, Engine, EvalAltResult, Map, Module, module_resolvers::DummyModuleResolver,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::rc::Rc;
 use types::{
-    AwakeWhen, ContainerSpec, HealthCheck, LoadBalance, NodeSection, NodeSelector, Pin, Port,
-    PowerMode, PowerPolicy, ProxyBackend, ProxyConfig, ResourceHints, VolumeMode, VolumeSpec,
+    AwakeWhen, ContainerSpec, Egress, HealthCheck, LoadBalance, NodeSection, NodeSelector, Pin,
+    Port, PowerMode, PowerPolicy, ProxyBackend, ProxyConfig, ResourceHints, VolumeMode, VolumeSpec,
 };
 
 type Result<T> = std::result::Result<T, Box<EvalAltResult>>;
@@ -40,7 +42,9 @@ pub(crate) fn engine() -> Engine {
     let mut engine = sandbox();
     engine.register_type_with_name::<ContainerSpec>("Container");
     engine.register_fn("container", |map: Map| -> Result<ContainerSpec> {
-        from_dynamic(&map.into())
+        let spec: ContainerSpec = from_dynamic(&map.into())?;
+        spec.validate()?;
+        Ok(spec)
     });
 
     // Nested values stay maps; their constructors only report a mistake at
@@ -69,6 +73,15 @@ pub(crate) fn engine() -> Engine {
         unit(module, "Auto", Pin::Auto)?;
         module.set_native_fn("Node", |name: &str| to_dynamic(Pin::Node(name.to_owned())));
         module.set_native_fn("NodeId", |id: &str| to_dynamic(Pin::NodeId(id.to_owned())));
+        Ok(())
+    });
+    register_enum(&mut engine, "Egress", |module| {
+        unit(module, "All", Egress::All)?;
+        unit(module, "Overlay", Egress::Overlay)?;
+        unit(module, "None", Egress::None)?;
+        module.set_native_fn("Domains", |domains: Array| {
+            to_dynamic(Egress::Domains(from_dynamic(&domains.into())?))
+        });
         Ok(())
     });
     register_enum(&mut engine, "AwakeWhen", |module| {

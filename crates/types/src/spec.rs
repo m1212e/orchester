@@ -34,6 +34,26 @@ pub struct ContainerSpec {
     /// When the node must stay awake for this container (§19).
     #[serde(default)]
     pub power: Option<AwakeWhen>,
+    /// What the container may open connections to.
+    #[serde(default)]
+    pub egress: Egress,
+}
+
+/// The most replicas a container can have.
+pub const MAX_REPLICAS: u32 = 1000;
+
+impl ContainerSpec {
+    /// Checks what the types cannot: the number of replicas and the egress
+    /// domains.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.replicas > MAX_REPLICAS {
+            return Err(format!(
+                "{} replicas are too many: at most {MAX_REPLICAS}",
+                self.replicas
+            ));
+        }
+        self.egress.validate()
+    }
 }
 
 fn one() -> u32 {
@@ -141,6 +161,90 @@ pub enum AwakeWhen {
     Busy { busy_check: Option<Vec<String>> },
 }
 
+/// What a container may open connections to. Answers to connections that
+/// others opened to it always pass.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Egress {
+    /// Anything: the containers it may reach in the overlay, the internet
+    /// and the node's local network.
+    #[default]
+    All,
+    /// The containers it may reach in the overlay, and the addresses these
+    /// domains resolve to. `*.example.com` covers every name below
+    /// `example.com`, not `example.com` itself.
+    Domains(Vec<String>),
+    /// Only the containers it may reach in the overlay.
+    Overlay,
+    /// Nothing, not even other containers.
+    None,
+}
+
+/// The most domains one container can name.
+pub const MAX_EGRESS_DOMAINS: usize = 256;
+
+impl Egress {
+    pub fn validate(&self) -> Result<(), String> {
+        let Self::Domains(domains) = self else {
+            return Ok(());
+        };
+        if domains.is_empty() {
+            return Err("Egress::Domains names no domain; use Egress::Overlay".to_owned());
+        }
+        if domains.len() > MAX_EGRESS_DOMAINS {
+            return Err(format!(
+                "Egress::Domains names more than {MAX_EGRESS_DOMAINS} domains"
+            ));
+        }
+        match domains.iter().find(|domain| !is_domain_pattern(domain)) {
+            Some(domain) => Err(format!(
+                "`{domain}` is not a domain: write `example.com` or `*.example.com`"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the container may look up `name`, a name outside the
+    /// overlay's zone (in any case, with or without the final dot).
+    pub fn allows_name(&self, name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Overlay | Self::None => false,
+            Self::Domains(domains) => {
+                let name = name.trim_end_matches('.').to_ascii_lowercase();
+                domains.iter().any(|domain| {
+                    let domain = domain.to_ascii_lowercase();
+                    match domain.strip_prefix("*.") {
+                        Some(parent) => name
+                            .strip_suffix(parent)
+                            .is_some_and(|below| below.len() > 1 && below.ends_with('.')),
+                        None => name == domain,
+                    }
+                })
+            }
+        }
+    }
+}
+
+/// `example.com` or `*.example.com`: at least two labels, so no pattern
+/// covers a whole top-level domain by accident.
+fn is_domain_pattern(text: &str) -> bool {
+    let name = text.strip_prefix("*.").unwrap_or(text);
+    let label = |label: &str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    // An address is no name: its last label is a number.
+    let numeric = |label: &str| label.bytes().all(|b| b.is_ascii_digit());
+    name.len() <= 253
+        && name.split('.').count() >= 2
+        && name.split('.').all(label)
+        && !name.rsplit('.').next().is_some_and(numeric)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Pin {
     Auto,
@@ -231,6 +335,7 @@ mod tests {
             power: Some(AwakeWhen::Busy {
                 busy_check: Some(vec!["pg_isready".to_owned()]),
             }),
+            egress: Egress::Domains(vec!["example.com".to_owned()]),
         }
     }
 
@@ -257,6 +362,7 @@ mod tests {
         assert_eq!(value.replicas, 1);
         assert!(value.volumes.is_empty() && value.env.is_empty() && value.ports.is_empty());
         assert_eq!(value.pin, None);
+        assert_eq!(value.egress, Egress::All);
     }
 
     /// Reads a spec from the given string fields, as a Rhai map would give
@@ -268,6 +374,58 @@ mod tests {
         ContainerSpec::deserialize(MapDeserializer::new(
             pairs.iter().map(|(k, v)| (*k, (*v).into_deserializer())),
         ))
+    }
+
+    #[test]
+    fn egress_domains_match_names_exactly_or_below_a_wildcard() {
+        let egress = Egress::Domains(vec!["api.example.com".into(), "*.GitHub.com".into()]);
+        egress.validate().unwrap();
+        for allowed in [
+            "api.example.com",
+            "API.example.com.",
+            "raw.github.com",
+            "a.b.github.com",
+        ] {
+            assert!(egress.allows_name(allowed), "{allowed}");
+        }
+        for refused in [
+            "example.com",
+            "x.api.example.com",
+            "github.com",
+            "evilgithub.com",
+            ".github.com",
+        ] {
+            assert!(!egress.allows_name(refused), "{refused}");
+        }
+        assert!(Egress::All.allows_name("anything.example"));
+        assert!(!Egress::Overlay.allows_name("api.example.com"));
+        assert!(!Egress::None.allows_name("api.example.com"));
+    }
+
+    #[test]
+    fn bad_egress_domains_and_too_many_replicas_are_refused() {
+        for bad in [
+            "com",
+            "*",
+            "*.com",
+            "http://a.com",
+            "a..com",
+            "10.0.0.1",
+            "a.*.com",
+            "",
+        ] {
+            assert!(
+                Egress::Domains(vec![bad.into()]).validate().is_err(),
+                "{bad}"
+            );
+        }
+        assert!(Egress::Domains(vec![]).validate().is_err());
+        assert!(spec().validate().is_ok());
+        let many = ContainerSpec {
+            replicas: MAX_REPLICAS + 1,
+            ..spec()
+        };
+        assert!(many.validate().unwrap_err().contains("too many"));
     }
 
     #[test]

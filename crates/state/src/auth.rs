@@ -224,6 +224,11 @@ fn parse<'a>(
     Err(NOT_ROOT.to_owned())
 }
 
+/// Whether the current root key minted `token` (and no retired one).
+pub fn minted_by_current_root(token: &[u8], authority: &Authority) -> bool {
+    matches!(parse(token, authority), Ok((_, None)))
+}
+
 /// Refuses an operation of a retired root key, or with a token a retired
 /// root key minted, unless that key's rotation keeps it (D4.6).
 pub(crate) fn retired_refusal(

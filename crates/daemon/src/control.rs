@@ -247,7 +247,7 @@ impl Cluster for Node {
 
     fn object_version(&self, object: &ObjectKey) -> (u64, bool) {
         let snapshot = self.state.snapshot();
-        match object {
+        let (seq, live) = match object {
             ObjectKey::Deployment(root) => {
                 if let Some(deployment) = snapshot.deployments.get(root) {
                     (deployment.seq, true)
@@ -258,7 +258,14 @@ impl Cluster for Node {
                 }
             }
             ObjectKey::Key(name) => match snapshot.keys.get(name) {
-                Some(key) => (key.seq, !key.revoked),
+                // An expired token is as dead as a revoked one, and so is one
+                // a retired root key minted.
+                Some(key) => (
+                    key.seq,
+                    !key.revoked
+                        && key.expires_at.is_none_or(|at| at > crate::power::now_ms())
+                        && self.state.signed_by_current_root(&key.version),
+                ),
                 None => (0, false),
             },
             ObjectKey::Pin(container) => match snapshot.pins.get(container) {
@@ -292,7 +299,10 @@ impl Cluster for Node {
                     (0, false)
                 }
             }
-        }
+        };
+        // A refused operation took its `seq` too.
+        let last = snapshot.last_seq.get(object).copied().unwrap_or(0);
+        (seq.max(last), live)
     }
 
     fn deployments(&self) -> Vec<DeploymentInfo> {

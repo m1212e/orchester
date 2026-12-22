@@ -303,3 +303,36 @@ fn command_and_power_are_read_from_rhai() {
     assert_eq!(db.spec.command, None);
     assert_eq!(db.spec.power, Some(types::AwakeWhen::Running));
 }
+
+#[test]
+fn egress_is_read_from_rhai_and_checked_at_its_line() {
+    let (_dir, root) = tree(
+        "my-app",
+        &[(
+            "compose.rhai",
+            "let all = container(#{ image: \"x\" });\n\
+             let some = container(#{ image: \"x\", egress: Egress::Domains([\"api.example.com\", \"*.github.com\"]) });\n\
+             let overlay = container(#{ image: \"x\", egress: Egress::Overlay });\n\
+             let none = container(#{ image: \"x\", egress: Egress::None });",
+        )],
+    );
+    let containers = evaluate(&root).unwrap();
+    let egress = |name: &str| container(&containers, "my-app", name).spec.egress.clone();
+    assert_eq!(egress("all"), types::Egress::All);
+    assert_eq!(
+        egress("some"),
+        types::Egress::Domains(vec!["api.example.com".into(), "*.github.com".into()])
+    );
+    assert_eq!(egress("overlay"), types::Egress::Overlay);
+    assert_eq!(egress("none"), types::Egress::None);
+
+    for bad in [
+        "egress: Egress::Domains([\"https://x.com\"])",
+        "replicas: 4000000000",
+    ] {
+        let code = format!("let ok = 1;\nlet bad = container(#{{ image: \"x\", {bad} }});");
+        let (_dir, root) = tree("my-app", &[("compose.rhai", &code)]);
+        let errors = evaluate(&root).unwrap_err();
+        assert_eq!(errors[0].line, Some(2), "{errors:?}");
+    }
+}

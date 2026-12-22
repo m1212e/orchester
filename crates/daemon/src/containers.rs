@@ -126,6 +126,7 @@ mod tests {
                 backend: None,
                 command: None,
                 power: None,
+                egress: Default::default(),
             },
         };
         let mut snapshot = Snapshot::default();

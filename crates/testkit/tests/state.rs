@@ -21,6 +21,7 @@ fn deploy() -> Operation {
                 backend: None,
                 command: None,
                 power: None,
+                egress: Default::default(),
             },
         }],
         seq: 1,
