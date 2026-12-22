@@ -81,6 +81,13 @@ pub trait PowerControl: Send + Sync + 'static {
     fn can_suspend(&self) -> BoxFuture<'_, Result<bool, PowerError>>;
     fn hold_delay_inhibitor(&self) -> BoxFuture<'_, Result<InhibitorGuard, PowerError>>;
     fn sleep_signals(&self) -> BoxFuture<'_, Result<SleepSignals, PowerError>>;
+
+    /// Whether other programs hold a sleep inhibitor or a user is logged
+    /// in (D14.4): either keeps the node awake. Without a way to tell,
+    /// nothing does.
+    fn held_by_others(&self) -> BoxFuture<'_, Result<bool, PowerError>> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 /// Wakes another machine (§19): the magic packet, a hook, or a fake.

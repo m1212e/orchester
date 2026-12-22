@@ -2,8 +2,10 @@
 //! magic packet.
 
 pub(crate) mod fake;
+pub(crate) mod idle;
 pub(crate) mod logind;
 pub(crate) mod magic;
+pub(crate) mod policy;
 
 use std::sync::Arc;
 use types::{

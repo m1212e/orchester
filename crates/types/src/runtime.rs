@@ -114,4 +114,19 @@ pub trait ContainerRuntime: Send + Sync + 'static {
         &'a self,
         id: &'a ContainerId,
     ) -> BoxFuture<'a, Result<(), RuntimeError>>;
+
+    /// Runs `command` in the running container and returns its exit status
+    /// (D14.4: a busy check). Runtimes that cannot fail.
+    fn exec<'a>(
+        &'a self,
+        id: &'a ContainerId,
+        command: &'a [String],
+    ) -> BoxFuture<'a, Result<u32, RuntimeError>> {
+        let _ = (id, command);
+        Box::pin(async {
+            Err(RuntimeError::Unavailable(
+                "this runtime cannot run commands in containers".to_owned(),
+            ))
+        })
+    }
 }

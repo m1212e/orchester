@@ -133,6 +133,13 @@ pub enum HelperRequest {
         port: u16,
         protocol: Protocol,
     },
+    /// Runs `command` in the container's running task and answers with
+    /// `Exited` once it ends (D14.4: a container's busy check). At most 10
+    /// s; the process is killed after that.
+    Exec {
+        id: HelperContainerId,
+        command: Vec<String>,
+    },
 }
 
 /// The transport of a socket the helper binds (D11.2).
@@ -173,6 +180,10 @@ pub enum HelperResponse {
     /// The socket `BindPort` asked for travels with this response as an
     /// `SCM_RIGHTS` file descriptor (D11.2).
     Socket,
+    /// The exit status of an `Exec` (D14.4).
+    Exited {
+        code: u32,
+    },
 }
 
 /// A WireGuard private key. Serialized as its 32 bytes; its `Debug` never
@@ -402,6 +413,10 @@ mod tests {
                 address: Ipv4Addr::new(10, 213, 4, 1),
                 port: 53,
                 protocol: Protocol::Tcp,
+            },
+            HelperRequest::Exec {
+                id: id(),
+                command: vec!["pgrep".into(), "rsync".into()],
             },
         ] {
             let bytes = postcard::to_allocvec(&request).unwrap();

@@ -80,6 +80,50 @@ impl PowerControl for LogindPower {
         })
     }
 
+    fn held_by_others(&self) -> BoxFuture<'_, Result<bool, PowerError>> {
+        Box::pin(async move {
+            let manager = self.manager().await?;
+            let inhibitors: Vec<(String, String, String, String, u32, u32)> = manager
+                .call("ListInhibitors", &())
+                .await
+                .map_err(unavailable)?;
+            let inhibited = inhibitors.iter().any(|(what, who, _, mode, _, _)| {
+                who != "orchester"
+                    && (mode == "block" || mode == "delay")
+                    && what
+                        .split(':')
+                        .any(|what| what == "sleep" || what == "idle")
+            });
+            if inhibited {
+                return Ok(true);
+            }
+            let sessions: Vec<(String, u32, String, String, zbus::OwnedObjectPath)> = manager
+                .call("ListSessions", &())
+                .await
+                .map_err(unavailable)?;
+            for (.., path) in sessions {
+                let properties = Proxy::new(
+                    &self.connection,
+                    DESTINATION,
+                    path,
+                    "org.freedesktop.DBus.Properties",
+                )
+                .await
+                .map_err(unavailable)?;
+                let class: zbus::OwnedVariant = properties
+                    .call("Get", &("org.freedesktop.login1.Session", "Class"))
+                    .await
+                    .map_err(unavailable)?;
+                // A user's service manager has a session too; only people
+                // logged in hold the node.
+                if String::try_from(class).is_ok_and(|class| class == "user") {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
     fn sleep_signals(&self) -> BoxFuture<'_, Result<SleepSignals, PowerError>> {
         Box::pin(async move {
             let signals = self

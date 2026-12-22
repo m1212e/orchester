@@ -7,9 +7,9 @@ use anyhow::{Context, bail};
 use containerd_client::{
     services::v1::{
         Container, CreateContainerRequest, CreateTaskRequest, DeleteContainerRequest,
-        DeleteTaskRequest, GetContainerRequest, GetImageRequest, GetRequest, KillRequest,
-        ListContainersRequest, ListNamespacesRequest, ReadContentRequest, StartRequest,
-        TransferOptions, TransferRequest, WaitRequest,
+        DeleteProcessRequest, DeleteTaskRequest, ExecProcessRequest, GetContainerRequest,
+        GetImageRequest, GetRequest, KillRequest, ListContainersRequest, ListNamespacesRequest,
+        ReadContentRequest, StartRequest, TransferOptions, TransferRequest, WaitRequest,
         container::Runtime,
         containers_client::ContainersClient,
         content_client::ContentClient,
@@ -46,6 +46,9 @@ const HOSTS_DIR: &str = "/etc/containerd/certs.d";
 const SNAPSHOTTER: &str = "overlayfs";
 const RUNTIME: &str = "io.containerd.runc.v2";
 const SPEC_TYPE: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
+const PROCESS_TYPE: &str = "types.containerd.io/opencontainers/runtime-spec/1/Process";
+/// How long an `Exec` may run before it is killed (D14.4).
+const EXEC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Where each container's stdout and stderr go.
 const LOG_DIR: &str = "/var/log/orchester/containers";
 /// The namespace `PullImage` pulls into. Images (and their snapshots)
@@ -53,6 +56,20 @@ const LOG_DIR: &str = "/var/log/orchester/containers";
 /// space's namespace too, which reuses the blobs pulled here. No space
 /// maps onto it: those namespaces start with `orchester-`.
 pub const PULL_NAMESPACE: &str = "orchester";
+
+/// Checks an `Exec` command: at least the program, at most 64 arguments of
+/// 4 KiB each, no NUL bytes.
+pub fn validate_exec(command: &[String]) -> anyhow::Result<()> {
+    anyhow::ensure!(!command.is_empty(), "an exec needs a command");
+    anyhow::ensure!(command.len() <= 64, "an exec takes at most 64 arguments");
+    for arg in command {
+        anyhow::ensure!(
+            arg.len() <= 4096 && !arg.contains('\0'),
+            "an exec argument is longer than 4 KiB or holds a NUL byte"
+        );
+    }
+    Ok(())
+}
 
 /// Checks a container request before any call to containerd.
 pub fn validate(id: &HelperContainerId, spec: &HelperContainerSpec) -> anyhow::Result<()> {
@@ -500,6 +517,115 @@ impl Containerd {
         })
     }
 
+    /// Runs `command` in the container's running task, as the container's
+    /// own process does (user, environment, working directory), without
+    /// input or output, and returns its exit status (D14.4). A command that
+    /// runs longer than 10 s is killed and fails.
+    pub async fn exec(&self, id: &HelperContainerId, command: &[String]) -> anyhow::Result<u32> {
+        validate_id(id)?;
+        validate_exec(command)?;
+        let namespace = id.namespace();
+        let key = id.containerd_id();
+        let container = ContainersClient::new(self.channel.clone())
+            .get(with_namespace!(
+                GetContainerRequest { id: key.clone() },
+                namespace
+            ))
+            .await
+            .map_err(|e| failed("find", id, &e))?
+            .into_inner()
+            .container
+            .with_context(|| format!("containerd returned no container for {id}"))?;
+        let spec: serde_json::Value = serde_json::from_slice(
+            &container
+                .spec
+                .with_context(|| format!("{id} has no runtime spec"))?
+                .value,
+        )?;
+        let mut process = spec
+            .get("process")
+            .cloned()
+            .with_context(|| format!("the runtime spec of {id} has no process"))?;
+        process["args"] = serde_json::json!(command);
+        process["terminal"] = serde_json::json!(false);
+        let exec_id = format!("orchester-exec-{}", std::process::id());
+        let exec_id = format!(
+            "{exec_id}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos())
+        );
+        let mut tasks = TasksClient::new(self.channel.clone());
+        tasks
+            .exec(with_namespace!(
+                ExecProcessRequest {
+                    container_id: key.clone(),
+                    spec: Some(prost_types::Any {
+                        type_url: PROCESS_TYPE.into(),
+                        value: serde_json::to_vec(&process)?,
+                    }),
+                    exec_id: exec_id.clone(),
+                    ..Default::default()
+                },
+                namespace
+            ))
+            .await
+            .map_err(|e| failed("exec in", id, &e))?;
+        let ran = async {
+            tasks
+                .start(with_namespace!(
+                    StartRequest {
+                        container_id: key.clone(),
+                        exec_id: exec_id.clone(),
+                    },
+                    namespace
+                ))
+                .await
+                .map_err(|e| failed("start the exec in", id, &e))?;
+            let waited = tokio::time::timeout(
+                EXEC_TIMEOUT,
+                tasks.clone().wait(with_namespace!(
+                    WaitRequest {
+                        container_id: key.clone(),
+                        exec_id: exec_id.clone(),
+                    },
+                    namespace
+                )),
+            )
+            .await;
+            match waited {
+                Ok(Ok(response)) => Ok(response.into_inner().exit_status),
+                Ok(Err(e)) => Err(failed("wait for the exec in", id, &e)),
+                Err(_) => {
+                    let _ = tasks
+                        .clone()
+                        .kill(with_namespace!(
+                            KillRequest {
+                                container_id: key.clone(),
+                                exec_id: exec_id.clone(),
+                                signal: 9,
+                                ..Default::default()
+                            },
+                            namespace
+                        ))
+                        .await;
+                    Err(anyhow::anyhow!("the command in {id} ran longer than 10 s"))
+                }
+            }
+        }
+        .await;
+        let _ = tasks
+            .delete_process(with_namespace!(
+                DeleteProcessRequest {
+                    container_id: key,
+                    exec_id,
+                },
+                namespace
+            ))
+            .await;
+        ran
+    }
+
     /// The task's status and exit status, if the container has a task.
     async fn task(&self, id: &HelperContainerId) -> anyhow::Result<Option<(TaskStatus, u32)>> {
         let got = TasksClient::new(self.channel.clone())
@@ -700,6 +826,15 @@ mod tests {
             ..id()
         };
         assert!(validate(&bad_name, &self::spec()).is_err());
+    }
+
+    #[test]
+    fn an_exec_needs_a_short_command() {
+        assert!(validate_exec(&["pgrep".into(), "rsync".into()]).is_ok());
+        assert!(validate_exec(&[]).is_err());
+        assert!(validate_exec(&vec!["x".to_owned(); 65]).is_err());
+        assert!(validate_exec(&["a\0b".into()]).is_err());
+        assert!(validate_exec(&["x".repeat(4097)]).is_err());
     }
 
     #[test]

@@ -165,6 +165,23 @@ impl ContainerRuntime for HelperRuntime {
         })
     }
 
+    fn exec<'a>(
+        &'a self,
+        id: &'a ContainerId,
+        command: &'a [String],
+    ) -> BoxFuture<'a, Result<u32, RuntimeError>> {
+        Box::pin(async move {
+            let request = HelperRequest::Exec {
+                id: helper_id(id)?,
+                command: command.to_vec(),
+            };
+            match self.ask(&request).await? {
+                HelperResponse::Exited { code } => Ok(code),
+                other => Err(unexpected(&other)),
+            }
+        })
+    }
+
     fn stream_logs<'a>(
         &'a self,
         id: &'a ContainerId,

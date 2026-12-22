@@ -437,7 +437,9 @@ impl Reconciler {
         let runtime = &self.node.runtime;
         let v6_prefix = self.node.v6_prefix;
         let addresses = &mut self.addresses;
+        let own_work = self.node.own_work.clone();
         let started = async {
+            let _pulling = own_work.begin();
             runtime.pull_image(&spec.image).await?;
             if let Some((host, gateway)) = network {
                 let subnet = gateway.octets();

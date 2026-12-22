@@ -183,6 +183,9 @@ impl Service {
             }
             // The connection answers it itself: the socket travels next to
             // the response (`server::connection`).
+            HelperRequest::Exec { id, command } => HelperResponse::Exited {
+                code: containerd().await?.exec(&id, &command).await?,
+            },
             HelperRequest::BindPort { .. } => {
                 anyhow::bail!("BindPort is answered on the connection, not by a handler")
             }

@@ -57,6 +57,10 @@ pub(crate) struct Node {
     pub(crate) power: Arc<dyn types::PowerControl>,
     /// Why this node is about to sleep, for the log (D14.2).
     pub(crate) sleep_reason: crate::power::SleepReason,
+    /// The node's own work in progress, which keeps it awake (D14.4).
+    pub(crate) own_work: crate::power::idle::OwnWork,
+    /// `[power] wake_hook` of the node's own config (D14.3).
+    pub(crate) wake_hook: Option<String>,
     /// Wakes other machines (D14.1).
     #[allow(dead_code)] // Waking nodes (D14.5) uses it.
     pub(crate) waker: Arc<dyn types::Waker>,
