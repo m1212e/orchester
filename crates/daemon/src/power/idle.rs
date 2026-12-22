@@ -127,14 +127,14 @@ pub(crate) async fn act(
 
 /// Checks every 30 s and suspends (or hibernates) once [`decide`] allows
 /// it.
-pub(crate) async fn run(node: Node, host: Host) {
+pub(crate) async fn run(node: Node) {
     let mut idle_from: Option<Instant> = None;
     let mut last_reason = String::new();
     let mut tick = tokio::time::interval(CHECK_EVERY);
     loop {
         tick.tick().await;
         let snapshot = node.state.snapshot();
-        let Some(mut input) = gather(&node, &host, &snapshot).await else {
+        let Some(mut input) = gather(&node, &Host::read(), &snapshot).await else {
             idle_from = None;
             continue;
         };

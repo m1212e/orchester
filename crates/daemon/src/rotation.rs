@@ -299,14 +299,14 @@ pub(crate) mod tests {
         );
 
         assert_eq!(chain.current.key_data(), k2.public_key().key_data());
-        assert_eq!(chain.followed, [good.clone()]);
+        assert_eq!(chain.followed, *std::slice::from_ref(&good));
         // It goes on from there.
         let k3 = root_key();
         let next = rotation(&k2, &k3, &claims(3, &k3, vec![], vec![]));
         let chain = current_root_after(
             original.public_key(),
             cluster(),
-            &[good.clone()],
+            std::slice::from_ref(&good),
             &[stored[0].clone(), next.clone()],
         );
         assert_eq!(chain.followed, [good, next]);

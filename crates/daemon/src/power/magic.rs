@@ -75,8 +75,41 @@ fn is_lan(address: Ipv4Addr) -> bool {
         && network(address, overlay_len) != overlay
 }
 
+/// Whether an interface leads to a network outside this machine: a network
+/// card, a bridge, bond or VLAN on one, or whatever carries the default
+/// route. The bridges of container engines and VPN tunnels do not: every
+/// machine has the same `172.17.0.0/16` behind its `docker0`.
+fn leads_outside(name: &str, default_interface: Option<&str>) -> bool {
+    if default_interface == Some(name) {
+        return true;
+    }
+    let class = std::path::Path::new("/sys/class/net").join(name);
+    if class.join("device").exists() {
+        return true;
+    }
+    std::fs::read_dir(&class).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("lower_"))
+            .any(|entry| entry.path().join("device").exists())
+    })
+}
+
 /// The IPv4 addresses of this machine's LAN interfaces (`getifaddrs`).
 pub(crate) fn interfaces() -> Vec<Interface> {
+    let default_interface = super::default_interface();
+    let mut found = all_interfaces();
+    if found
+        .iter()
+        .any(|interface| leads_outside(&interface.name, default_interface.as_deref()))
+    {
+        found.retain(|interface| leads_outside(&interface.name, default_interface.as_deref()));
+    }
+    found
+}
+
+/// [`interfaces`], those of container engines and VPNs too.
+fn all_interfaces() -> Vec<Interface> {
     let Ok(addresses) = nix::ifaddrs::getifaddrs() else {
         return Vec::new();
     };

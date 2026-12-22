@@ -101,13 +101,7 @@ async fn wake_for(node: &Node, container: &types::ContainerPath) {
         }
         on[0]
     };
-    crate::power::wake::wake(
-        node,
-        &node.host,
-        target,
-        "a name of its replicas was looked up",
-    )
-    .await;
+    crate::power::wake::wake(node, target, "a name of its replicas was looked up").await;
 }
 
 /// Runs the resolver on UDP and TCP port 53 of the node's address (D11.2)

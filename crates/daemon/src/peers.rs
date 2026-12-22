@@ -53,7 +53,12 @@ pub(crate) async fn refresh(
                 .map(TransportAddr::Ip)
                 .chain(relays.iter().cloned()),
         );
-        lookup.set_endpoint_info(addr);
+        if report.addrs.is_empty() {
+            // Its report is not readable now: keep the known addresses.
+            lookup.add_endpoint_info(addr);
+        } else {
+            lookup.set_endpoint_info(addr);
+        }
     }
     Ok(members)
 }

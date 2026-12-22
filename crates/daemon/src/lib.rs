@@ -222,6 +222,10 @@ async fn run_until_on(
     if let Err(e) = peers::refresh(&lookup, &node_registry, own_id).await {
         tracing::warn!(error = %e, "could not read the members' addresses");
     }
+    let health = Arc::new(std::sync::Mutex::new(health::Tracker::new(
+        own_id,
+        health::LivenessConfig::default(),
+    )));
     tokio::spawn(relay::keep_map(
         endpoint.clone(),
         node_registry.clone(),
@@ -232,6 +236,7 @@ async fn run_until_on(
             enabled: config.n0_services,
             given: config.n0_services_given,
         },
+        health.clone(),
     ));
     // A joining node lists no members before its first sync; `keep_fresh`
     // joins them on every topic once they are synced.
@@ -244,16 +249,11 @@ async fn run_until_on(
     .await?;
     let state = ClusterState::new(&node_registry);
     state.announce_on(topics.clone());
-    let health = Arc::new(std::sync::Mutex::new(health::Tracker::new(
-        own_id,
-        health::LivenessConfig::default(),
-    )));
     let (subnet_tx, subnet_rx) = tokio::sync::watch::channel(None);
     let (tun_tx, tun_rx) = tokio::sync::watch::channel(None);
     let (subnets_tx, subnets_rx) = tokio::sync::watch::channel(Default::default());
     let net_protocol = net::forward::NetProtocol::default();
-    let host = power::Host::read();
-    let (power, waker) = power::select(host.mac).await;
+    let (power, waker) = power::select(power::Host::read().mac).await;
     let v6_prefix = net::v6::cluster_prefix(&cluster_id);
     let node = Node {
         registry: node_registry.clone(),
@@ -292,11 +292,10 @@ async fn run_until_on(
         own_work: Default::default(),
         wake_hook: config.power.wake_hook.clone(),
         wakes: Default::default(),
-        host: host.clone(),
         cluster_id,
         waker,
     };
-    tokio::spawn(power::run(node.clone(), host.clone()));
+    tokio::spawn(power::run(node.clone()));
     tokio::spawn(dns::run(node.clone()));
     tokio::spawn(dns::serve(node.clone()));
     tokio::spawn(secrets::run(
@@ -331,13 +330,11 @@ async fn run_until_on(
         cluster_id: Some(cluster_id),
     };
     let _control = ControlServer::start(&config.control_socket_path(), info.clone(), node.clone())?;
+    let addresses = own_addresses(&endpoint, v6_prefix);
     node_registry
-        .register(
-            endpoint.id(),
-            Vec::new(),
-            endpoint.addr().ip_addrs().copied().collect(),
-        )
+        .register(endpoint.id(), Vec::new(), addresses.clone())
         .await?;
+    tokio::spawn(follow_addresses(node.clone(), addresses));
 
     match node_registry::hostname() {
         Some(name) => {
@@ -347,7 +344,20 @@ async fn run_until_on(
         }
         None => tracing::warn!("this machine has no hostname to report"),
     }
-    let member_relay = start_relay(config, &endpoint, iroh_port, &node).await;
+    let (stop_relay, relay_stopped) = tokio::sync::oneshot::channel();
+    let member_relay = tokio::spawn({
+        let endpoint = endpoint.clone();
+        relay::keep(
+            config.relay,
+            move || own_addresses(&endpoint, v6_prefix),
+            iroh_port,
+            node_registry.clone(),
+            node.topics.clone(),
+            async move {
+                let _ = relay_stopped.await;
+            },
+        )
+    });
     tokio::spawn(relay::confirm_probes(
         node.topics.clone(),
         registry_key.clone(),
@@ -392,9 +402,8 @@ async fn run_until_on(
             // Shut down cleanly, so the documents keep what this node wrote,
             // such as its own removal, which keeps it from starting again.
             router.shutdown().await?;
-            if let Some(member_relay) = member_relay {
-                member_relay.shutdown().await;
-            }
+            let _ = stop_relay.send(());
+            let _ = member_relay.await;
             return Err(e);
         }
     }
@@ -459,9 +468,9 @@ async fn run_until_on(
     );
     // Only once the state is folded: owners plan from it (D8.4), and the
     // node runs what is placed on it (D8.5).
-    tokio::spawn(power::warn_unready(node.clone(), host.clone()));
-    tokio::spawn(power::idle::run(node.clone(), host.clone()));
-    tokio::spawn(power::wake::run(node.clone(), host, cluster_id));
+    tokio::spawn(power::warn_unready(node.clone()));
+    tokio::spawn(power::idle::run(node.clone()));
+    tokio::spawn(power::wake::run(node.clone(), cluster_id));
     tokio::spawn(scheduler::run(node.clone()));
     let reconciling = tokio::spawn(reconciler::run(node.clone()));
     tokio::spawn(net::firewall::keep(node.clone()));
@@ -489,41 +498,50 @@ async fn run_until_on(
 
     tracing::info!("shutting down");
     router.shutdown().await?;
-    if let Some(member_relay) = member_relay {
-        member_relay.shutdown().await;
-    }
+    let _ = stop_relay.send(());
+    let _ = member_relay.await;
 
     outcome
 }
 
-/// Runs the member relay if this node reports a public address or
-/// `relay = true` forces it (D2.5), and reports it once it may serve.
-async fn start_relay(
-    config: &AppConfig,
-    endpoint: &iroh::Endpoint,
-    port: u16,
-    node: &Node,
-) -> Option<relay::MemberRelay> {
-    let addrs: Vec<SocketAddr> = endpoint.addr().ip_addrs().copied().collect();
-    let Some(ip) = relay::relay_address(&addrs, config.relay) else {
-        if config.relay {
-            tracing::warn!("relay = true, but this node reports no address to run a relay at");
+/// How often the node's own addresses are read again.
+const ADDRESS_CHECK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The addresses this node reports: those its endpoint found, without the
+/// overlay's own.
+fn own_addresses(endpoint: &iroh::Endpoint, v6_prefix: Ipv6Addr) -> Vec<SocketAddr> {
+    endpoint
+        .addr()
+        .ip_addrs()
+        .copied()
+        .filter(|addr| !net::in_overlay(addr.ip(), v6_prefix))
+        .collect()
+}
+
+/// Reports the node's addresses again whenever they change: a laptop that
+/// moves to another network, a new lease, an interface that came up after
+/// the daemon started.
+async fn follow_addresses(node: Node, mut reported: Vec<SocketAddr>) {
+    reported.sort();
+    let mut interval = tokio::time::interval(ADDRESS_CHECK);
+    loop {
+        interval.tick().await;
+        let mut now = own_addresses(&node.endpoint, node.v6_prefix);
+        now.sort();
+        // Without any address nobody hears about the change either.
+        if now.is_empty() || now == reported {
+            continue;
         }
-        return None;
-    };
-    match relay::spawn(endpoint.id(), ip, port, node.registry.clone()).await {
-        Ok(member_relay) => {
-            tokio::spawn(relay::announce(
-                member_relay.report.clone(),
-                config.relay,
-                node.registry.clone(),
-                node.topics.clone(),
-            ));
-            Some(member_relay)
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "could not start the member relay");
-            None
+        match node
+            .registry
+            .register(node.endpoint.id(), Vec::new(), now.clone())
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(addrs = ?now, "this node's addresses changed");
+                reported = now;
+            }
+            Err(e) => tracing::warn!(error = %e, "could not report this node's addresses"),
         }
     }
 }

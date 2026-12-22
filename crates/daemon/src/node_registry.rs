@@ -738,6 +738,13 @@ impl NodeRegistry {
         Ok(())
     }
 
+    /// Takes this node's relay report back, if there is one.
+    pub(crate) async fn withdraw_relay(&self) -> anyhow::Result<()> {
+        let key = prefixed_key(RELAY_PREFIX, &self.own_id()?);
+        self.doc.del(self.author, key).await?;
+        Ok(())
+    }
+
     /// Writes a relay report as the node `key` itself would, for tests.
     #[cfg(test)]
     pub(crate) async fn report_relay_as(

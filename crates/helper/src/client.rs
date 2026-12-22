@@ -3,17 +3,41 @@
 use crate::protocol::{HelperRequest, HelperResponse, MAX_MESSAGE_BYTES};
 use anyhow::Context;
 use std::path::Path;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 /// Sends one request to the helper listening on `socket` and returns its
-/// (first) response.
+/// (first) response. Fails when none comes in time, as with a containerd
+/// that hangs.
 pub async fn request(socket: &Path, request: &HelperRequest) -> anyhow::Result<HelperResponse> {
-    let mut responses = Responses::open(socket, request).await?;
-    responses
-        .next()
-        .await?
-        .context("The helper closed the connection without answering")
+    let limit = time_limit(request);
+    let answer = async {
+        let mut responses = Responses::open(socket, request).await?;
+        responses
+            .next()
+            .await?
+            .context("The helper closed the connection without answering")
+    };
+    tokio::time::timeout(limit, answer)
+        .await
+        .map_err(|_| anyhow::anyhow!("The helper did not answer within {} s", limit.as_secs()))?
+}
+
+/// How long a request may take: a pull depends on the network and the
+/// image, a stop on the time the container gets.
+fn time_limit(request: &HelperRequest) -> Duration {
+    const USUAL: Duration = Duration::from_secs(60);
+    match request {
+        // Creating a container may pull the image into its namespace.
+        HelperRequest::PullImage { .. } | HelperRequest::CreateContainer { .. } => {
+            Duration::from_secs(30 * 60)
+        }
+        HelperRequest::Stop { timeout_secs, .. } => {
+            USUAL + Duration::from_secs((*timeout_secs).into())
+        }
+        _ => USUAL,
+    }
 }
 
 /// The responses to one request, read one after the other.

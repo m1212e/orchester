@@ -69,8 +69,6 @@ pub(crate) struct Node {
     pub(crate) wake_hook: Option<String>,
     /// When this node last sent a wake to each node (D14.5).
     pub(crate) wakes: crate::power::wake::Wakes,
-    /// What this machine reports about its power (D14.2).
-    pub(crate) host: crate::power::Host,
     /// The cluster this node is a member of.
     pub(crate) cluster_id: crate::cluster_id::ClusterId,
     /// Wakes other machines (D14.1).

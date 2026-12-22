@@ -87,6 +87,7 @@ async fn run() -> anyhow::Result<()> {
     let config = HelperConfig::load(Path::new(helper::config::CONFIG_PATH))?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let service = helper::service::Service::new(&config);
+    tokio::spawn(helper::logs::keep_small(helper::containerd::LOG_DIR.into()));
     tokio::select! {
         served = helper::serve(Path::new(helper::SOCKET), config, service) => served,
         _ = tokio::signal::ctrl_c() => Ok(()),

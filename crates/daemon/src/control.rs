@@ -121,12 +121,12 @@ impl Cluster for Node {
         {
             anyhow::bail!("{target} is not a member of the cluster");
         }
-        crate::power::wake::wake(self, &self.host, target, "an admin asked for it").await;
+        crate::power::wake::wake(self, target, "an admin asked for it").await;
         Ok(())
     }
 
     async fn sleep_node(&self, statement: Vec<u8>) {
-        crate::power::wake::request_sleep(self, &self.host, self.cluster_id, statement).await;
+        crate::power::wake::request_sleep(self, self.cluster_id, statement).await;
     }
 
     async fn power_states(&self) -> anyhow::Result<Vec<types::PowerReport>> {

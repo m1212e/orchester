@@ -76,7 +76,8 @@ pub(crate) async fn select(mac: Option<[u8; 6]>) -> (Arc<dyn PowerControl>, Arc<
 /// (D14.4, D14.5) and logged when the machine goes to sleep.
 pub(crate) type SleepReason = Arc<std::sync::Mutex<Option<String>>>;
 
-/// What this machine reports for Wake-on-LAN and the keeper (D14.2).
+/// What this machine reports for Wake-on-LAN and the keeper (D14.2), read
+/// when it is needed: networks come and go while the daemon runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Host {
     pub(crate) mac: Option<[u8; 6]>,
@@ -90,9 +91,7 @@ impl Host {
     /// `/proc/net/route`, its MAC and whether it wakes the machine from
     /// `/sys/class/net`, and the subnets of every LAN interface.
     pub(crate) fn read() -> Self {
-        let interface = std::fs::read_to_string("/proc/net/route")
-            .ok()
-            .and_then(|table| default_route_interface(&table));
+        let interface = default_interface();
         let class = |name: &str, file: &str| {
             std::fs::read_to_string(format!("/sys/class/net/{name}/{file}")).ok()
         };
@@ -137,6 +136,11 @@ impl Host {
     }
 }
 
+/// The interface that carries the default route.
+pub(crate) fn default_interface() -> Option<String> {
+    default_route_interface(&std::fs::read_to_string("/proc/net/route").ok()?)
+}
+
 /// The interface of the default route in `/proc/net/route`.
 fn default_route_interface(table: &str) -> Option<String> {
     table.lines().skip(1).find_map(|line| {
@@ -168,13 +172,23 @@ pub(crate) fn now_ms() -> u64 {
         .map_or(0, |since| since.as_millis() as u64)
 }
 
+/// How often the machine's network is compared with what it reported.
+const HOST_CHECK: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long the machine stays awake after it reported `Asleep`, so the
+/// report reaches the other members: logind waits up to 5 s for a delay
+/// inhibitor, and the members must not take the silence for a failure.
+const REPORT_TRAVELS: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Reports `Awake`, then follows `PrepareForSleep` until its stream ends:
 /// before the machine sleeps it writes `Asleep` and releases the delay
 /// inhibitor, after it resumed it writes `Awake` and takes a new one
 /// (D14.2). Without an inhibitor (no logind) it logs that once and goes on.
+/// While awake it reports again when `host` reads something else, such as
+/// another network.
 pub(crate) async fn follow_sleep<W, F>(
     power: &dyn PowerControl,
-    host: &Host,
+    host: impl Fn() -> Host,
     node_id: iroh::PublicKey,
     reason: &SleepReason,
     mut write: W,
@@ -183,8 +197,9 @@ pub(crate) async fn follow_sleep<W, F>(
     F: std::future::Future<Output = ()>,
 {
     let signals = power.sleep_signals().await;
-    let since = now_ms();
-    write(host.report(node_id, PowerState::Awake, since)).await;
+    let mut awake_since = now_ms();
+    let mut reported = host();
+    write(reported.report(node_id, PowerState::Awake, awake_since)).await;
     let mut said_no_inhibitor = false;
     let hold = async |said: &mut bool| match power.hold_delay_inhibitor().await {
         Ok(guard) => Some(guard),
@@ -200,11 +215,26 @@ pub(crate) async fn follow_sleep<W, F>(
         Ok(signals) => signals,
         Err(e) => {
             tracing::debug!(error = %e, "cannot follow PrepareForSleep");
-            return;
+            Box::pin(n0_future::stream::pending())
         }
     };
+    let mut checks = tokio::time::interval(HOST_CHECK);
     let mut asleep_since: Option<(u64, std::time::Instant)> = None;
-    while let Some(sleeping) = n0_future::StreamExt::next(&mut signals).await {
+    loop {
+        let sleeping = tokio::select! {
+            signal = n0_future::StreamExt::next(&mut signals) => match signal {
+                Some(sleeping) => sleeping,
+                None => break,
+            },
+            _ = checks.tick() => {
+                let now = host();
+                if asleep_since.is_none() && now != reported {
+                    reported = now;
+                    write(reported.report(node_id, PowerState::Awake, awake_since)).await;
+                }
+                continue;
+            }
+        };
         if sleeping {
             if asleep_since.is_some() {
                 continue;
@@ -216,7 +246,7 @@ pub(crate) async fn follow_sleep<W, F>(
                 .unwrap_or_else(|| "something else suspended the machine".to_owned());
             tracing::info!(reason = %why, "going to sleep");
             let since = now_ms();
-            write(host.report(node_id, PowerState::Asleep, since)).await;
+            write(reported.report(node_id, PowerState::Asleep, since)).await;
             asleep_since = Some((since, std::time::Instant::now()));
             inhibitor = None;
         } else {
@@ -226,7 +256,9 @@ pub(crate) async fn follow_sleep<W, F>(
             let slept =
                 std::time::Duration::from_millis(now_ms().saturating_sub(since)).max(at.elapsed());
             tracing::info!(slept = ?slept, "resumed from sleep");
-            write(host.report(node_id, PowerState::Awake, now_ms())).await;
+            awake_since = now_ms();
+            reported = host();
+            write(reported.report(node_id, PowerState::Awake, awake_since)).await;
             if inhibitor.is_none() {
                 inhibitor = hold(&mut said_no_inhibitor).await;
             }
@@ -236,21 +268,29 @@ pub(crate) async fn follow_sleep<W, F>(
 }
 
 /// Writes this node's power report and keeps it current (D14.2).
-pub(crate) async fn run(node: crate::node::Node, host: Host) {
+pub(crate) async fn run(node: crate::node::Node) {
     let node_id = node.endpoint.id();
     let registry = node.registry.clone();
-    follow_sleep(&*node.power, &host, node_id, &node.sleep_reason, |report| {
-        let registry = registry.clone();
-        node.asleep.store(
-            report.state == PowerState::Asleep,
-            std::sync::atomic::Ordering::SeqCst,
-        );
-        async move {
-            if let Err(e) = registry.report_power(&report).await {
-                tracing::warn!(error = %e, "could not write this node's power report");
+    follow_sleep(
+        &*node.power,
+        Host::read,
+        node_id,
+        &node.sleep_reason,
+        |report| {
+            let registry = registry.clone();
+            node.asleep.store(
+                report.state == PowerState::Asleep,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            async move {
+                if let Err(e) = registry.report_power(&report).await {
+                    tracing::warn!(error = %e, "could not write this node's power report");
+                } else if report.state == PowerState::Asleep {
+                    tokio::time::sleep(REPORT_TRAVELS).await;
+                }
             }
-        }
-    })
+        },
+    )
     .await;
 }
 
@@ -292,7 +332,7 @@ pub(crate) async fn own_policy(
 /// At start and whenever the cluster config changes: warns when this
 /// node's section enables power but the machine cannot be woken or cannot
 /// suspend (§19, D14.3).
-pub(crate) async fn warn_unready(node: crate::node::Node, host: Host) {
+pub(crate) async fn warn_unready(node: crate::node::Node) {
     let mut snapshots = node.state.subscribe();
     let mut checked: Option<Option<state::OpHash>> = None;
     loop {
@@ -307,6 +347,7 @@ pub(crate) async fn warn_unready(node: crate::node::Node, host: Host) {
                 .await
                 .is_some_and(|policy| policy.enabled)
             {
+                let host = Host::read();
                 if !host.wol_armed {
                     tracing::warn!(
                         interface = host.interface.as_deref().unwrap_or("-"),
@@ -661,13 +702,19 @@ mod tests {
         let follow = {
             let (power, reports, log) = (power.clone(), reports.clone(), power.log.clone());
             tokio::spawn(async move {
-                follow_sleep(&power, &host, node_id, &reason, |report: PowerReport| {
-                    let (reports, log) = (reports.clone(), log.clone());
-                    async move {
-                        log.lock().unwrap().push(format!("{:?}", report.state));
-                        reports.lock().unwrap().push(report);
-                    }
-                })
+                follow_sleep(
+                    &power,
+                    || host.clone(),
+                    node_id,
+                    &reason,
+                    |report: PowerReport| {
+                        let (reports, log) = (reports.clone(), log.clone());
+                        async move {
+                            log.lock().unwrap().push(format!("{:?}", report.state));
+                            reports.lock().unwrap().push(report);
+                        }
+                    },
+                )
                 .await;
             })
         };

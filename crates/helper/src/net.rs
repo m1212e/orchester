@@ -6,7 +6,7 @@
 //! container's id.
 
 use crate::protocol::HelperContainerId;
-use ipnet::Ipv6Net;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
@@ -139,6 +139,11 @@ const IP_PATHS: &[&str] = &["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"
 
 /// Runs `ip` with `args`; fails with its error output.
 pub(crate) async fn ip(args: &[&str]) -> anyhow::Result<()> {
+    ip_output(args).await.map(|_| ())
+}
+
+/// [`ip`], and returns what it printed.
+async fn ip_output(args: &[&str]) -> anyhow::Result<String> {
     let binary = IP_PATHS
         .iter()
         .find(|path| std::path::Path::new(path).exists())
@@ -154,6 +159,47 @@ pub(crate) async fn ip(args: &[&str]) -> anyhow::Result<()> {
         args.join(" "),
         String::from_utf8_lossy(&output.stderr).trim()
     );
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The addresses `ip -o addr show` lists.
+fn listed_addresses(output: &str) -> Vec<IpNet> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            words.find(|word| *word == "inet" || *word == "inet6")?;
+            words.next()?.parse().ok()
+        })
+        .collect()
+}
+
+/// Makes `address` the only global address of its family on `device`. One
+/// it has already stays untouched: taking it away, even for a moment,
+/// drops the routes that depend on it.
+pub(crate) async fn set_address(device: &str, address: IpNet) -> anyhow::Result<()> {
+    let family = match address {
+        IpNet::V4(_) => "-4",
+        IpNet::V6(_) => "-6",
+    };
+    let shown = ip_output(&[
+        "-o", family, "addr", "show", "dev", device, "scope", "global",
+    ])
+    .await?;
+    let present = listed_addresses(&shown);
+    // The others go first: with the first address of a subnet the kernel
+    // removes the later ones in it too.
+    for other in present.iter().filter(|other| **other != address) {
+        ip(&[family, "addr", "del", &other.to_string(), "dev", device]).await?;
+    }
+    if !present.contains(&address) {
+        let address = address.to_string();
+        let mut args = vec![family, "addr", "add", &address, "dev", device];
+        if family == "-6" {
+            args.push("nodad");
+        }
+        ip(&args).await?;
+    }
     Ok(())
 }
 
@@ -188,15 +234,7 @@ pub async fn create_tun(owner: u32, address: Ipv4Addr, prefix_len: u8) -> anyhow
         ip(&["tuntap", "add", "dev", TUN, "mode", "tun", "user", &owner]).await?;
     }
     // A new claim replaces the old address.
-    ip(&["-4", "addr", "flush", "dev", TUN]).await?;
-    ip(&[
-        "addr",
-        "add",
-        &format!("{address}/{prefix_len}"),
-        "dev",
-        TUN,
-    ])
-    .await?;
+    set_address(TUN, Ipv4Net::new(address, prefix_len)?.into()).await?;
     ip(&["link", "set", TUN, "mtu", &TUN_MTU.to_string(), "up"]).await?;
     ip(&[
         "route",
@@ -234,17 +272,7 @@ pub async fn create_tun_dual(
         return Ok(());
     }
     enable_ipv6_on(TUN)?;
-    ip(&["-6", "addr", "flush", "dev", TUN, "scope", "global"]).await?;
-    ip(&[
-        "-6",
-        "addr",
-        "add",
-        &address_v6.to_string(),
-        "dev",
-        TUN,
-        "nodad",
-    ])
-    .await?;
+    set_address(TUN, address_v6.into()).await?;
     ip(&[
         "-6",
         "route",
@@ -594,5 +622,19 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn reads_the_addresses_ip_lists() {
+        let shown = "5: orch0    inet 10.213.4.1/16 scope global orch0\\       valid_lft forever preferred_lft forever\n\
+                     5: orch0    inet6 fd12:3456:789a:4::1/48 scope global nodad \\       valid_lft forever preferred_lft forever\n";
+        assert_eq!(
+            listed_addresses(shown),
+            [
+                "10.213.4.1/16".parse().unwrap(),
+                "fd12:3456:789a:4::1/48".parse().unwrap()
+            ]
+        );
+        assert!(listed_addresses("").is_empty());
     }
 }

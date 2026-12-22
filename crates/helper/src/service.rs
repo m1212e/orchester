@@ -5,7 +5,7 @@ use crate::protocol::{HelperContainerId, HelperRequest, HelperResponse};
 use crate::server::Handler;
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use tokio::sync::mpsc;
 
 /// The longest log line sent in one `LogLine`; longer lines are cut.
@@ -215,17 +215,34 @@ async fn send_logs(
         }
         Err(e) => return Err(e.into()),
     };
+    match tokio::fs::File::open(crate::logs::rotated(&path)).await {
+        Ok(older) => send_lines(older, responses).await?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    send_lines(file, responses).await
+}
+
+/// Sends a `LogLine` per line, longer ones in pieces.
+async fn send_lines(
+    file: impl tokio::io::AsyncRead + Unpin,
+    responses: &mpsc::Sender<HelperResponse>,
+) -> anyhow::Result<()> {
     let mut lines = tokio::io::BufReader::new(file);
     let mut line = Vec::new();
     loop {
         line.clear();
-        if lines.read_until(b'\n', &mut line).await? == 0 {
+        // Bounded: a container may write gigabytes without a line's end.
+        let read = (&mut lines)
+            .take(MAX_LOG_LINE as u64)
+            .read_until(b'\n', &mut line)
+            .await?;
+        if read == 0 {
             return Ok(());
         }
         if line.last() == Some(&b'\n') {
             line.pop();
         }
-        line.truncate(MAX_LOG_LINE);
         let text = String::from_utf8_lossy(&line).into_owned();
         if responses
             .send(HelperResponse::LogLine { line: text })
@@ -235,5 +252,23 @@ async fn send_logs(
             // The client left.
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn long_lines_are_sent_in_pieces() {
+        let text = [b"first\n".to_vec(), vec![b'x'; MAX_LOG_LINE + 3]].concat();
+        let (responses, mut sent) = mpsc::channel(16);
+        send_lines(text.as_slice(), &responses).await.unwrap();
+        drop(responses);
+        let mut lengths = Vec::new();
+        while let Some(HelperResponse::LogLine { line }) = sent.recv().await {
+            lengths.push(line.len());
+        }
+        assert_eq!(lengths, [5, MAX_LOG_LINE, 3]);
     }
 }

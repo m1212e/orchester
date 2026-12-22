@@ -5,6 +5,11 @@
 //! A datagram is one hop byte and the packet: 0 from the packet's own
 //! node, 1 from a member that passes it on for a node with no path to the
 //! destination (D6.8).
+//!
+//! A packet larger than the connection's largest datagram (QUIC starts at
+//! 1200 bytes, `orch0` has an MTU of 1280) travels in fragments: the hop
+//! byte with [`FRAGMENT`] set, a u32 id, the fragment's index, how many
+//! there are, and its part of the packet.
 
 use bytes::Bytes;
 use iroh::endpoint::Connection;
@@ -13,7 +18,7 @@ use iroh::{Endpoint, PublicKey};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use types::BoxFuture;
@@ -29,6 +34,18 @@ const QUEUE: usize = 256;
 
 /// How long a connection may take before its packets are dropped.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Set in the hop byte of a fragment.
+const FRAGMENT: u8 = 0x80;
+
+/// What a fragment carries before its part of the packet.
+const FRAGMENT_HEADER: usize = 7;
+
+/// How long the fragments of a packet are waited for.
+const REASSEMBLE_FOR: Duration = Duration::from_secs(5);
+
+/// The packets of one connection that may wait for fragments at a time.
+const MAX_PARTIAL: usize = 64;
 
 /// How long a failed connection is not tried again.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
@@ -178,6 +195,19 @@ fn packet_addresses(packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
     }
 }
 
+/// The source port of a UDP packet (of an IPv6 one without extension
+/// headers), `None` for anything else.
+fn udp_source_port(packet: &[u8]) -> Option<u16> {
+    const UDP: u8 = 17;
+    let header = match packet.first()? >> 4 {
+        4 if *packet.get(9)? == UDP => usize::from(packet[0] & 0x0F) * 4,
+        6 if *packet.get(6)? == UDP => 40,
+        _ => return None,
+    };
+    let port = packet.get(header..header + 2)?;
+    Some(u16::from_be_bytes([port[0], port[1]]))
+}
+
 /// Whether `address` lies in the /24 `subnet`, or for IPv6 in its /64
 /// counterpart in the cluster's prefix.
 fn in_subnet(address: IpAddr, subnet: [u8; 3], v6_prefix: Ipv6Addr) -> bool {
@@ -212,7 +242,9 @@ struct Inner {
     /// The cluster's IPv6 prefix (D6.9).
     v6_prefix: Ipv6Addr,
     own: PublicKey,
-    device: Arc<dyn PacketDevice>,
+    /// The UDP ports the endpoint itself sends from.
+    own_ports: Vec<u16>,
+    device: RwLock<Arc<dyn PacketDevice>>,
     subnets: watch::Receiver<BTreeMap<PublicKey, [u8; 3]>>,
     /// Which members each member reaches (D6.8).
     reachable: watch::Receiver<Reachable>,
@@ -262,14 +294,24 @@ impl Forwarder {
                 v6_prefix,
                 reachable,
                 own: endpoint.id(),
+                own_ports: endpoint
+                    .bound_sockets()
+                    .iter()
+                    .map(|socket| socket.port())
+                    .collect(),
                 endpoint,
-                device,
+                device: RwLock::new(device),
                 subnets,
                 peers: Mutex::new(HashMap::new()),
                 dropped: Dropped::default(),
                 traffic: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    /// Goes on with another device: `orch0`, made anew.
+    pub(crate) fn use_device(&self, device: Arc<dyn PacketDevice>) {
+        *self.inner.device.write().expect("device lock") = device;
     }
 
     #[cfg(test)]
@@ -300,7 +342,7 @@ impl Forwarder {
     /// the device fails.
     pub(crate) async fn run(self) {
         loop {
-            match self.inner.device.read().await {
+            match self.inner.device().read().await {
                 Ok(packet) => self.send(packet),
                 Err(e) => {
                     tracing::warn!(error = %e, "the overlay device failed; the iroh path stops");
@@ -310,9 +352,27 @@ impl Forwarder {
         }
     }
 
+    /// Whether the node's own endpoint sent `packet`: it finds the
+    /// overlay's addresses on the interfaces and tries them as paths to
+    /// the other members. Such a path would carry the connection inside
+    /// itself, and all of them break once iroh prefers it.
+    fn is_own_transport(&self, packet: &[u8]) -> bool {
+        let inner = &self.inner;
+        let from_node = packet_addresses(packet).is_some_and(|(src, _)| {
+            inner.subnets.borrow().get(&inner.own).is_some_and(|own| {
+                let address = super::node_address(*own);
+                src == address || src == super::v6::mirror(inner.v6_prefix, address)
+            })
+        });
+        from_node && udp_source_port(packet).is_some_and(|port| inner.own_ports.contains(&port))
+    }
+
     /// Routes one packet the kernel sent into the device.
     fn send(&self, packet: Vec<u8>) {
         let inner = &self.inner;
+        if self.is_own_transport(&packet) {
+            return;
+        }
         let peer = match packet_addresses(&packet) {
             Some((_, dst)) => route_to(dst, &inner.subnets.borrow(), inner.own, inner.v6_prefix),
             None => Route::Drop,
@@ -416,11 +476,19 @@ impl Forwarder {
     async fn serve(&self, connection: Connection) {
         let from = connection.remote_id();
         self.inner.connected(from, &connection, false);
+        let mut partial = Reassembly::default();
         while let Ok(datagram) = connection.read_datagram().await {
             self.inner.count(from, datagram.len());
+            let datagram = match datagram.first() {
+                Some(hop) if hop & FRAGMENT != 0 => match partial.take(&datagram, Instant::now()) {
+                    Some(whole) => Bytes::from(whole),
+                    None => continue,
+                },
+                _ => datagram,
+            };
             match self.decide(from, &datagram) {
                 Action::Deliver(packet) => {
-                    if let Err(e) = self.inner.device.write(packet).await {
+                    if let Err(e) = self.inner.device().write(packet).await {
                         tracing::debug!(error = %e, "could not write a packet to the overlay device");
                     }
                 }
@@ -459,6 +527,10 @@ impl Forwarder {
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Inner {
+    fn device(&self) -> Arc<dyn PacketDevice> {
+        self.device.read().expect("device lock").clone()
+    }
+
     /// An open connection this node dialled to `peer` (the peer reads
     /// datagrams only on connections it accepted): the known one, else a
     /// new one.
@@ -504,6 +576,7 @@ impl Inner {
 async fn send_to_peer(inner: Arc<Inner>, peer: PublicKey, mut queue: mpsc::Receiver<Bytes>) {
     let mut connection: Option<Connection> = None;
     let mut failed_at: Option<Instant> = None;
+    let mut next_id: u32 = 0;
     while let Some(datagram) = queue.recv().await {
         if connection
             .as_ref()
@@ -529,21 +602,114 @@ async fn send_to_peer(inner: Arc<Inner>, peer: PublicKey, mut queue: mpsc::Recei
             inner.dropped.unreachable.fetch_add(1, Ordering::Relaxed);
             continue;
         };
-        if open
-            .max_datagram_size()
-            .is_none_or(|max| datagram.len() > max)
-        {
+        let datagrams = match open.max_datagram_size() {
+            Some(max) if datagram.len() <= max => vec![datagram],
+            Some(max) => {
+                next_id = next_id.wrapping_add(1);
+                fragments(&datagram, max, next_id)
+            }
+            None => Vec::new(),
+        };
+        if datagrams.is_empty() {
             inner.dropped.too_large.fetch_add(1, Ordering::Relaxed);
-            continue;
         }
-        let len = datagram.len();
-        match open.send_datagram(datagram) {
-            Ok(()) => inner.count(peer, len),
-            Err(e) => {
-                tracing::debug!(%peer, error = %e, "could not send a datagram");
-                inner.dropped.unreachable.fetch_add(1, Ordering::Relaxed);
+        for datagram in datagrams {
+            let len = datagram.len();
+            match open.send_datagram(datagram) {
+                Ok(()) => inner.count(peer, len),
+                Err(e) => {
+                    tracing::debug!(%peer, error = %e, "could not send a datagram");
+                    inner.dropped.unreachable.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
             }
         }
+    }
+}
+
+/// `datagram` (hop byte and packet) in fragments of at most `max` bytes;
+/// none if it does not fit into 255 of them.
+fn fragments(datagram: &[u8], max: usize, id: u32) -> Vec<Bytes> {
+    let Some((hop, packet)) = datagram.split_first() else {
+        return Vec::new();
+    };
+    let Some(part) = max.checked_sub(FRAGMENT_HEADER).filter(|part| *part > 0) else {
+        return Vec::new();
+    };
+    let Ok(count) = u8::try_from(packet.len().div_ceil(part)) else {
+        return Vec::new();
+    };
+    packet
+        .chunks(part)
+        .zip(0u8..)
+        .map(|(chunk, index)| {
+            let mut fragment = Vec::with_capacity(FRAGMENT_HEADER + chunk.len());
+            fragment.push(hop | FRAGMENT);
+            fragment.extend_from_slice(&id.to_be_bytes());
+            fragment.extend_from_slice(&[index, count]);
+            fragment.extend_from_slice(chunk);
+            Bytes::from(fragment)
+        })
+        .collect()
+}
+
+/// The packets of one connection whose fragments have not all come yet.
+#[derive(Debug, Default)]
+struct Reassembly {
+    partial: HashMap<u32, Partial>,
+}
+
+#[derive(Debug)]
+struct Partial {
+    since: Instant,
+    hop: u8,
+    parts: Vec<Option<Vec<u8>>>,
+}
+
+impl Reassembly {
+    /// Takes one fragment; the whole datagram (hop byte and packet) once
+    /// its last one came. A fragment that does not fit the others of its
+    /// id is dropped, as is everything incomplete after 5 s and the oldest
+    /// packet when too many wait.
+    fn take(&mut self, fragment: &[u8], now: Instant) -> Option<Vec<u8>> {
+        let (header, part) = fragment.split_at_checked(FRAGMENT_HEADER)?;
+        let hop = header[0] & !FRAGMENT;
+        let id = u32::from_be_bytes(header[1..5].try_into().expect("4 bytes"));
+        let (index, count) = (usize::from(header[5]), usize::from(header[6]));
+        if index >= count {
+            return None;
+        }
+        self.partial
+            .retain(|_, partial| now.saturating_duration_since(partial.since) < REASSEMBLE_FOR);
+        if self.partial.len() >= MAX_PARTIAL && !self.partial.contains_key(&id) {
+            let oldest = self
+                .partial
+                .iter()
+                .min_by_key(|(_, partial)| partial.since)
+                .map(|(id, _)| *id)?;
+            self.partial.remove(&oldest);
+        }
+        let partial = self.partial.entry(id).or_insert_with(|| Partial {
+            since: now,
+            hop,
+            parts: vec![None; count],
+        });
+        if partial.hop != hop || partial.parts.len() != count {
+            return None;
+        }
+        partial.parts[index] = Some(part.to_vec());
+        let size: usize = partial.parts.iter().flatten().map(Vec::len).sum();
+        if size > MAX_PACKET {
+            self.partial.remove(&id);
+            return None;
+        }
+        if partial.parts.iter().any(Option::is_none) {
+            return None;
+        }
+        let whole = self.partial.remove(&id)?;
+        let mut datagram = vec![whole.hop];
+        datagram.extend(whole.parts.into_iter().flatten().flatten());
+        Some(datagram)
     }
 }
 
@@ -734,6 +900,91 @@ mod tests {
         for node in nodes {
             node.router.shutdown().await.unwrap();
         }
+    }
+
+    /// `orch0` takes packets up to 1280 bytes; a QUIC datagram may hold
+    /// fewer.
+    #[tokio::test]
+    async fn a_packet_larger_than_a_datagram_crosses_in_fragments() {
+        let mut nodes = nodes(2).await;
+        let payload: Vec<u8> = (0..4000u32).map(|i| i as u8).collect();
+        let sent = packet([10, 213, 1, 5], [10, 213, 2, 7], &payload);
+
+        nodes[0].kernel.send.send(sent.clone()).await.unwrap();
+
+        assert_eq!(next(&mut nodes[1].kernel).await, Some(sent));
+        for node in nodes {
+            node.router.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_endpoints_own_packets_do_not_travel_through_itself() {
+        let mut nodes = nodes(2).await;
+        let port = nodes[0].router.endpoint().bound_sockets()[0].port();
+        let v6 = |third: u8, last| super::super::v6::mirror(PREFIX, [10, 213, third, last].into());
+        let udp = |port: u16| [&port.to_be_bytes()[..], &[0, 9, 0, 9, 0, 0], b"x"].concat();
+        let own = [
+            packet([10, 213, 1, 1], [10, 213, 2, 1], &udp(port)),
+            packet_v6(v6(1, 1), v6(2, 1), &udp(port)),
+        ];
+        // A container may use the same port, and the node another one.
+        let others = [
+            packet([10, 213, 1, 5], [10, 213, 2, 1], &udp(port)),
+            packet([10, 213, 1, 1], [10, 213, 2, 1], &udp(port ^ 1)),
+        ];
+        for sent in own.iter().chain(&others) {
+            nodes[0].kernel.send.send(sent.clone()).await.unwrap();
+        }
+        let mut arrived = Vec::new();
+        for _ in 0..others.len() {
+            arrived.push(next(&mut nodes[1].kernel).await.unwrap());
+        }
+        arrived.sort();
+        let mut expected = others.to_vec();
+        expected.sort();
+        assert_eq!(arrived, expected);
+        for node in nodes {
+            node.router.shutdown().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn fragments_are_put_together_in_any_order() {
+        let datagram: Vec<u8> = std::iter::once(1)
+            .chain((0..250).map(|i| i as u8))
+            .collect();
+        let now = Instant::now();
+        let mut parts = fragments(&datagram, 107, 9);
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|part| part.len() <= 107));
+        parts.reverse();
+
+        let mut reassembly = Reassembly::default();
+        assert_eq!(reassembly.take(&parts[0], now), None);
+        // The same fragment again changes nothing.
+        assert_eq!(reassembly.take(&parts[0], now), None);
+        assert_eq!(reassembly.take(&parts[1], now), None);
+        assert_eq!(reassembly.take(&parts[2], now), Some(datagram.clone()));
+        assert!(reassembly.partial.is_empty());
+
+        // What stays incomplete is forgotten.
+        assert_eq!(reassembly.take(&parts[0], now), None);
+        assert_eq!(
+            reassembly.take(&parts[1], now + REASSEMBLE_FOR + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(reassembly.partial.len(), 1);
+        for id in 0..200u32 {
+            let part = &fragments(&[0; 250], 107, 1000 + id)[0];
+            reassembly.take(part, now + REASSEMBLE_FOR);
+        }
+        assert!(reassembly.partial.len() <= MAX_PARTIAL);
+
+        // Broken ones are dropped.
+        assert_eq!(reassembly.take(&[FRAGMENT, 0, 0], now), None);
+        assert_eq!(reassembly.take(&[FRAGMENT, 0, 0, 0, 1, 3, 3, 0], now), None);
+        assert!(fragments(&datagram, FRAGMENT_HEADER, 1).is_empty());
     }
 
     #[tokio::test]
