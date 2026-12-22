@@ -1197,3 +1197,189 @@ done_when = [
     "just e2e",
 ]
 status = "done"
+
+# D19 — orchester-os, the node image (orchester.md §27). Image tests run with
+# `just os-test`; CI's `os` job runs them all.
+
+[[task]]
+id = "S5"
+title = "Spike: encrypted state, A/B slots and boot counting"
+spec = "orchester.md#s5"
+depends_on = ["D14.5"]
+size = "M"
+done_when = [
+    "test -s docs/findings/S5.md",
+    "head -n 1 docs/findings/S5.md | grep -Eq '^Verdict: (works as specified|works with changes|does not work)$'",
+]
+status = "todo"
+
+[[task]]
+id = "D19.1"
+title = "Build and boot the node image"
+spec = "orchester.md#d191"
+depends_on = ["D14.5"]
+size = "M"
+done_when = [
+    "test -s nix/tests/boot.nix",
+    "just check",
+    "just os-test boot",
+]
+status = "todo"
+
+[[task]]
+id = "D19.2"
+title = "orchester as a system service"
+spec = "orchester.md#d192"
+depends_on = ["D19.1"]
+size = "M"
+done_when = [
+    "cargo test -p orchester init::tests::a_managed_machine_registers_no_service",
+    "cargo test -p helper config::tests::the_ip_path_is_optional",
+    "test -s nix/tests/container.nix",
+    "just check",
+    "just os-test container",
+]
+status = "todo"
+
+[[task]]
+id = "D19.3"
+title = "Enrolment claims and the enrol protocol"
+spec = "orchester.md#d193"
+depends_on = ["D14.5"]
+size = "M"
+done_when = [
+    "cargo test -p daemon enroll::tests::a_valid_request_is_pending_and_not_a_member",
+    "cargo test -p daemon enroll::tests::rejects_claims_not_signed_by_the_root_key",
+    "cargo test -p daemon enroll::tests::rejects_expired_claims_and_claims_valid_for_too_long",
+    "cargo test -p daemon enroll::tests::rejects_a_proof_made_for_another_node",
+    "cargo test -p daemon enroll::tests::two_nodes_with_one_enrolment_key_are_a_conflict",
+    "cargo test -p daemon enroll::tests::a_fifth_node_id_for_one_key_is_rejected",
+    "cargo test -p testkit an_admitted_node_gets_its_token_and_joins",
+    "just check",
+]
+status = "todo"
+
+[[task]]
+id = "D19.4"
+title = "node pending and node approve"
+spec = "orchester.md#d194"
+depends_on = ["D19.5"]
+size = "S"
+done_when = [
+    "cargo test -p orchester node::tests::approve_refuses_an_ambiguous_name",
+    "cargo test -p orchester node::tests::approve_refuses_a_conflict",
+    "grep -q 'fn an_approved_machine_becomes_a_member()' crates/e2e/tests/enroll.rs",
+    "just check",
+    "just e2e",
+]
+status = "todo"
+
+[[task]]
+id = "D19.5"
+title = "orchester image write"
+spec = "orchester.md#d195"
+depends_on = ["D19.3", "D19.1"]
+size = "M"
+done_when = [
+    "cargo test -p orchester image::tests::the_seed_can_be_read_back_from_the_image",
+    "cargo test -p orchester image::tests::refuses_an_image_that_does_not_match_its_manifest",
+    "cargo test -p helper release::tests::refuses_a_manifest_signed_by_another_key",
+    "cargo test -p daemon enroll::tests::refuses_a_token_of_another_root_key",
+    "cargo test -p daemon enroll::tests::the_seed_is_deleted_after_joining",
+    "just check",
+]
+status = "todo"
+
+[[task]]
+id = "D19.6"
+title = "First start: disk, encryption, seed"
+spec = "orchester.md#d196"
+depends_on = ["S5", "D19.2", "D19.4"]
+size = "M"
+done_when = [
+    "cargo test -p orchester os::setup::tests::a_disk_with_data_is_never_chosen",
+    "cargo test -p orchester os::setup::tests::two_empty_disks_need_a_name",
+    "cargo test -p orchester os::setup::tests::a_stick_without_a_seed_hands_over",
+    "cargo test -p orchester os::setup::tests::a_missing_tpm_refuses_when_it_is_required",
+    "test -s nix/tests/install.nix",
+    "just check",
+    "just os-test install",
+]
+status = "blocked"
+blocked_by = "Needs the S5 findings and a supervised check of the spec"
+
+[[task]]
+id = "D19.7"
+title = "Update one node"
+spec = "orchester.md#d197"
+depends_on = ["S5", "D19.6"]
+size = "M"
+done_when = [
+    "cargo test -p helper system::tests::refuses_an_older_version",
+    "cargo test -p helper system::tests::a_wrong_hash_leaves_the_boot_entries_alone",
+    "test -s nix/tests/update.nix",
+    "just check",
+    "just os-test update",
+]
+status = "blocked"
+blocked_by = "Needs the S5 findings and a supervised check of the spec"
+
+[[task]]
+id = "D19.8"
+title = "The cluster updates itself"
+spec = "orchester.md#d198"
+depends_on = ["D19.7"]
+size = "M"
+done_when = [
+    "cargo test -p state fold::tests::os_updates_need_the_upgrade_right",
+    "cargo test -p daemon os_update::tests::a_release_waits_for_its_soak_time",
+    "cargo test -p daemon os_update::tests::nothing_starts_outside_the_window",
+    "cargo test -p daemon os_update::tests::nodes_update_one_at_a_time",
+    "cargo test -p daemon os_update::tests::an_unsigned_release_does_not_count",
+    "cargo test -p daemon scheduler::owner::tests::a_node_draining_for_an_update_keeps_no_movable_replica",
+    "cargo test -p daemon upgrade::tests::a_binary_upgrade_does_not_wait_for_os_nodes",
+    "test -s nix/tests/rollout.nix",
+    "just check",
+    "just os-test rollout",
+]
+status = "todo"
+
+[[task]]
+id = "D19.9"
+title = "Secure Boot and signed PCR policy"
+spec = "orchester.md#d199"
+depends_on = ["S5", "D19.7"]
+size = "M"
+done_when = [
+    "test -s nix/tests/secure-boot.nix",
+    "just check",
+    "just os-test secure-boot",
+]
+status = "blocked"
+blocked_by = "Needs the S5 findings and a supervised check of the spec"
+
+[[task]]
+id = "D19.10"
+title = "Looking after a node without SSH"
+spec = "orchester.md#d1910"
+depends_on = ["D19.6"]
+size = "M"
+done_when = [
+    "cargo test -p helper system::tests::refuses_logs_of_other_units",
+    "cargo test -p daemon client::tests::system_logs_need_the_nodes_right",
+    "cargo test -p daemon reset::tests::a_reset_without_a_valid_statement_is_ignored",
+    "test -s nix/tests/reset.nix",
+    "just check",
+    "just os-test reset",
+]
+status = "todo"
+
+[[task]]
+id = "D19.11"
+title = "Release workflow (supervised)"
+spec = "orchester.md#d1911"
+depends_on = ["D19.8", "D19.9"]
+size = "M"
+done_when = []
+status = "blocked"
+blocked_by = "Supervised: changes .github/ and needs keys from Felix; Q81"

@@ -6,11 +6,11 @@ This file is the single source of truth for orchester: what it is for, how it is
 
 | Part | What it holds |
 |---|---|
-| [I — Design](#part-i--design) (§1–§26) | Goals, architecture, decisions, security model, roadmap overview, development conventions |
+| [I — Design](#part-i--design) (§1–§27) | Goals, architecture, decisions, security model, roadmap overview, development conventions |
 | [II — How agents work](#part-ii--how-agents-work) | When a task is ready, the session routine, what an agent decides alone, CI rules |
 | [III — Roadmap: order and shared design](#part-iii--roadmap-order-and-shared-design) | Build order, the design several phases share, conventions for D tasks |
-| [IV — Task specs, in build order](#part-iv--task-specs-in-build-order) | R1–R7, the spikes and D0–D14, one `###` section per task: files, types, steps, named tests |
-| [V — Design questions Q1–Q20](#part-v--design-questions-q1q20-and-felixs-answers) | What the D0–D14 design pass asked and what Felix decided |
+| [IV — Task specs, in build order](#part-iv--task-specs-in-build-order) | R1–R7, the spikes, D0–D14 and D19, one `###` section per task: files, types, steps, named tests |
+| [V — Design questions Q1–Q20](#part-v--design-questions-q1q20-and-felixs-answers) | What the D0–D14 design pass asked and what Felix decided; Q77–Q81 for D19 |
 
 Outside this file live only what agents write or machines read: `tasks/tasks.toml` (the task list; its `spec` fields link into Part IV), `PROGRESS.md` (session log), `docs/questions.md` (open questions from agents) and `docs/findings/<id>.md` (spike results).
 
@@ -638,6 +638,8 @@ Command output goes to stdout, everything else to stderr.
 | `helper install\|check` (and the hidden service command `helper`) | Planned (D7) |
 | hidden SSH plumbing: `op submit\|status\|version --local`, `blob add --local` | Planned (D3, D12) |
 | `cluster upgrade --version/--status/--rollback` | Stub |
+| `image write`, `node pending`, `node approve`, `node journal`, `node reset`, `cluster os-updates` | Planned (D19) |
+| hidden `os setup\|enroll\|healthy\|update` | Planned (D19) |
 
 Commands that change the cluster sign on the admin's machine and run on a node over SSH (§5). `--iroh` and `--identity <file>` use the client protocol instead of SSH (D0). `keys add` takes `--pubkey <file>`, the rights and `--space <prefix>|'*'`; without `--pubkey` the key comes from the SSH agent (the stub's help text still says a key is generated, fix it when building D4).
 
@@ -684,7 +686,7 @@ Reviewed at commit `7836994`. Fixes are folded into the sections named; open tas
 
 ## 23. Roadmap
 
-D0–D14 are specified in Part III (order, shared design) and Part IV (one section per task); their design questions and Felix's answers (2026-12-20) are in Part V. R1–R7, S1 and S2 are at the start of Part IV. D15–D18 still need a supervised design pass before an agent starts on them.
+D0–D14 are specified in Part III (order, shared design) and Part IV (one section per task); their design questions and Felix's answers (2026-12-20) are in Part V. R1–R7, S1 and S2 are at the start of Part IV. D15–D18 still need a supervised design pass before an agent starts on them. D19 (the node image, §27) is specified and comes right after D14.
 
 ### Review tasks on existing code (do first, small)
 
@@ -702,10 +704,11 @@ D0–D14 are specified in Part III (order, shared design) and Part IV (one secti
 - **S2** — Can iroh-docs refuse or prune remote entries during sync (§8), before R4.
 - **S3** — `containerd-client` against a real containerd (§16), before D7.
 - **S4** — Member relays: an island gateway runs an embedded iroh relay for members only (§8), before D2.5.
+- **S5** — Encrypted state, A/B slots and boot counting in the node image (§27), before D19.6, D19.7 and D19.9.
 
 ### Phases
 
-Build order (Felix, 2026-12-20): D3 → D4 → D0 → D2 → D9a → D7 → D8 → D6 → D9b → D10 → D13 → D11 → D12 → D14, then D15 → D16 → D18 → D17.
+Build order (Felix, 2026-12-20): D3 → D4 → D0 → D2 → D9a → D7 → D8 → D6 → D9b → D10 → D13 → D11 → D12 → D14, then D15 → D16 → D18 → D17. D19 (2026-12-22) goes between D14 and D15.
 
 - **D3** — Cluster state: signed operations in the state document, the deterministic fold, retention (§7, §8). *Started:* the node registry.
 - **D4** — Biscuit delegation, rights, `keys` commands, `HostAccess`, revocation and root key rotation (§6, §7).
@@ -721,6 +724,7 @@ Build order (Felix, 2026-12-20): D3 → D4 → D0 → D2 → D9a → D7 → D8 �
 - **D11** — DNS service discovery (§14).
 - **D12** — Rolling upgrades (§20).
 - **D14** — Power management (§19).
+- **D19** — orchester-os, the flashable node image with automatic system updates (§27).
 - **D15** — Proxy integration (§11).
 - **D16** — Static volumes (§15).
 - **D18** — Dynamic replicated volumes (§15); needs its own design pass.
@@ -787,6 +791,8 @@ just run 2 <args>  # any orchester subcommand as dev node 2
 just client <args> # orchester as the admin's machine, e.g. just client discover node1
 just down          # stop all dev daemons; just clean also wipes .dev/
 just e2e [filter]  # build images and an instrumented binary, run the e2e tests (needs Docker)
+just os-image      # build the node image (D19, needs Nix)
+just os-test [name] # boot the image in VMs and run its tests (D19, needs Nix)
 just coverage      # unit + e2e line coverage → target/coverage (html, lcov.info, summary.txt)
 just e2e-up        # machines to try things by hand: just e2e-admin init node1, then just e2e-down
 ```
@@ -814,6 +820,56 @@ Dev node N uses `.dev/nodeN` and iroh port 11203 + N. `scripts/dev-ssh` stands i
 
 ---
 
+## 27. Node Image: orchester-os
+
+**Decided (D19, Felix 2026-12-22), not built.** orchester-os is an immutable NixOS image with nothing on it but what a node needs. Flash it, boot the server, approve it once from the admin's machine: nothing is ever configured or updated on the server by hand. Nobody runs `apt upgrade` or its like: kernel, systemd, containerd, runc, firmware and orchester are one signed image, and the cluster rolls out new images by itself.
+
+A probe image (NixOS 26.11, systemd 262.2, kernel 6.18.70, containerd 2.4.1) booted in QEMU without a shell on it and ran the daemon and the helper; what it taught is in the specs of D19.
+
+### Layout
+
+| Partition | Holds | Protection |
+|---|---|---|
+| ESP | systemd-boot and one unified kernel image (UKI) per installed version | Secure Boot where it is set up |
+| `store` and `store-verity`, two slots (A and B) | the Nix store as erofs, and its hashes | dm-verity; the root hash is in the UKI's command line |
+| `seed` | what the node needs to join, until the setup took it | root-signed; wiped after it was read |
+| `state` | `/var`: orchester's data, containerd, logs | LUKS2, its key sealed to the TPM where there is one |
+
+- `/` is a tmpfs and `/etc` comes from the image, so a restart resets everything but `/var`.
+- There is no shell, SSH server, Nix, Perl, Python, sudo or login. The build fails if bash or Perl gets into the system.
+- Open ports: iroh (11204/udp), WireGuard (51820/udp), a member relay's ports, and what a placement asks for.
+- The daemon runs as the system user `orchester`, not as a user service (§4). Only `orchester-helper` and the short-lived setup are root (§16).
+- `orchester nodes` shows what protects a node: a node without a TPM or Secure Boot joins and is marked, unless its image was written with `--require-tpm` or `--require-secure-boot`.
+
+### Joining
+
+1. `orchester image write --name web1 --wait /dev/sdX` on the admin's machine checks the image's signature, writes it, and adds a **seed**: cluster id, root public key, peers, the node's name, a fresh enrolment key, and `EnrolClaims { cluster_id, enrol_key, name, expires_at }` signed by the root key (or a key with the `join` right).
+2. The server boots, installs itself to its internal disk if it was started from a stick, and generates its node key itself.
+3. It shows the claims to a member over `orchester/enroll/0` (open, like the join protocol) and proves that it holds the enrolment key. That makes it **pending**, not a member.
+4. The admin's machine signs an ordinary join token for the node id: at once with `--wait`, later with `orchester node approve <name>`. Membership still rests on join tokens only (§4).
+5. The node fetches the token, checks that it is of the seed's root key, joins, and deletes the seed.
+
+A lost stick does not let anyone in. Whoever copies it can only ask first, so an enrolment key that two node ids show is a conflict nobody can approve, and `--wait` stops on it.
+
+The setup never overwrites a disk that holds data: it installs to the only empty internal disk, or to the one named with `--disk` when the image was written.
+
+### Automatic updates
+
+- **What is updated.** The whole system, as one image. `cluster upgrade` (§20) keeps replacing the binary on nodes set up by hand; orchester-os nodes ignore it and have their own version track, because most of their releases change system packages and not orchester.
+- **Where updates come from.** A scheduled workflow raises the nixpkgs pin every week, builds the image, runs the image tests, and publishes a release signed with the release key. The public half is built into the image and the CLI.
+- **Who decides.** An operation `SetOsUpdates` (root key, or a key with the `upgrade` right) turns automatic updates on, once per cluster, with a time window and a soak time (default 24 h after the release). Without it a cluster installs nothing.
+- **How they roll out.** One member checks for releases and puts the signed manifest into the registry; the images travel over `iroh-blobs`. Nodes update one at a time in the order of §20 and only with a majority: move the containers away, write the inactive slot, restart.
+- **Who checks.** The helper verifies the release signature and every hash itself, and refuses older versions, so a taken-over daemon cannot install a system of its own.
+- **Rollback.** A new system counts as good once the daemon, the helper and containerd answer and another member is reachable. After three failed starts systemd-boot goes back to the old slot, and the rollout stops there.
+
+`/var` outlives both slots, so a version must be able to read the data of the version before it and the other way round. The release key weighs almost as much as the root key: with automatic updates on, its holder can run code on every orchester-os node.
+
+### Limits of the first version
+
+x86_64 with UEFI only. The founder of a cluster is a server set up with `orchester init`. Addresses come from DHCP or IPv6 autoconfiguration, or from `--ip`; no Wi-Fi. Secure Boot needs the firmware in setup mode once. `power.wake_hook` does not work, since it needs a shell.
+
+---
+
 # Part II — How agents work
 
 Part I says what orchester is and how it is designed; Parts III and IV turn
@@ -835,10 +891,10 @@ A task may be `todo` only if all of this holds; otherwise it stays `blocked`.
 2. **Small.** `S` is up to about two hours of focused work, `M` up to about half a day. Anything larger is split.
 3. **Located.** The spec names the files and functions to change and the pattern file to copy from.
 4. **Decided.** No step needs a design choice. If one does, it is a question for Felix, not for the agent.
-5. **Provable.** `done_when` lists commands that pass only when the task is done: named tests (written first, failing first), `just check`, and `just e2e` when a node is involved. An e2e test is named as `grep -q 'fn <name>()' crates/e2e/tests/<file>.rs` next to `just e2e`; `scripts/done-when` checks that this is a real, non-empty `#[test] #[ignore = "needs Docker…"]` function, and CI's `e2e` job runs it. A test that guards behaviour which already works goes in `keeps_passing`, not `done_when`, because it cannot fail first. "Looks right" is never a criterion.
+5. **Provable.** `done_when` lists commands that pass only when the task is done: named tests (written first, failing first), `just check`, and `just e2e` when a node is involved. An e2e test is named as `grep -q 'fn <name>()' crates/e2e/tests/<file>.rs` next to `just e2e`; `scripts/done-when` checks that this is a real, non-empty `#[test] #[ignore = "needs Docker…"]` function, and CI's `e2e` job runs it. An image test (D19) is a file under `nix/tests/` next to `just os-test <name>`; CI's `os` job runs it. A test that guards behaviour which already works goes in `keeps_passing`, not `done_when`, because it cannot fail first. "Looks right" is never a criterion.
 6. **Safe to fail.** It can be reverted on its own; wire enums only grow at the end.
 
-A spike is a task whose output is knowledge, not code: its `done_when` is a findings file that answers the spec's questions, with the code that proved each answer. The first line of the findings file is `Verdict: works as specified`, `Verdict: works with changes` or `Verdict: does not work`. The tasks that build on a spike stay `blocked` until Felix has read the findings and checked their spec (S1 → D4.1, S3 → D7.2, S4 → D2.5).
+A spike is a task whose output is knowledge, not code: its `done_when` is a findings file that answers the spec's questions, with the code that proved each answer. The first line of the findings file is `Verdict: works as specified`, `Verdict: works with changes` or `Verdict: does not work`. The tasks that build on a spike stay `blocked` until Felix has read the findings and checked their spec (S1 → D4.1, S3 → D7.2, S4 → D2.5, S5 → D19.6, D19.7 and D19.9).
 
 ## Session routine for an agent
 
@@ -912,6 +968,7 @@ name: `git config user.name m1212e` and
 `Co-Authored-By` or "Generated with" lines in commits or PRs. Check first with `docker info`:
 
 - Docker works (privileged containers allowed): run everything locally, including `just e2e` and `scripts/done-when <id> --red --e2e`.
+- Nix is needed for D19's image tests (`just os-test`); without it, let CI's `os` job prove them and say so in the PR.
 - No Docker: run `scripts/done-when <id> --skip-just` plus `just check` locally, and let CI's `e2e` job prove the e2e tests; say so in the PR. A spike whose proof needs Docker (S3, S4) or a task whose e2e tests fail in CI for a reason you cannot see locally after the three pushes of "When CI fails" is a question.
 
 CI's `e2e` job has 60 minutes. If a task's e2e tests make it take longer
@@ -954,9 +1011,10 @@ D13  secret placeholders at container start
 D11  DNS
 D12  rolling upgrades
 D14  power management
+D19  orchester-os, the node image                          (spike S5 for D19.6, D19.7, D19.9)
 ```
 
-After D14 come D15 (proxy), D16 (static volumes), D17 (live TUI) and D18 (dynamic, replicated volumes); each needs its own design pass first (Q2).
+After D19 come D15 (proxy), D16 (static volumes), D17 (live TUI) and D18 (dynamic, replicated volumes); each needs its own design pass first (Q2).
 
 D1 and D5 have no tasks: D1's remaining placeholder (`orchester/peer/0`) is
 left as it is, and D5 is covered because all state lives in the registry
@@ -981,6 +1039,9 @@ start with the id: `D3.2: fold operations deterministically`.
 | `ops/<hex blake3>` (**state document**, not the registry) | any member (whoever received it) | the operation's signature and authorization check out, the key is its hash, and it is retained (below) | D3 |
 | `root-rotations/<sequence>` | any member | signed by the current and the new root key | D4 |
 | `names/<id>`, `net/<id>`, `status/<id>`, `power/<id>`, `version/<id>` | the node itself | author is the node id, and the value names the same node | D8, D6, D14, D12 |
+| `os/<id>` | the node itself | as `version/<id>` | D19 |
+| `pending/<id>` | any member | its enrolment claims and proof verify, it has not expired, and the node is not a member | D19 |
+| `os-release/<version>` | any member | signed by the release key | D19 |
 | `placements/<container path>/<replica>` | the placement owner | author is a member; highest fencing token wins | D8 |
 | `secrets-key/<id>` | any member | decrypts to the key whose recipient the signed `SetSecretsKey` names | D10 |
 
@@ -1010,7 +1071,7 @@ and stay on disk; they never count.
 - `state::Hlc` — hybrid logical clock `{ wall_ms: u64, logical: u32 }`, ordered by both fields.
 - `state::OpHash` — 32-byte blake3 hash, `Display` as lowercase hex.
 - `state::SignedOperation` — the envelope (Q4), `sign_with`, `verify`, `hash`.
-- `state::Operation` — the payload enum. It only grows at the end. Variants by phase: D3 `Deploy`, `Undeploy`, `Redeploy`; D4 `RegisterKey`, `RevokeKey`; D8 `SetPin`, `ClearPin`, `SetNodeState`; D10 `SetSecretsKey`, `SetSecret`, `DeleteSecret`; D12 `Upgrade`; D14 `ApplyClusterConfig`.
+- `state::Operation` — the payload enum. It only grows at the end. Variants by phase: D3 `Deploy`, `Undeploy`, `Redeploy`; D4 `RegisterKey`, `RevokeKey`; D8 `SetPin`, `ClearPin`, `SetNodeState`; D10 `SetSecretsKey`, `SetSecret`, `DeleteSecret`; D12 `Upgrade`; D14 `ApplyClusterConfig`; D19 `SetOsUpdates`.
 - `state::fold(ops, &Authority) -> Snapshot` — the deterministic fold (§7).
 - `state::Snapshot` — everything the fold produces, `Serialize`/`Deserialize`.
 - `state::auth` — who may sign what (D3: root key only; D4: Biscuit).
@@ -1060,6 +1121,8 @@ grant all spaces.
 | `SubmitOperation`, `RemoveNode`, `RotateRoot`, `SleepNode` | any valid session | the payload carries its own signature and is authorized by the node exactly as when it arrives over SSH |
 | `Logs` | right `deploy` for the container's space | container output can hold secrets |
 | `WakeNode` | right `nodes`, all spaces | costs power on another machine |
+| `PendingNodes`, `AdmitNode` | any valid session | a list every member holds; the token carries its own signature |
+| `SystemLogs` | right `nodes`, all spaces | system logs can name what other spaces run |
 | `AddBlob` | `LocalOnly` (refused over iroh) | names a path on the node's disk |
 
 A refused request gets `ControlResponse::Error { message: "This request needs the right {right} for {space}" }`
@@ -2983,6 +3046,281 @@ Tests (write first):
 
 ---
 
+## D19 — orchester-os, the node image
+
+§27. Depends on everything up to D14 (it builds on PR 8's state of the code).
+
+After D19 a server becomes a node by flashing an image and approving it, and
+the cluster keeps its system packages up to date by itself.
+
+### Shared definitions (D19)
+
+- **`nix/`**: `nix/nixpkgs.nix` pins nixpkgs (`fetchTarball` with `url` of a `releases.nixos.org/nixos/26.11/…/nixexprs.tar.xz` and `sha256`; no flake, because this repository has SHA-256 object ids). `nix/default.nix` returns an attribute set: `orchester` (the binary), `image` (the disk image), `system-parts` (what an update needs: store, store-verity, UKI) and `tests.<name>`, one per file `nix/tests/<name>.nix`, with `tests.recurseForDerivations = true` so that `just os-test` builds all of them. The system's modules are in `nix/os/`.
+- **Image tests** are NixOS VM tests. `just os-test [name]` runs one or all of them; CI's `os` job runs all. A task names its image test as `test -s nix/tests/<name>.nix` next to `just os-test <name>`. Write it first and watch it fail; `scripts/done-when --red` cannot check that, so put the failing output into the PR. Without KVM the tests run slowly in emulation; CI has KVM.
+- **OS version**: `nix/os/version`, semver, on its own track. The image exports it as `IMAGE_VERSION` in `/etc/os-release`.
+- **Managed**: `AppConfig::managed` (`ORCHESTER_MANAGED=true`, default false), set by the image's units: this machine's services come from the image.
+- **Users and paths**: user and group `orchester`, uid and gid 900; `ORCHESTER_DATA_DIR=/var/lib/orchester/data`; `/var/lib/orchester/seed.toml` (0600, `orchester`); `/var/lib/orchester-os/` (root) for what the setup keeps between boots.
+- **Release manifest** (`crates/helper/src/release.rs`, since the helper, the daemon and the CLI all check it): `OsManifest { version: String, target: String, released_at: u64, image: OsFile, store: OsFile, verity: OsFile, uki: OsFile, roothash: [u8; 32] }`, `OsFile { name: String, hash: [u8; 32] /* blake3 */, size: u64 }`. `SignedManifest { manifest: Vec<u8> /* postcard */, signature: String /* PEM sshsig, namespace orchester-os-release */ }` with `verify(&self, key: &PublicKey) -> anyhow::Result<OsManifest>`. The release public key is `crates/helper/src/release.pub`; `ORCHESTER_RELEASE_KEY` replaces it at build time (`option_env!`) for the tests.
+
+---
+
+### S5
+
+**Spike: encrypted state, A/B slots and boot counting.**
+
+Questions to answer in `docs/findings/S5.md`, in QEMU with OVMF and `swtpm`:
+
+1. **State partition.** Can a oneshot unit in stage 2, ordered before `var.mount`, create and open the `state` partition with `systemd-repart` and mount it at `/var`? Which units write to `/var` before that, and does journald move over? The system has a tmpfs root, so `systemd-repart` needs its device named.
+2. **TPM.** Which PCRs should the LUKS key be bound to so that an update still opens the partition: a signed PCR 11 policy (`ukify --pcr-private-key`), with or without PCR 7? What happens with no TPM; can one definition cover both, or does the setup choose between two?
+3. **Slots.** The verity generator finds the partitions by the root hash in the UKI. Confirm that writing `store` and `store-verity` to two unused partitions, setting their partition UUIDs to the two halves of the root hash, and copying the UKI to the ESP as `orchester-os_<version>+3.efi` is all an update needs. Which crate or tool sets the partition UUID on a disk in use?
+4. **Boot counting.** Does systemd-boot count the tries down, does `systemd-bless-boot` mark the version good after `boot-complete.target`, and does it boot the old UKI after three failures? Does `ConditionPathExists=/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f` tell a boot that is still being counted from an ordinary one?
+5. **Installing.** Can the running system copy its own `store`, `store-verity` and ESP to an empty disk (`CopyBlocks=auto`, `bootctl install`), and does the firmware then boot that disk with the stick still plugged in (`BootNext`)?
+6. **Secure Boot.** Does systemd-boot enrol keys from the ESP by itself when the firmware is in setup mode, and do a UKI and a systemd-boot signed at build time then start?
+
+Proof: `spikes/s5/` with the Nix files and the commands; paste the output.
+
+---
+
+### D19.1
+
+**Build and boot the image.**
+
+The probe's findings are the starting point:
+`profiles/image-based-appliance.nix`, `profiles/bashless.nix` and
+`image/repart.nix` with `verityStore.enable`; `environment.usrbinenv = null`,
+because creating `/usr/bin` on the read-only `/usr` stops the boot;
+containerd as a unit of our own with `runc` in its path, because the NixOS
+module needs iptables.
+
+Steps:
+
+1. `nix/nixpkgs.nix` and `nix/default.nix` as above. `orchester`: `rustPlatform.buildRustPackage` with `cargoLock.lockFile = ../Cargo.lock`, `protobuf` as a native build input, `doCheck = false` (CI's `check` job runs the tests). nixpkgs 26.11 has Rust 1.99, the workspace 1.100; if the code needs the newer one, that is a question.
+2. `nix/os/image.nix`: partitions of §27 with ESP 512 MiB, `store` and `store-verity` minimized (erofs, `-zzstd`), `seed` (vfat, 16 MiB, empty). The second slot and `state` are created on the server (D19.6).
+3. `nix/os/system.nix`: networkd with DHCP and IPv6 autoconfiguration on every wired interface, resolved, timesyncd; an nftables rule set of our own that drops incoming traffic except the ports of §27; no getty; kernel modules for common server disks and NICs plus `wireguard`, `tun`, `veth`, `overlay`, `nf_tables`; `security.lockKernelModules` once they are loaded; redistributable firmware for NICs only.
+4. `nix/tests/boot.nix`.
+
+Image test `boot`: the image reaches `multi-user.target` with no failed unit; `/usr` is a verity device; writing to `/nix/store` and `/usr` fails; containerd answers; no listening TCP port but orchester's; the system closure has no path matching `bash`, `perl`, `python` or `openssh`.
+
+Put the size of `system-parts` into the PR; above 600 MiB is a question.
+
+---
+
+### D19.2
+
+**orchester as a system service.**
+
+Steps:
+
+1. `AppConfig::managed` (`crates/config/src/lib.rs`, pattern: `relay`), environment `ORCHESTER_MANAGED`. `init::finish_setup` (`crates/orchester/src/init/mod.rs`) skips the user service and the helper installation when it is set. `cluster upgrade`'s follower (`daemon::upgrade::run`) is not started either.
+2. `HelperConfig` (`crates/helper/src/config.rs`) appends `ip: Option<PathBuf>` with `#[serde(default)]`; `helper::net::ip` uses it before `IP_PATHS`. Only root can write `helper.toml`, so the rule "no command by a name from `PATH`" stays.
+3. `nix/os/orchester.nix`: `/etc/orchester/helper.toml` (user, uid, `ip`), `orchester-helper.service` (root, after containerd), `orchester.service` (user `orchester`, `ORCHESTER_MANAGED=true`, `StateDirectory=orchester`, `NoNewPrivileges`, `ProtectSystem=strict`, `Restart=on-failure`), started only when `/var/lib/orchester/data/data.db` exists.
+4. polkit with one rule: user `orchester` may use `org.freedesktop.login1.*` suspend, hibernate and inhibit actions (§19).
+
+Tests (write first):
+
+- `orchester init::tests::a_managed_machine_registers_no_service`.
+- `helper config::tests::the_ip_path_is_optional`.
+- Image test `container`: a node made with `orchester init` in the test runs the test image from a registry in a second VM, the container has an overlay address, and the daemon logs no missing `ip` and no refused logind.
+
+---
+
+### D19.3
+
+**Enrolment claims and the enrol protocol.**
+
+Steps:
+
+1. New `crates/daemon/src/enroll.rs`, pattern `join.rs`. `EnrolClaims { cluster_id: ClusterId, enrol_key: [u8; 32], name: String, expires_at: u64 }`, namespace `orchester-enrol`, `Endorsable`; carried as `Statement<EnrolClaims>` and checked with the right `join`, the current root key and the revoked ids. At most `MAX_TOKEN_VALIDITY` ahead, like join tokens. `name` follows the rules of a host name label (1–63 of `a-z0-9-`, no `-` at the ends).
+2. ALPN `orchester/enroll/0`, added to the open protocols of `MembershipGate::new`. One request and one response per connection, at most 64 KiB, `ConnectionLimit` and `REQUEST_TIMEOUT` like join. `EnrolRequest { statement: Vec<u8>, proof: Vec<u8> }`: `proof` is the enrolment key's Ed25519 signature over `"orchester-enrol-proof" || cluster_id || node_id`, with the node id the connection authenticated. `EnrolResponse { Waiting, Approved { token: String }, Rejected { reason: String } }`.
+3. A valid request is stored in the registry as `pending/<node id>` = `PendingNode { node_id, statement, proof, since }`. Any member writes it; it counts only if the statement and the proof verify, it has not expired, and the node is neither a member nor removed. A member stores at most 4 node ids per enrolment key and 64 in all, and answers `Rejected` beyond that. Expired entries of its own a member deletes.
+4. If the node is a member by now, the response is `Approved` with its join token from `members/<id>` as `AnyJoinToken` text; a delegated token gets the current root key added.
+5. `ControlRequest::PendingNodes` → `ControlResponse::PendingNodes { nodes: Vec<types::PendingEntry { node_id, name, enrol_key, since, expires_at, conflict: bool }> }`; `conflict` is set when two node ids show one enrolment key. `ControlRequest::AdmitNode { token: String }` → `ControlResponse::NodeAdmitted { node_id }`: `verify_join` with the current root key, then `NodeRegistry::admit` or `admit_endorsed`. A conflicting enrolment key is refused ("Two machines used this image; write a new one"). Over iroh both need any valid session; the token carries its own signature.
+
+Tests (write first, `daemon enroll::tests`):
+
+- `a_valid_request_is_pending_and_not_a_member`.
+- `rejects_claims_not_signed_by_the_root_key`.
+- `rejects_expired_claims_and_claims_valid_for_too_long`.
+- `rejects_a_proof_made_for_another_node`.
+- `two_nodes_with_one_enrolment_key_are_a_conflict`.
+- `a_fifth_node_id_for_one_key_is_rejected`.
+- `testkit` `an_admitted_node_gets_its_token_and_joins` (`crates/testkit/tests/enroll.rs`).
+
+---
+
+### D19.4
+
+**`node pending` and `node approve`.**
+
+Steps:
+
+1. `NodeCommand` (`crates/orchester/src/node.rs`) gains `Pending` and `Approve { node: String }`, both with `TargetArgs` (SSH, `--local`, `--iroh`), pattern `Drain`. `pending` prints `NAME  NODE ID  WAITING  EXPIRES` and marks conflicts.
+2. `approve` takes a name or a node id prefix of at least 8 characters. It refuses no match, several matches, and a conflict; prints the node id; signs a join token (`token::sign`, root key or a delegated key with `join`); sends `AdmitNode`.
+3. It then waits up to 60 s for the node in `NodeStatus` and adds it to the cluster file with its first reported address and no `ssh`. Commands over SSH already skip nodes without one; `logs` names `--iroh` in its error for them.
+4. `orchester image write --wait` (D19.5's command): after writing, poll `PendingNodes` for this image's enrolment key, then approve as above; on a conflict or when the claims expire it stops with an error.
+
+Tests (write first):
+
+- `orchester node::tests::approve_refuses_an_ambiguous_name`.
+- `orchester node::tests::approve_refuses_a_conflict`.
+- e2e `crates/e2e/tests/enroll.rs` `an_approved_machine_becomes_a_member`: a machine without a cluster runs the hidden `orchester os enroll --seed <file>` (D19.5), `node pending` lists it, `nodes` does not; after `node approve` it is a member.
+
+---
+
+### D19.5
+
+**`orchester image write`.**
+
+Steps:
+
+1. `daemon::enroll::Seed`, TOML: `cluster_id`, `root_key`, `name`, `peers` (as `Peer`), `enrol_secret`, `statement`, optional `network { address, gateway, dns }`, `disk`, `require_tpm`, `require_secure_boot`.
+2. The release manifest as in the shared definitions (`crates/helper/src/release.rs`; `helper` gets `ssh-key` and `blake3`). Until D19.11 `release.pub` holds a throwaway key whose private half is in `nix/tests/keys/`.
+3. Hidden `orchester os enroll --seed <file>`: opens the database, creates the node key, asks each peer in turn every 5 s, and on `Approved` checks that the token's root key and cluster are the seed's, calls `join_cluster` and deletes the seed. `Rejected` is logged and retried every 60 s until the claims expire. The image runs it as `orchester-enroll.service` before `orchester.service`, if the seed exists.
+4. `crates/orchester/src/image.rs`: `orchester image write [DEVICE | --out <file>] --name <name> [--expires 24h] [--peer …] [--ip <addr/prefix> --gateway <ip> --dns <ip>] [--disk <id>] [--require-tpm] [--require-secure-boot] [--image <file> --manifest <file>] [--source <url>]`. Without `--image` it fetches `os-manifest` and the image from `--source` (default this repository's latest release). It checks the manifest's signature and the image's hash before it writes anything.
+5. `DEVICE` works on Linux only: refuse a mounted device and one that holds the running system, show model and size, and ask before overwriting (`--yes` skips it). Elsewhere say to use `--out`.
+6. The seed goes into the partition labelled `seed` as `seed.toml`. Only writing to a device needs root.
+
+Dependencies: `gpt`, `fatfs`, `reqwest` (already in `Cargo.lock`).
+
+Tests (write first):
+
+- `orchester image::tests::the_seed_can_be_read_back_from_the_image` — with a small disk image built in the test.
+- `orchester image::tests::refuses_an_image_that_does_not_match_its_manifest`.
+- `helper release::tests::refuses_a_manifest_signed_by_another_key`.
+- `daemon enroll::tests::refuses_a_token_of_another_root_key`.
+- `daemon enroll::tests::the_seed_is_deleted_after_joining`.
+
+---
+
+### D19.6
+
+**First start: disk, encryption, seed.**
+
+Waits for S5; the supervised check after it adjusts these steps.
+
+Steps:
+
+1. Hidden `orchester os setup` (`crates/orchester/src/os/setup.rs`), a root oneshot before `var.mount`. A pure `fn decide(input: &SetupInput) -> Decision` picks one of:
+   - *Open*: this disk has a `state` partition: open and mount it.
+   - *Prepare*: started from an internal disk without one (a VPS, or a disk flashed directly): create the second slot and `state`.
+   - *Install*: started from a removable disk with a seed: copy the system and the seed to the target disk, wipe the stick's seed, set the boot entry, restart.
+   - *Hand over*: started from a stick without a seed, and an internal disk holds orchester-os: boot that one.
+   - *Refuse*: anything else; the reason goes to the console and the setup stops.
+2. The target of *Install* is the seed's `disk`, else the only internal disk without a partition table or file system. Two such disks, or none, refuse. With `disk` set the disk is overwritten: naming it was the approval.
+3. Copy the seed to `/var/lib/orchester/seed.toml`, sync, then overwrite the whole seed partition with zeros.
+4. The host name is the seed's `name`, a static network goes to `/run/systemd/network/`; both are kept in `/var/lib/orchester-os/` and set again on each boot.
+5. `state` is LUKS2 as S5 found. `require_tpm` and `require_secure_boot` refuse before anything is written.
+
+Tests (write first, `orchester os::setup::tests`):
+
+- `a_disk_with_data_is_never_chosen`.
+- `two_empty_disks_need_a_name`.
+- `a_stick_without_a_seed_hands_over`.
+- `a_missing_tpm_refuses_when_it_is_required`.
+- Image test `install`: a VM boots from a removable disk with a seed and an empty internal disk, restarts from the internal disk, is approved and becomes a member of a cluster in a second VM. The stick's seed partition is zeros, `state` is encrypted with the VM's TPM, and a second internal disk with a file system is unchanged.
+
+---
+
+### D19.7
+
+**Update one node.**
+
+Waits for S5; the supervised check after it adjusts these steps.
+
+Steps:
+
+1. Append `HelperRequest::InstallSystem { manifest: Vec<u8> /* postcard SignedManifest */, dir: String }` and `HelperRequest::SystemStatus`, `HelperRequest::RestartSystem`; responses `Done` and an appended `HelperResponse::SystemStatus { version: String, other: Option<String>, counting: bool, tpm: bool, secure_boot: bool }`. On a machine that is not orchester-os they fail with "This machine does not run orchester-os".
+2. `InstallSystem` (`crates/helper/src/system.rs`): verify the manifest with the built-in release key; refuse another target and a version that is not newer than the running one; open the files in `dir` without following links; write `store` and `store-verity` to the inactive slot, hashing what is written; set the partition UUIDs from `roothash`; only when every hash matches, copy the UKI to the ESP with three tries. A failure leaves the ESP as it was. The ESP keeps the running and the new UKI only.
+3. `orchester os healthy` (hidden) succeeds when the control socket, the helper and containerd answer and another member is alive (or there is none). `orchester-healthy.service` runs it for up to 10 min, `RequiredBy=boot-complete.target`, only while the boot is being counted, and restarts the machine when it fails. Later boots never restart for an unreachable cluster.
+4. `orchester os update --local --manifest <file> --dir <dir>` (hidden) does this on one node by hand, for the test and for recovery.
+
+Tests (write first):
+
+- `helper system::tests::refuses_an_older_version`.
+- `helper system::tests::a_wrong_hash_leaves_the_boot_entries_alone` — with files in a temp dir as the slot and the ESP.
+- Image test `update`: version 1 updates to version 2 and keeps its data and its membership; then to a version whose daemon does not start: after three tries version 2 runs again.
+
+---
+
+### D19.8
+
+**The cluster updates itself.**
+
+Steps:
+
+1. Append `Operation::SetOsUpdates { policy: Option<OsUpdatePolicy>, seq: u64 }`, `OsUpdatePolicy { window: Option<(u16, u16)> /* minutes of the day, UTC */, soak_secs: u64, source: String }`; right `upgrade` for all spaces. `ObjectKey` appends `OsUpdates`, `Snapshot` appends `os_updates`; no anchor. CLI: `orchester cluster os-updates [--window 02:00-05:00] [--soak 24h] [--source <url>] | --off | --status`.
+2. `crates/daemon/src/os_update.rs`, started when managed. The checker is the first `Alive` orchester-os node in `rendezvous_order(b"os-releases", …)`. Every hour it fetches `os-manifest` from `source`, verifies it, writes `os-release/<version>` (the `SignedManifest`) to the registry, and downloads `store`, `verity` and `uki` into the blob store under a tag. The entry counts if the release key signed it.
+3. The target is the highest version among the valid entries with `released_at + soak_secs` in the past.
+4. Each orchester-os node writes `os/<id>` = `OsReport { node_id, version, state: OsState, tpm: bool, secure_boot: bool, encrypted: bool }`, `OsState { Running, Downloading, Draining, Installing, Restarting, Failed { reason } }`.
+5. A node starts when it is in the window, sees a majority, and every orchester-os node before it in `rendezvous_order(blake3(version), …)` runs the target or is `Dead`; reuse `upgrade::may_start`. A failed node stops the rollout until a newer release or `SetOsUpdates`.
+6. It downloads the files from any member, then reports `Draining`: owners treat that like `NodeState::Draining`. When nothing movable runs on it any more, or after 10 min, it calls `InstallSystem`, reports `Restarting` and restarts. A replica that cannot move (pinned, no room) goes down for the restart.
+7. `may_start` of D12 skips nodes with an `os/` report. `orchester nodes` gets an `OS` column: version, and `no tpm`, `no secure boot`, or the state if it is not `Running`; `-` for other nodes.
+
+Tests (write first):
+
+- `state fold::tests::os_updates_need_the_upgrade_right`.
+- `daemon os_update::tests::a_release_waits_for_its_soak_time`.
+- `daemon os_update::tests::nothing_starts_outside_the_window` — also a window across midnight.
+- `daemon os_update::tests::nodes_update_one_at_a_time`.
+- `daemon os_update::tests::an_unsigned_release_does_not_count`.
+- `daemon scheduler::owner::tests::a_node_draining_for_an_update_keeps_no_movable_replica`.
+- `daemon upgrade::tests::a_binary_upgrade_does_not_wait_for_os_nodes`.
+- Image test `rollout`: three nodes and a web server with a release; all three reach it one after another, and a container with two replicas answers throughout.
+
+---
+
+### D19.9
+
+**Secure Boot and signed PCR policy.**
+
+Waits for S5; the supervised check after it adjusts these steps.
+
+Steps:
+
+1. `nix/os/secure-boot.nix`: sign systemd-boot and the UKI with a db key, add the enrolment files to the ESP, and sign the PCR 11 policy into the UKI. The keys are build arguments that point outside the Nix store; `nix/tests/keys/` holds throwaway ones for the tests.
+2. Signing is a step after the build, so the private keys never enter a derivation: `system-parts` is built unsigned, and `nix/sign.nix` builds a program that signs it with the key files it is given.
+3. Bind the LUKS key to the signed policy as S5 found, and to PCR 7 once Secure Boot is on.
+
+Image test `secure-boot`: firmware in setup mode enrols the keys and starts the image; a UKI with a changed command line does not start; with Secure Boot off, that UKI starts but cannot open `state`.
+
+---
+
+### D19.10
+
+**Looking after a node without SSH.**
+
+Steps:
+
+1. `ControlRequest::SystemLogs { unit: Option<String>, lines: u32 }` → `ControlResponse::SystemLogs { lines: Vec<String> }`, at most 1000 lines, from journald through an appended `HelperRequest::SystemLogs` that allows only the units `orchester`, `orchester-helper`, `orchester-enroll`, `containerd` and the kernel. Over iroh it needs the right `nodes` for all spaces. CLI: `orchester node journal <node> [--unit <u>] [--lines 200]`.
+2. `orchester node reset <node>`: a statement `ResetClaims { cluster_id, node, expires_at }` (namespace `orchester-reset`, right `remove-node`), handled like `SleepClaims`. The node must be removed from the cluster first or in the same command. It destroys the LUKS header (or the file system) of `state` and powers off; the server needs a new image to come back.
+
+Tests (write first):
+
+- `helper system::tests::refuses_logs_of_other_units`.
+- `daemon client::tests::system_logs_need_the_nodes_right`.
+- `daemon reset::tests::a_reset_without_a_valid_statement_is_ignored`.
+- Image test `reset`: `node journal` shows the daemon's log; after `node reset` the disk has no readable `state`.
+
+---
+
+### D19.11
+
+**Release workflow (supervised).**
+
+Not for an unsupervised agent: it changes `.github/` and needs keys only
+Felix can create (release key, Secure Boot keys, PCR key). It replaces the
+throwaway `release.pub` of D19.5; no image may be handed out before that.
+
+Steps:
+
+1. `.github/workflows/os-release.yml`: on a tag `os-v<version>`, build, sign (`nix/sign.nix`), run `just os-test`, and publish a GitHub release with `os-manifest`, the zstd-compressed image and the three `system-parts`. The keys are secrets of a protected environment that only this workflow can use.
+2. `.github/workflows/os-packages.yml`: weekly, raise the pin in `nix/nixpkgs.nix` to the newest `nixos-26.11` release and the patch version in `nix/os/version`, run all image tests, and release if they pass. Whether that needs Felix's click is Q81. A failure opens an issue assigned to `m1212e`, and so does a NixOS release that is about to lose support.
+3. Pin every action to a commit in both workflows; a changed action could otherwise read the keys.
+
+Done when a node in a test cluster has installed a release of the weekly workflow by itself.
+
+---
+
 # Part V — Design questions Q1–Q20 and Felix's answers
 
 All of Q1–Q20 were answered on 2026-12-20, and Parts I, III and IV
@@ -3130,3 +3468,34 @@ what was asked and decided.
 - Context: D3 is the first phase that stores `ContainerSpec` with postcard (inside signed operations, kept forever). Postcard cannot add fields later without a schema version and a compatibility path. Later phases need fields the spec does not have: §19's `power` (`AwakeWhen`), a host path for static volumes (§15, Q2's D16), and an explicit command (most images need one, and the e2e tests do).
 - Recommendation: add them in D3.1, before anything is stored: `ContainerSpec::command: Option<Vec<String>>`, `ContainerSpec::power: Option<AwakeWhen>`, `VolumeSpec::host_path: Option<String>`, all optional in Rhai. Unused fields are ignored until their phase.
 - Answer: Recommendation accepted (Felix, 2026-12-20): add the three optional fields in D3.1.
+
+---
+
+## Q77–Q81 — D19 — The node image (2026-12-22)
+
+Q21–Q76 are questions of the implementation, in `docs/questions.md`.
+
+### Q77 — How does a flashed server join?
+
+- Recommendation: it enrols and the admin's machine approves it. The alternative, a ready node key and join token in the image, needs no approval but lets whoever copies the stick act as that node for good.
+- Answer: Approval from the admin's machine (Felix, 2026-12-22).
+
+### Q78 — Who starts a system update?
+
+- Recommendation: the cluster itself, under a policy signed once, with a window and a soak time of 24 h. The alternative is a signature per update.
+- Answer: Recommendation accepted (Felix, 2026-12-22). The point of the updates is the system's packages, so that nobody has to run `apt upgrade` or the like on a node.
+
+### Q79 — What if a server has no TPM or no Secure Boot?
+
+- Recommendation: it joins and `orchester nodes` shows what is missing; `--require-tpm` and `--require-secure-boot` enforce them.
+- Answer: Recommendation accepted (Felix, 2026-12-22).
+
+### Q80 — Where is the release key?
+
+- Recommendation: in a protected GitHub environment. The alternative, offline on Felix's machine, also holds if the GitHub account is taken over, but needs work for each release.
+- Answer: Recommendation accepted (Felix, 2026-12-22).
+
+### Q81 — Do releases with new system packages only need Felix's approval?
+
+- Recommendation: no. They are released once the image tests pass; the soak time, the rollout one node at a time and the rollback limit the damage of a bad one. New orchester versions are still released by Felix. With an approval per release, security updates wait for a click.
+- Answer: (Felix)

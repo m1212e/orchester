@@ -194,3 +194,18 @@ e2e-clean:
     -{{e2e_compose}} down --volumes --rmi local
     -docker image rm orchester-e2e-builder
     -docker volume rm orchester-e2e-target orchester-e2e-cargo
+
+# Build the node image (orchester.md §27; needs Nix).
+os-image:
+    nix build -f nix image -o target/os-image
+
+# Boot the node image in VMs and run one of its tests, or all of them.
+# e.g.: just os-test boot
+os-test *names:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    names="{{names}}"
+    if [ -z "$names" ]; then
+        exec nix build -f nix tests -L --no-link
+    fi
+    for name in $names; do nix build -f nix "tests.$name" -L --no-link; done
