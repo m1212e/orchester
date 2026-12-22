@@ -1134,7 +1134,7 @@ done_when = [
     "cargo test -p daemon power::magic::tests::picks_the_interface_on_the_targets_subnet",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D14.2"

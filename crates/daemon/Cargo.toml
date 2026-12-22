@@ -34,6 +34,8 @@ zeroize = "1.9.2"
 hickory-server = "0.26.4"
 hickory-resolver = "0.26.4"
 semver = "1.0.28"
+nix = { version = "0.31", features = ["net"] }
+zbus = { version = "6.8.0", default-features = false, features = ["tokio", "proxy"] }
 
 [features]
 # Test helpers for the `testkit` crate: signing with a key at hand.

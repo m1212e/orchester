@@ -53,6 +53,12 @@ pub(crate) struct Node {
     pub(crate) upgrade_attempt: std::path::PathBuf,
     /// The node's endpoint, to download upgrade binaries (D12.3).
     pub(crate) endpoint: iroh::Endpoint,
+    /// Suspends this machine (D14.1).
+    #[allow(dead_code)] // The power report (D14.2) and the policy (D14.4) use it.
+    pub(crate) power: Arc<dyn types::PowerControl>,
+    /// Wakes other machines (D14.1).
+    #[allow(dead_code)] // Waking nodes (D14.5) uses it.
+    pub(crate) waker: Arc<dyn types::Waker>,
 }
 
 impl std::fmt::Debug for Node {

@@ -20,6 +20,7 @@ mod node_registry;
 mod peers;
 mod placeholders;
 mod placement;
+mod power;
 mod reconciler;
 mod relay;
 pub mod removal;
@@ -244,6 +245,7 @@ async fn run_until_on(
     let (tun_tx, tun_rx) = tokio::sync::watch::channel(None);
     let (subnets_tx, subnets_rx) = tokio::sync::watch::channel(Default::default());
     let net_protocol = net::forward::NetProtocol::default();
+    let (power, waker) = power::select(None).await;
     let node = Node {
         registry: node_registry.clone(),
         state,
@@ -268,6 +270,8 @@ async fn run_until_on(
         incoming: config.incoming_path(),
         upgrade_attempt: config.upgrade_attempt_path(),
         endpoint: endpoint.clone(),
+        power,
+        waker,
     };
     tokio::spawn(dns::run(node.clone()));
     tokio::spawn(dns::serve(node.clone()));

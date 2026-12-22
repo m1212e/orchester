@@ -6,8 +6,10 @@
 //! Only use it from integration tests: a unit test inside `daemon` or `db`
 //! that pulls it in gets a second copy of its own crate.
 
+mod power;
 mod runtime;
 
+pub use power::{FakePower, FakeWaker, PowerCall};
 pub use runtime::{Call, MockContainerRuntime};
 
 use anyhow::Context;
