@@ -753,3 +753,7 @@ delete earlier entries. Format:
 - CI's e2e run on b5400d2 failed `a_machine_joins_over_ssh`, `a_node_does_not_join_a_second_cluster` and `nodes_lists_all_members` with "Could not reach the daemon, and could not read the database instead: Database already open". The daemon holds the database from its start, but on a slow runner it listens on the control socket only after more than the 2 s `orchester id` waited.
 - `orchester id` now keeps trying the socket and the database for up to 30 s while the database is locked; other errors fail at once. `db::is_already_open` is shared with `Db::open_waiting`.
 - Test: `id::tests::node_info_waits_for_a_starting_daemon` (holds the database 4 s), red before the change.
+
+## 2026-12-22 14:27 UTC — FIX: e2e nodes enable cgroup controllers despite health checks
+- CI (cgroup v2) e2e on 8248eb1: node3 of `a_join_token_only_works_for_the_node_it_was_signed_for` exited at start with "sed: couldn't flush stdout: Device or resource busy". The entrypoint moves every process out of the root cgroup and then writes `cgroup.subtree_control`; a Docker health check process started in between makes the write fail with EBUSY.
+- `node-entrypoint` now moves the processes and writes again, up to 50 times 100 ms apart. Not reproducible here (this host is cgroup v1, see S3); CI proves it.
