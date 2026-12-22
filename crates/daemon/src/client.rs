@@ -217,7 +217,8 @@ pub fn access(request: &ControlRequest) -> Access {
         // Names only, never values.
         | ControlRequest::Secrets { .. }
         | ControlRequest::Upgrade
-        | ControlRequest::UpgradeStatus => Access::AnySession,
+        | ControlRequest::UpgradeStatus
+        | ControlRequest::ClusterConfig => Access::AnySession,
         // Names a path on the node's disk.
         ControlRequest::AddBlob { .. } => Access::LocalOnly,
         // Container output can hold secrets.
@@ -676,6 +677,7 @@ mod tests {
         assert_eq!(access(&ControlRequest::SecretsKey), Access::AnySession);
         assert_eq!(access(&ControlRequest::Upgrade), Access::AnySession);
         assert_eq!(access(&ControlRequest::UpgradeStatus), Access::AnySession);
+        assert_eq!(access(&ControlRequest::ClusterConfig), Access::AnySession);
         assert_eq!(
             access(&ControlRequest::AddBlob {
                 path: "/tmp/x".to_owned()

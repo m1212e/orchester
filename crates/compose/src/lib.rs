@@ -124,3 +124,30 @@ fn space_of(root: &Path, root_space: &SpacePath, file: &Path) -> Result<SpacePat
     }
     Ok(space)
 }
+
+/// Evaluates a `cluster.rhai` (D14.3): every `node(..)` it makes is a
+/// section, in the order they were made.
+pub fn evaluate_cluster(file: &Path) -> Result<types::ClusterConfig, Vec<ComposeError>> {
+    let error = |line: Option<usize>, message: String| {
+        vec![ComposeError {
+            file: file.to_owned(),
+            line,
+            message,
+        }]
+    };
+    if !file.is_file() {
+        return Err(error(None, "is not a file".to_owned()));
+    }
+    let sections = std::rc::Rc::default();
+    let engine = engine::cluster_engine(std::rc::Rc::clone(&sections));
+    let mut scope = Scope::new();
+    if let Err(mut e) = engine.run_file_with_scope(&mut scope, PathBuf::from(file)) {
+        let position = e.take_position();
+        return Err(error(position.line(), e.to_string()));
+    }
+    drop(engine);
+    let nodes = std::rc::Rc::try_unwrap(sections)
+        .map(std::cell::RefCell::into_inner)
+        .unwrap_or_else(|sections| sections.borrow().clone());
+    Ok(types::ClusterConfig { nodes })
+}

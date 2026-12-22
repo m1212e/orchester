@@ -44,6 +44,8 @@ pub(crate) trait NodeApi {
     async fn upgrade(&self) -> anyhow::Result<Option<types::UpgradeEntry>>;
     /// Each member's version report (D12.4).
     async fn upgrade_status(&self) -> anyhow::Result<Vec<types::VersionEntry>>;
+    /// The applied cluster config (D14.3).
+    async fn cluster_config(&self) -> anyhow::Result<Option<types::ClusterConfig>>;
 }
 
 /// The daemon on this machine, through its control socket.
@@ -113,6 +115,10 @@ impl NodeApi for ControlSocket {
 
     async fn upgrade_status(&self) -> anyhow::Result<Vec<types::VersionEntry>> {
         control::upgrade_status(&self.0).await
+    }
+
+    async fn cluster_config(&self) -> anyhow::Result<Option<types::ClusterConfig>> {
+        control::cluster_config(&self.0).await
     }
 }
 
@@ -253,6 +259,13 @@ impl NodeApi for IrohClient {
     async fn upgrade_status(&self) -> anyhow::Result<Vec<types::VersionEntry>> {
         match self.request(&ControlRequest::UpgradeStatus).await? {
             ControlResponse::UpgradeStatus { nodes } => Ok(nodes),
+            response => unexpected(response),
+        }
+    }
+
+    async fn cluster_config(&self) -> anyhow::Result<Option<types::ClusterConfig>> {
+        match self.request(&ControlRequest::ClusterConfig).await? {
+            ControlResponse::ClusterConfig { config } => Ok(config),
             response => unexpected(response),
         }
     }

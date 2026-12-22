@@ -1,6 +1,7 @@
 //! `orchester cluster upgrade` (D12.2): publishes a new orchester binary
 //! for the nodes to upgrade to, shows how far the upgrade is, and rolls it
-//! back.
+//! back. `orchester cluster apply` and `show` (D14.3): the cluster's own
+//! config from `cluster.rhai`.
 
 use anyhow::Context;
 use clap::{Args, Subcommand};
@@ -20,6 +21,28 @@ use crate::root_key::RootKeyArgs;
 pub enum ClusterCommand {
     /// upgrade the orchester binary on all nodes, one at a time.
     Upgrade(UpgradeArgs),
+    /// apply a cluster.rhai: the power policy of each node.
+    Apply(ApplyArgs),
+    /// show the applied cluster config.
+    Show(ShowArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ApplyArgs {
+    #[arg(help = "The cluster file, e.g. ./cluster.rhai")]
+    pub file: std::path::PathBuf,
+    #[command(flatten)]
+    pub target: TargetArgs,
+    #[command(flatten)]
+    pub root_key: RootKeyArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct ShowArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    #[command(flatten)]
+    pub root_key: RootKeyArgs,
 }
 
 #[derive(Args, Debug)]
@@ -52,6 +75,8 @@ pub struct UpgradeAction {
 
 pub async fn handle(command: &ClusterCommand, config: &AppConfig) -> anyhow::Result<()> {
     match command {
+        ClusterCommand::Apply(args) => apply(args, config).await,
+        ClusterCommand::Show(args) => show(args, config).await,
         ClusterCommand::Upgrade(args) => {
             if args.action.status {
                 status(args, config).await
@@ -63,6 +88,79 @@ pub async fn handle(command: &ClusterCommand, config: &AppConfig) -> anyhow::Res
             }
         }
     }
+}
+
+/// Evaluates the cluster file, then signs and submits
+/// `ApplyClusterConfig`.
+async fn apply(args: &ApplyArgs, config: &AppConfig) -> anyhow::Result<()> {
+    let cluster = compose::evaluate_cluster(&args.file).map_err(|errors| {
+        let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        anyhow::anyhow!("{}", lines.join("\n"))
+    })?;
+    let (_, status) = ops::submit(
+        &args.target,
+        config,
+        &args.root_key,
+        ObjectKey::ClusterConfig,
+        |seq, _| {
+            Ok(Operation::ApplyClusterConfig {
+                config: cluster.clone(),
+                seq,
+            })
+        },
+    )
+    .await?;
+    ops::expect_applied(&"The cluster config", status, "cluster config")?;
+    println!(
+        "Applied the cluster config: {} node sections.",
+        cluster.nodes.len()
+    );
+    Ok(())
+}
+
+async fn show(args: &ShowArgs, config: &AppConfig) -> anyhow::Result<()> {
+    if args.target.local {
+        let applied = ControlSocket(config.control_socket_path())
+            .cluster_config()
+            .await?;
+        print!("{}", render_config(applied.as_ref()));
+        return Ok(());
+    }
+    let (_, known) = known_nodes::load_in_use(config)?;
+    if args.target.iroh {
+        let signer = args.root_key.resolve(config)?;
+        let client = iroh_client::connect_any(config, &known, None, &signer).await?;
+        let applied = client.cluster_config().await;
+        client.close().await;
+        print!("{}", render_config(applied?.as_ref()));
+        return Ok(());
+    }
+    let text = on_any_node(&args.target, &known, None, Remote::cluster_show)?;
+    print!("{text}");
+    Ok(())
+}
+
+/// What `cluster show` prints: one line per node section, `{selector}
+/// power {on|off}  idle {humantime}  {suspend|hibernate}`.
+pub(crate) fn render_config(config: Option<&types::ClusterConfig>) -> String {
+    let Some(config) = config else {
+        return "No cluster config applied\n".to_owned();
+    };
+    let mut text = String::new();
+    for section in &config.nodes {
+        let power = &section.power;
+        text.push_str(&format!(
+            "{}  power {}  idle {}  {}\n",
+            section.selector,
+            if power.enabled { "on" } else { "off" },
+            humantime::format_duration(std::time::Duration::from_secs(power.idle_timeout_secs)),
+            match power.mode {
+                types::PowerMode::Suspend => "suspend",
+                types::PowerMode::Hibernate => "hibernate",
+            }
+        ));
+    }
+    text
 }
 
 /// Uploads each binary to a node, checks the hash it stored, then signs
@@ -322,6 +420,32 @@ impl std::str::FromStr for BinaryArg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn show_prints_one_line_per_section() {
+        use types::{ClusterConfig, NodeSection, NodeSelector, PowerMode, PowerPolicy};
+        let config = ClusterConfig {
+            nodes: vec![
+                NodeSection {
+                    selector: NodeSelector::Name("nas".into()),
+                    power: PowerPolicy {
+                        enabled: true,
+                        idle_timeout_secs: 10,
+                        mode: PowerMode::Hibernate,
+                    },
+                },
+                NodeSection {
+                    selector: NodeSelector::Id("abcdef12".into()),
+                    power: PowerPolicy::default(),
+                },
+            ],
+        };
+        assert_eq!(
+            render_config(Some(&config)),
+            "nas  power on  idle 10s  hibernate\nabcdef12  power off  idle 30m  suspend\n"
+        );
+        assert_eq!(render_config(None), "No cluster config applied\n");
+    }
 
     #[test]
     fn parses_binaries_as_target_and_path() {

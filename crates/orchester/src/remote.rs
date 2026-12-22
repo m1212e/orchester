@@ -269,6 +269,12 @@ impl Remote {
         op::decode_hex(&text, "version list")
     }
 
+    /// Asks the remote node for the applied cluster config, as text
+    /// (D14.3).
+    pub fn cluster_show(&self) -> anyhow::Result<String> {
+        self.run(&format!("{} cluster show --local", self.bin), None)
+    }
+
     /// Asks the remote node for the secrets in `scope`, as text.
     pub fn secrets_list(&self, scope: Option<&types::SpacePath>) -> anyhow::Result<String> {
         let scope = scope.map_or_else(String::new, |scope| format!(" {scope}"));

@@ -103,6 +103,8 @@ pub enum ControlRequest {
     Upgrade,
     /// Asks for each member's version report (D12.4).
     UpgradeStatus,
+    /// Asks for the applied cluster config (D14.3).
+    ClusterConfig,
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -194,6 +196,10 @@ pub enum ControlResponse {
     /// Each member's version report (D12.4).
     UpgradeStatus {
         nodes: Vec<VersionEntry>,
+    },
+    /// The applied cluster config; `None` before the first (D14.3).
+    ClusterConfig {
+        config: Option<crate::ClusterConfig>,
     },
 }
 

@@ -7,7 +7,9 @@ use ssh_key::{HashAlg, PublicKey, SshSig};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
-use types::{Container, ContainerPath, NodeState, Pin, SecretPath, SpacePath, UpgradeBinary};
+use types::{
+    ClusterConfig, Container, ContainerPath, NodeState, Pin, SecretPath, SpacePath, UpgradeBinary,
+};
 
 use crate::Hlc;
 
@@ -229,6 +231,9 @@ pub enum Operation {
         rollback: bool,
         seq: u64,
     },
+    /// Sets the cluster's config from `cluster.rhai` (D14.3): the power
+    /// policy of each node.
+    ApplyClusterConfig { config: ClusterConfig, seq: u64 },
 }
 
 #[cfg(test)]

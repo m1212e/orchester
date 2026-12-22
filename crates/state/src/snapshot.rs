@@ -36,6 +36,17 @@ pub struct Snapshot {
     pub deleted_secrets: BTreeMap<SecretPath, Tombstone>,
     /// The version the nodes upgrade to (D12.1), once one was published.
     pub upgrade: Option<UpgradeInfo>,
+    /// The cluster's config (D14.3), once one was applied.
+    pub cluster_config: Option<ClusterConfigInfo>,
+}
+
+/// The cluster config the newest valid `ApplyClusterConfig` set (D14.3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClusterConfigInfo {
+    pub config: types::ClusterConfig,
+    pub seq: u64,
+    /// The operation that set it.
+    pub version: OpHash,
 }
 
 /// The upgrade the newest valid `Upgrade` published (D12.1).

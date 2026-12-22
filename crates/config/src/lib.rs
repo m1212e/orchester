@@ -62,6 +62,19 @@ pub struct AppConfig {
     /// An OpenSSH private key file the CLI signs with instead of the SSH
     /// agent (D0.3, for CI).
     pub identity: Option<String>,
+    /// The node's own power settings (§19, D14.3).
+    #[serde(default)]
+    pub power: PowerConfig,
+}
+
+/// `[power]` in `config.toml`: what only the node's own config may set.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PowerConfig {
+    /// A command this node runs to wake another node instead of sending
+    /// the magic packet (smart plug, Home Assistant). Never read from the
+    /// cluster file: setting it there would be remote command execution.
+    #[serde(default)]
+    pub wake_hook: Option<String>,
 }
 
 const CLUSTER_FILE_NAME: &str = "cluster.toml";
@@ -85,6 +98,7 @@ impl Default for AppConfig {
             relay: false,
             runtime: Runtime::default(),
             identity: None,
+            power: PowerConfig::default(),
         }
     }
 }
@@ -358,6 +372,25 @@ mod tests {
         assert_eq!(loaded.iroh_port, 5000);
         assert!(!loaded.n0_services);
         assert_eq!(loaded.data_dir, AppConfig::default().data_dir);
+    }
+
+    #[test]
+    fn load_reads_the_wake_hook() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_env();
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_config(
+            &dir,
+            "[power]\nwake_hook = \"curl -X POST http://plug/on\"\n",
+        );
+
+        let loaded = AppConfig::load(Some(&file)).unwrap();
+
+        assert_eq!(
+            loaded.power.wake_hook.as_deref(),
+            Some("curl -X POST http://plug/on")
+        );
+        assert_eq!(AppConfig::default().power.wake_hook, None);
     }
 
     #[test]

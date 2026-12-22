@@ -338,3 +338,9 @@ Format:
 - Options: (a) the tracker reads every `power/` report (on each registry event) and keeps an asleep member `Alive` (it counts for the majority and keeps its placements); once a wake was sent and 60 s passed without `Awake`, it is `Suspect` and dead `dead_after` intervals later, unless heartbeats return; an `Awake` report after sleeping counts as heard at that moment; the scheduler learns asleep nodes from `Tracker::is_asleep`; (b) append `Liveness::Asleep` and teach every reader about it. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-vi7c3u: (a).
 - Answer: (Felix)
+
+## Q74 — D14.3 — What counts as a section, how a section names a node, and `cluster show`
+- Context: D14.3 says "every top-level `node(..)` value is a section", but Rhai's scope only holds named variables; a `node(..)` call that is not assigned would be lost. It does not say how `NodeSelector::Id` matches (full id or prefix), what happens with two sections for one node, or what `cluster show` prints before any config was applied.
+- Options: (a) every `node(..)` the file calls is a section, in call order; `Name` matches the name the node reports (its hostname until it reported one), `Id` an id prefix of at least 8 hex characters, as `Pin::NodeId` does; the first matching section counts; the fold refuses two sections with the same selector and an empty one; `power:` takes `power(..)` or a plain map; `cluster show` prints `No cluster config applied` before the first, and over SSH runs `cluster show --local` on the node; (b) only named variables, full ids only. I'd pick (a).
+- Decided provisionally on branch claude/project-thread-vi7c3u: (a).
+- Answer: (Felix)

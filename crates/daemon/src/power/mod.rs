@@ -247,6 +247,83 @@ pub(crate) async fn run(node: crate::node::Node, host: Host) {
     .await;
 }
 
+/// The power policy of the section that names `node`, by the name it
+/// reports or by an id prefix of at least 8 hex characters, as pins match
+/// (D8.7); the first such section counts. `None`: the node never sleeps.
+pub(crate) fn policy_for(
+    config: &types::ClusterConfig,
+    node: iroh::PublicKey,
+    name: Option<&str>,
+) -> Option<types::PowerPolicy> {
+    config
+        .nodes
+        .iter()
+        .find(|section| match &section.selector {
+            types::NodeSelector::Name(wanted) => name == Some(wanted.as_str()),
+            types::NodeSelector::Id(prefix) => {
+                state::is_id_prefix(prefix) && node.to_string().starts_with(prefix.as_str())
+            }
+        })
+        .map(|section| section.power)
+}
+
+/// This node's power policy in `snapshot`.
+pub(crate) async fn own_policy(
+    node: &crate::node::Node,
+    snapshot: &state::Snapshot,
+) -> Option<types::PowerPolicy> {
+    let config = &snapshot.cluster_config.as_ref()?.config;
+    let own = node.endpoint.id();
+    let name = match node.registry.names().await {
+        Ok(names) => names.get(&own).cloned(),
+        Err(_) => None,
+    }
+    .or_else(crate::node_registry::hostname);
+    policy_for(config, own, name.as_deref())
+}
+
+/// At start and whenever the cluster config changes: warns when this
+/// node's section enables power but the machine cannot be woken or cannot
+/// suspend (§19, D14.3).
+pub(crate) async fn warn_unready(node: crate::node::Node, host: Host) {
+    let mut snapshots = node.state.subscribe();
+    let mut checked: Option<Option<state::OpHash>> = None;
+    loop {
+        let snapshot = snapshots.borrow_and_update().clone();
+        let version = snapshot
+            .cluster_config
+            .as_ref()
+            .map(|config| config.version);
+        if checked != Some(version) {
+            checked = Some(version);
+            if own_policy(&node, &snapshot)
+                .await
+                .is_some_and(|policy| policy.enabled)
+            {
+                if !host.wol_armed {
+                    tracing::warn!(
+                        interface = host.interface.as_deref().unwrap_or("-"),
+                        "power is enabled for this node, but Wake-on-LAN is not armed: the other nodes cannot wake it (`ethtool -s <interface> wol g`)"
+                    );
+                }
+                match node.power.can_suspend().await {
+                    Ok(true) => {}
+                    Ok(false) => tracing::warn!(
+                        "power is enabled for this node, but logind refuses CanSuspend: it cannot suspend"
+                    ),
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "power is enabled for this node, but it cannot ask logind whether it may suspend"
+                    ),
+                }
+            }
+        }
+        if snapshots.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,6 +403,37 @@ mod tests {
                 Ok(signals)
             })
         }
+    }
+
+    #[test]
+    fn a_section_names_a_node_by_name_or_id_prefix() {
+        use types::{ClusterConfig, NodeSection, NodeSelector, PowerPolicy};
+        let node = iroh::SecretKey::generate().public();
+        let id = node.to_string();
+        let section = |selector, enabled| NodeSection {
+            selector,
+            power: PowerPolicy {
+                enabled,
+                ..PowerPolicy::default()
+            },
+        };
+        let config = ClusterConfig {
+            nodes: vec![
+                section(NodeSelector::Id(id[..7].to_owned()), false),
+                section(NodeSelector::Id(id[..8].to_owned()), true),
+                section(NodeSelector::Name("nas".into()), false),
+            ],
+        };
+        assert_eq!(
+            policy_for(&config, node, None).map(|p| p.enabled),
+            Some(true)
+        );
+        let other = iroh::SecretKey::generate().public();
+        assert_eq!(
+            policy_for(&config, other, Some("nas")).map(|p| p.enabled),
+            Some(false)
+        );
+        assert_eq!(policy_for(&config, other, Some("router")), None);
     }
 
     #[test]

@@ -21,6 +21,8 @@ pub enum ObjectKey {
     Secret(SecretPath),
     /// The cluster's upgrade (D12.1).
     Upgrade,
+    /// The cluster's config (D14.3).
+    ClusterConfig,
 }
 
 /// Whether a node takes containers (D8.8). A node no operation names is

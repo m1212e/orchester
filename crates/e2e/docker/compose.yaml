@@ -33,6 +33,9 @@ x-node: &node
   environment:
     <<: *environment
     CONTAINERD: "1"
+    # e2e machines cannot suspend: the daemon's fake power control writes
+    # its markers here and wakes on a magic packet (D14).
+    ORCHESTER_FAKE_POWER: /var/lib/orchester-e2e/power
   tmpfs:
     - /run
   volumes:

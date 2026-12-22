@@ -102,9 +102,19 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     fn upgrade_status(
         &self,
     ) -> impl Future<Output = anyhow::Result<Vec<types::VersionEntry>>> + Send;
+    /// The applied cluster config (D14.3).
+    fn cluster_config(&self) -> Option<types::ClusterConfig>;
 }
 
 impl Cluster for Node {
+    fn cluster_config(&self) -> Option<types::ClusterConfig> {
+        self.state
+            .snapshot()
+            .cluster_config
+            .as_ref()
+            .map(|info| info.config.clone())
+    }
+
     async fn add_blob(&self, path: &str) -> anyhow::Result<([u8; 32], u64)> {
         crate::upgrade::add_blob(&self.blobs, &self.incoming, Path::new(path)).await
     }
@@ -241,6 +251,10 @@ impl Cluster for Node {
             },
             ObjectKey::Upgrade => match &snapshot.upgrade {
                 Some(upgrade) => (upgrade.seq, true),
+                None => (0, false),
+            },
+            ObjectKey::ClusterConfig => match &snapshot.cluster_config {
+                Some(config) => (config.seq, true),
                 None => (0, false),
             },
             ObjectKey::Secret(path) => {
@@ -627,6 +641,9 @@ pub(crate) async fn respond(
                 message: format!("{e:#}"),
             },
         },
+        ControlRequest::ClusterConfig => ControlResponse::ClusterConfig {
+            config: cluster.cluster_config(),
+        },
     }
 }
 
@@ -820,6 +837,15 @@ pub async fn add_blob(path: &Path, file: &Path) -> anyhow::Result<([u8; 32], u64
 pub async fn upgrade_status(path: &Path) -> anyhow::Result<Vec<types::VersionEntry>> {
     match request(path, &ControlRequest::UpgradeStatus).await? {
         ControlResponse::UpgradeStatus { nodes } => Ok(nodes),
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` for the applied cluster config
+/// (D14.3).
+pub async fn cluster_config(path: &Path) -> anyhow::Result<Option<types::ClusterConfig>> {
+    match request(path, &ControlRequest::ClusterConfig).await? {
+        ControlResponse::ClusterConfig { config } => Ok(config),
         response => unexpected(response),
     }
 }
@@ -1046,7 +1072,8 @@ pub(crate) mod tests {
                 | ObjectKey::NodeState(_)
                 | ObjectKey::SecretsKey
                 | ObjectKey::Secret(_)
-                | ObjectKey::Upgrade => (0, false),
+                | ObjectKey::Upgrade
+                | ObjectKey::ClusterConfig => (0, false),
             }
         }
 
@@ -1130,6 +1157,10 @@ pub(crate) mod tests {
 
         async fn upgrade_status(&self) -> anyhow::Result<Vec<types::VersionEntry>> {
             Ok(Vec::new())
+        }
+
+        fn cluster_config(&self) -> Option<types::ClusterConfig> {
+            None
         }
     }
 

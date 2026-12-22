@@ -275,7 +275,7 @@ async fn run_until_on(
         sleep_reason: Default::default(),
         waker,
     };
-    tokio::spawn(power::run(node.clone(), host));
+    tokio::spawn(power::run(node.clone(), host.clone()));
     tokio::spawn(dns::run(node.clone()));
     tokio::spawn(dns::serve(node.clone()));
     tokio::spawn(secrets::run(
@@ -414,6 +414,7 @@ async fn run_until_on(
     );
     // Only once the state is folded: owners plan from it (D8.4), and the
     // node runs what is placed on it (D8.5).
+    tokio::spawn(power::warn_unready(node.clone(), host));
     tokio::spawn(scheduler::run(node.clone()));
     tokio::spawn(reconciler::run(node.clone()));
     tokio::spawn(net::keep_firewall(node.clone()));

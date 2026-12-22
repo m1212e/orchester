@@ -24,6 +24,7 @@ pub(crate) enum ObjectId {
     SecretsKey,
     Secret(SecretPath),
     Upgrade,
+    ClusterConfig,
 }
 
 /// The object an operation changes. No `_` arm: a new variant must name its
@@ -45,6 +46,7 @@ pub(crate) fn object_of(operation: &Operation) -> ObjectId {
             ObjectId::Secret(path.clone())
         }
         Operation::Upgrade { .. } => ObjectId::Upgrade,
+        Operation::ApplyClusterConfig { .. } => ObjectId::ClusterConfig,
     }
 }
 
@@ -62,7 +64,8 @@ pub(crate) fn seq_of(operation: &Operation) -> u64 {
         | Operation::SetSecretsKey { seq, .. }
         | Operation::SetSecret { seq, .. }
         | Operation::DeleteSecret { seq, .. }
-        | Operation::Upgrade { seq, .. } => *seq,
+        | Operation::Upgrade { seq, .. }
+        | Operation::ApplyClusterConfig { seq, .. } => *seq,
     }
 }
 
@@ -253,6 +256,20 @@ fn validate(operation: &Operation) -> Result<(), String> {
                         "the upgrade to {version} has two binaries for {}",
                         binary.target
                     ));
+                }
+            }
+            Ok(())
+        }
+        Operation::ApplyClusterConfig { config, .. } => {
+            let mut selectors = HashSet::new();
+            for section in &config.nodes {
+                let (types::NodeSelector::Name(text) | types::NodeSelector::Id(text)) =
+                    &section.selector;
+                if text.is_empty() {
+                    return Err("a node section names no node".to_owned());
+                }
+                if !selectors.insert(&section.selector) {
+                    return Err(format!("two node sections for {}", section.selector));
                 }
             }
             Ok(())
@@ -456,6 +473,10 @@ fn current_version(snapshot: &Snapshot, object: &ObjectId) -> Option<OpHash> {
             .map(|secret| secret.version)
             .or_else(|| snapshot.deleted_secrets.get(path).map(|t| t.version)),
         ObjectId::Upgrade => snapshot.upgrade.as_ref().map(|upgrade| upgrade.op),
+        ObjectId::ClusterConfig => snapshot
+            .cluster_config
+            .as_ref()
+            .map(|config| config.version),
     }
 }
 
@@ -648,6 +669,14 @@ fn apply(snapshot: &mut Snapshot, candidate: &Candidate) -> Outcome {
             rollback,
             ..
         } => apply_upgrade(snapshot, hash, seq, version, binaries, *rollback),
+        Operation::ApplyClusterConfig { config, .. } => {
+            snapshot.cluster_config = Some(crate::ClusterConfigInfo {
+                config: config.clone(),
+                seq,
+                version: hash,
+            });
+            Outcome::Applied
+        }
     }
 }
 

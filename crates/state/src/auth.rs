@@ -96,6 +96,7 @@ pub fn right_of(operation: &Operation) -> Option<&'static str> {
         | Operation::DeleteSecret { .. } => Some("secrets"),
         Operation::RegisterKey { .. } | Operation::RevokeKey { .. } => None,
         Operation::Upgrade { .. } => Some("upgrade"),
+        Operation::ApplyClusterConfig { .. } => Some("cluster-config"),
     }
 }
 
@@ -121,13 +122,14 @@ pub fn touched_spaces(operation: &Operation) -> Vec<SpacePath> {
         Operation::SetSecret { path, .. } | Operation::DeleteSecret { path, .. } => {
             path.scope.iter().cloned().collect()
         }
-        // A node serves every space; the secrets key, cluster-wide secrets
-        // and upgrades belong to all of them.
+        // A node serves every space; the secrets key, cluster-wide secrets,
+        // upgrades and the cluster config belong to all of them.
         Operation::RegisterKey { .. }
         | Operation::RevokeKey { .. }
         | Operation::SetNodeState { .. }
         | Operation::SetSecretsKey { .. }
-        | Operation::Upgrade { .. } => vec![],
+        | Operation::Upgrade { .. }
+        | Operation::ApplyClusterConfig { .. } => vec![],
     }
 }
 
@@ -153,7 +155,8 @@ pub fn needs_host_access(operation: &Operation) -> bool {
         | Operation::SetSecretsKey { .. }
         | Operation::SetSecret { .. }
         | Operation::DeleteSecret { .. }
-        | Operation::Upgrade { .. } => false,
+        | Operation::Upgrade { .. }
+        | Operation::ApplyClusterConfig { .. } => false,
     }
 }
 

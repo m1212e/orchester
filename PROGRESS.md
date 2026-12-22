@@ -696,3 +696,18 @@ delete earlier entries. Format:
 - Verified: `scripts/done-when D14.2` (with `just check`).
 - Ruling (docs/questions.md Q73): an asleep member stays `Alive` in the tracker (majority, placements) until a wake was sent and 60 s passed without `Awake`; then it is `Suspect`, dead 16 s later unless heartbeats return; an `Awake` report counts as heard — `Liveness` has no asleep state and the spec only says "neither suspect nor dead" — owners may place new replicas on an asleep node until D14.5 prefers awake ones.
 - Ruling: the default route's interface is the first line of `/proc/net/route` with destination and mask 0; an all-zero MAC is none — not in the spec — none.
+
+## 2026-12-22 00:45 UTC — D14.3 — done
+- `types`: `ClusterConfig { nodes }`, `NodeSection { selector, power }`, `NodeSelector { Name, Id }` (`Display`), `PowerPolicy { enabled, idle_timeout_secs, mode }` (default off, 1800 s, suspend), `PowerMode { Suspend, Hibernate }`.
+- `compose::evaluate_cluster(file)`: the sandboxed engine with `node(#{ name | id, power })`, `power(#{ enabled, idle_timeout, mode })` (humantime; `humantime` added to `compose`) and `PowerMode::{Suspend, Hibernate}`; unknown fields (`wake_hook`) are errors at their line.
+- `Operation::ApplyClusterConfig { config, seq }` appended (right `cluster-config`, cluster-wide, no host access, no anchor, not always kept); `ObjectKey::ClusterConfig` (`cluster-config:`); `Snapshot::cluster_config: Option<ClusterConfigInfo { config, seq, version }>`.
+- `ControlRequest::ClusterConfig` → `ControlResponse::ClusterConfig { config }` appended (any session); `Cluster::cluster_config`, `control::cluster_config`, `NodeApi::cluster_config`, `Remote::cluster_show`.
+- CLI: `orchester cluster apply <file>` (signing, `TargetArgs`) and `orchester cluster show [--via|--local|--iroh]`: `{selector}  power {on|off}  idle {humantime}  {suspend|hibernate}` per section.
+- `config.toml` `[power] wake_hook` (`AppConfig::power: PowerConfig`).
+- Daemon: `power::{policy_for, own_policy, warn_unready}`: at start and on every new cluster config, a node whose section enables power warns when WoL is not armed or `CanSuspend` is refused.
+- e2e: compose.yaml sets `ORCHESTER_FAKE_POWER=/var/lib/orchester-e2e/power` on the nodes.
+- Tests: the three named `compose` `tests/cluster.rs` tests (red first: `evaluate_cluster` returned no config) and e2e `power.rs` `cluster_apply_records_the_config` (red first against the build without the start warning: it gave up waiting for "Wake-on-LAN is not armed"); plus `cluster::tests::show_prints_one_line_per_section`, `power::tests::a_section_names_a_node_by_name_or_id_prefix`, `load_reads_the_wake_hook` and a `client::access` assertion.
+- Verified: `scripts/done-when D14.3 --skip-just`, `just check`, e2e `cluster_apply_records_the_config` (the full `just e2e` runs at the end of the batch).
+- Disk: `cargo clean` (33 GB) and the e2e volume's coverage profiles removed.
+- Ruling (docs/questions.md Q74): every `node(..)` call is a section, in call order; `Name` matches the reported name (else the hostname), `Id` an id prefix of at least 8 hex characters like pins; the first match counts; the fold refuses duplicate or empty selectors — the spec says "top-level values" and nothing about matching — an unassigned `node(..)` inside a helper function also counts.
+- Ruling (docs/questions.md Q74): `cluster show` prints "No cluster config applied" without one; over SSH it runs `cluster show --local` on the node — not in the spec — none.

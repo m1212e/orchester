@@ -87,3 +87,59 @@ pub trait PowerControl: Send + Sync + 'static {
 pub trait Waker: Send + Sync + 'static {
     fn wake<'a>(&'a self, target: &'a PowerReport) -> BoxFuture<'a, Result<(), PowerError>>;
 }
+
+/// The cluster's own config, from `cluster.rhai` (D14.3): one section per
+/// node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClusterConfig {
+    pub nodes: Vec<NodeSection>,
+}
+
+/// The section of `cluster.rhai` for one node.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NodeSection {
+    pub selector: NodeSelector,
+    pub power: PowerPolicy,
+}
+
+/// Which node a section is for: by the name it reports, or by its id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum NodeSelector {
+    Name(String),
+    Id(String),
+}
+
+impl std::fmt::Display for NodeSelector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Name(name) => f.write_str(name),
+            Self::Id(id) => f.write_str(id),
+        }
+    }
+}
+
+/// A node's power policy (§19).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PowerPolicy {
+    pub enabled: bool,
+    pub idle_timeout_secs: u64,
+    pub mode: PowerMode,
+}
+
+impl Default for PowerPolicy {
+    /// Disabled, 30 minutes, suspend.
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            idle_timeout_secs: 30 * 60,
+            mode: PowerMode::Suspend,
+        }
+    }
+}
+
+/// How an idle node sleeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PowerMode {
+    Suspend,
+    Hibernate,
+}
