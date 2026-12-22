@@ -95,8 +95,13 @@ pub fn endpoint_builder(config: &AppConfig) -> Builder {
 /// Runs the daemon until it is interrupted or the node is removed from the
 /// cluster.
 pub async fn run(db: &Db, config: &AppConfig) -> anyhow::Result<()> {
+    // systemd stops a service with SIGTERM.
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let result = run_until(db, config, async {
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
     })
     .await;
     if let Err(e) = &result
@@ -205,6 +210,8 @@ async fn run_until_on(
     let (node_registry, first_sync) = NodeRegistry::open(db, &docs, &blobs, &registry_key).await?;
     let own_id = endpoint.id();
     if node_registry.is_removed(own_id).await? {
+        // It may have stopped before they did.
+        reconciler::stop_everything(runtime.as_ref(), net_host.as_deref()).await;
         anyhow::bail!("{REMOVED}");
     }
     gate.set_members(node_registry.clone());
@@ -456,7 +463,7 @@ async fn run_until_on(
     tokio::spawn(power::idle::run(node.clone(), host.clone()));
     tokio::spawn(power::wake::run(node.clone(), host, cluster_id));
     tokio::spawn(scheduler::run(node.clone()));
-    tokio::spawn(reconciler::run(node.clone()));
+    let reconciling = tokio::spawn(reconciler::run(node.clone()));
     tokio::spawn(net::firewall::keep(node.clone()));
     tokio::spawn(net::wireguard::keep_wireguard(node.clone(), wg_private));
     tokio::spawn(net::path::watch_relays(node.clone()));
@@ -470,7 +477,14 @@ async fn run_until_on(
     tracing::info!("listening, press ctrl-c to stop");
     let outcome = tokio::select! {
         _ = shutdown => Ok(()),
-        _ = removed.notified() => Err(anyhow::anyhow!("{REMOVED}")),
+        _ = removed.notified() => {
+            // The cluster does not count on this node any more: what it
+            // ran starts elsewhere, so it must end here.
+            reconciling.abort();
+            let _ = reconciling.await;
+            reconciler::stop_everything(node.runtime.as_ref(), node.net_host.as_deref()).await;
+            Err(anyhow::anyhow!("{REMOVED}"))
+        }
     };
 
     tracing::info!("shutting down");
@@ -537,6 +551,9 @@ async fn watch_rotations(registry: NodeRegistry, state: ClusterState) {
     }
 }
 
+/// How long before a removed node that still connects is told again.
+const TELL_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Closes the connections to nodes removed from the cluster and tells them,
 /// and reports when this node was removed.
 async fn watch_removals(
@@ -554,7 +571,28 @@ async fn watch_removals(
         }
     };
 
-    while let Some(node_id) = candidates.next().await {
+    // A node that was away when it was removed tries to connect once it is
+    // back. It is told again, at most once a minute.
+    let mut refused = gate.refused();
+    let mut told: std::collections::HashMap<PublicKey, std::time::Instant> = Default::default();
+    loop {
+        let node_id = tokio::select! {
+            candidate = candidates.next() => match candidate {
+                Some(node_id) => node_id,
+                None => return,
+            },
+            node_id = refused.recv() => {
+                told.retain(|_, at| at.elapsed() < TELL_AGAIN_AFTER);
+                if let Ok(node_id) = node_id
+                    && !told.contains_key(&node_id)
+                    && registry.is_removed(node_id).await.unwrap_or(false)
+                {
+                    told.insert(node_id, std::time::Instant::now());
+                    tokio::spawn(tell_removed(registry.clone(), endpoint.clone(), node_id));
+                }
+                continue;
+            }
+        };
         match registry.is_removed(node_id).await {
             Ok(true) if node_id == own_id => {
                 removed.notify_one();

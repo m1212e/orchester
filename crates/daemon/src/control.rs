@@ -1257,6 +1257,7 @@ pub(crate) mod tests {
                 current: ROOT_KEY.public_key().clone(),
                 retired: Vec::new(),
                 sequence: 0,
+                followed: Vec::new(),
             }
         }
 

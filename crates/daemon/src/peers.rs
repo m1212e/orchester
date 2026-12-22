@@ -39,6 +39,11 @@ pub(crate) async fn refresh(
         if node_id == own_id {
             continue;
         }
+        members.push(node_id);
+        if report.addrs.is_empty() && relays.is_empty() {
+            // Nothing new: what is known of it may still work.
+            continue;
+        }
         let addr = EndpointAddr::from_parts(
             node_id,
             report
@@ -49,7 +54,6 @@ pub(crate) async fn refresh(
                 .chain(relays.iter().cloned()),
         );
         lookup.set_endpoint_info(addr);
-        members.push(node_id);
     }
     Ok(members)
 }

@@ -68,11 +68,13 @@ pub(crate) struct VersionReport {
 }
 
 /// Whether `own` may start upgrading to `target`: every node before it in
-/// `order` reports `target` or is `Dead`. Pure.
+/// `order` reports `target`, is `Dead`, or is asleep: that one upgrades
+/// once it wakes. Pure.
 pub(crate) fn may_start(
     order: &[iroh::PublicKey],
     reports: &std::collections::BTreeMap<iroh::PublicKey, VersionReport>,
     liveness: impl Fn(iroh::PublicKey) -> types::Liveness,
+    asleep: impl Fn(iroh::PublicKey) -> bool,
     own: iroh::PublicKey,
     target: &str,
 ) -> bool {
@@ -84,6 +86,7 @@ pub(crate) fn may_start(
             .get(node)
             .is_some_and(|report| report.version == target)
             || liveness(*node) == types::Liveness::Dead
+            || asleep(*node)
     })
 }
 
@@ -161,18 +164,19 @@ impl BinaryPaths {
 }
 
 /// Puts `source`, the downloaded binary, in place of the running one if it
-/// is `expected` and passes its self-check: `orchester.new` first, then the
-/// running binary becomes `orchester.prev` (its version, `own_version`,
-/// next to it) and `orchester.new` takes its place. On any failure nothing
+/// is `expected` and its self-check says it is `version`: `orchester.new`
+/// first, then the running binary is also kept as `orchester.prev` (its
+/// version, `own_version`, next to it) and `orchester.new` takes its place. On any failure nothing
 /// is swapped and `orchester.new` is gone.
 pub(crate) async fn install(
     paths: &BinaryPaths,
     source: &Path,
     expected: &types::UpgradeBinary,
+    version: &str,
     own_version: &str,
 ) -> Result<(), String> {
     let checked = match stage(paths, source, expected) {
-        Ok(()) => self_check(&paths.new).await,
+        Ok(()) => self_check(&paths.new, version, &expected.target).await,
         Err(e) => Err(e),
     };
     if let Err(reason) = checked {
@@ -212,14 +216,18 @@ fn stage(
     let _ = std::fs::remove_file(&paths.new);
     std::fs::write(&paths.new, &bytes)
         .and_then(|()| std::fs::set_permissions(&paths.new, std::fs::Permissions::from_mode(0o755)))
+        // On disk before it takes the running binary's place.
+        .and_then(|()| std::fs::File::open(&paths.new)?.sync_all())
         .map_err(|e| format!("cannot write {}: {e}", paths.new.display()))
 }
 
 /// How long `orchester.new self-check` may take.
 const SELF_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Runs `binary self-check` (D12.4); it must exit 0 within 30 s.
-async fn self_check(binary: &Path) -> Result<(), String> {
+/// Runs `binary self-check` (D12.4); it must exit 0 within 30 s and print
+/// `orchester <version> <target>` as published: a node whose binary calls
+/// itself something else would install it again and again.
+async fn self_check(binary: &Path, version: &str, target: &str) -> Result<(), String> {
     let run = tokio::process::Command::new(binary)
         .arg("self-check")
         .stdin(std::process::Stdio::null())
@@ -228,7 +236,17 @@ async fn self_check(binary: &Path) -> Result<(), String> {
     match tokio::time::timeout(SELF_CHECK_TIMEOUT, run).await {
         Err(_) => Err("the new binary's self-check took longer than 30 s".to_owned()),
         Ok(Err(e)) => Err(format!("the new binary does not run: {e}")),
-        Ok(Ok(output)) if output.status.success() => Ok(()),
+        Ok(Ok(output)) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let printed = stdout.lines().next().unwrap_or("").trim();
+            if printed == format!("orchester {version} {target}") {
+                Ok(())
+            } else {
+                Err(format!(
+                    "the binary published as {version} for {target} calls itself `{printed}`"
+                ))
+            }
+        }
         Ok(Ok(output)) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let last = stderr.lines().last().unwrap_or("").trim();
@@ -245,16 +263,25 @@ async fn self_check(binary: &Path) -> Result<(), String> {
     }
 }
 
-/// The running binary becomes `orchester.prev` (with its version next to
-/// it), `orchester.new` takes its place.
+/// Keeps the running binary as `orchester.prev` too (with its version next
+/// to it), then `orchester.new` takes its place. There is a binary to start
+/// at every moment, whenever the power fails.
 fn swap(paths: &BinaryPaths, own_version: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(&paths.previous) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     std::fs::write(&paths.previous_version, own_version)?;
-    std::fs::rename(&paths.current, &paths.previous)?;
-    if let Err(e) = std::fs::rename(&paths.new, &paths.current) {
-        // Put the running one back, so the node still starts.
-        let _ = std::fs::rename(&paths.previous, &paths.current);
+    let kept = std::fs::hard_link(&paths.current, &paths.previous)
+        // Not every file system has hard links.
+        .or_else(|_| std::fs::copy(&paths.current, &paths.previous).map(|_| ()));
+    if let Err(e) = kept.and_then(|()| std::fs::rename(&paths.new, &paths.current)) {
+        let _ = std::fs::remove_file(&paths.previous);
         let _ = std::fs::remove_file(&paths.previous_version);
         return Err(e);
+    }
+    if let Some(dir) = paths.current.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
 }
@@ -611,6 +638,7 @@ impl Upgrader {
                 &order,
                 &reports,
                 |id| health.liveness(id),
+                |id| health.is_asleep(id),
                 self.own,
                 &upgrade.version,
             )
@@ -632,7 +660,7 @@ impl Upgrader {
         }
         .write(&self.marker)
         .map_err(|e| format!("could not write the upgrade marker: {e}"))?;
-        let installed = self.install(binary).await;
+        let installed = self.install(&upgrade.version, binary).await;
         if installed.is_err() {
             let _ = std::fs::remove_file(&self.marker);
         }
@@ -640,7 +668,11 @@ impl Upgrader {
     }
 
     /// Downloads the binary from the members and installs it.
-    async fn install(&mut self, binary: &types::UpgradeBinary) -> Result<(), String> {
+    async fn install(
+        &mut self,
+        version: &str,
+        binary: &types::UpgradeBinary,
+    ) -> Result<(), String> {
         self.report(UpgradeState::Downloading).await;
         tracing::info!(target = %binary.target, "downloading the new binary");
         let hash = iroh_blobs::Hash::from_bytes(binary.hash);
@@ -661,7 +693,7 @@ impl Upgrader {
         let _ = std::fs::remove_file(&downloaded);
         let exported = self.node.blobs.export(hash, &downloaded).await;
         let installed = match exported {
-            Ok(_) => install(&self.paths, &downloaded, binary, crate::VERSION).await,
+            Ok(_) => install(&self.paths, &downloaded, binary, version, crate::VERSION).await,
             Err(e) => Err(format!("could not read the downloaded binary: {e:#}")),
         };
         let _ = std::fs::remove_file(&downloaded);
@@ -736,23 +768,52 @@ mod tests {
     fn waits_for_the_nodes_before_it() {
         let order = [node(1), node(2), node(3)];
         let alive = |_| Liveness::Alive;
+        let awake = |_| false;
         let none_yet = BTreeMap::from([report(1, "1.0.0"), report(2, "1.0.0"), report(3, "1.0.0")]);
         // The first goes at once; the others wait.
-        assert!(may_start(&order, &none_yet, alive, node(1), "2.0.0"));
-        assert!(!may_start(&order, &none_yet, alive, node(2), "2.0.0"));
-        assert!(!may_start(&order, &none_yet, alive, node(3), "2.0.0"));
+        assert!(may_start(&order, &none_yet, alive, awake, node(1), "2.0.0"));
+        assert!(!may_start(
+            &order,
+            &none_yet,
+            alive,
+            awake,
+            node(2),
+            "2.0.0"
+        ));
+        assert!(!may_start(
+            &order,
+            &none_yet,
+            alive,
+            awake,
+            node(3),
+            "2.0.0"
+        ));
 
         let first_done =
             BTreeMap::from([report(1, "2.0.0"), report(2, "1.0.0"), report(3, "1.0.0")]);
-        assert!(may_start(&order, &first_done, alive, node(2), "2.0.0"));
-        assert!(!may_start(&order, &first_done, alive, node(3), "2.0.0"));
+        assert!(may_start(
+            &order,
+            &first_done,
+            alive,
+            awake,
+            node(2),
+            "2.0.0"
+        ));
+        assert!(!may_start(
+            &order,
+            &first_done,
+            alive,
+            awake,
+            node(3),
+            "2.0.0"
+        ));
 
         // A node before it that failed blocks it; a dead one does not.
         let mut failed = first_done.clone();
         failed.get_mut(&node(2)).unwrap().state = UpgradeState::Failed {
             reason: "no binary for x".to_owned(),
         };
-        assert!(!may_start(&order, &failed, alive, node(3), "2.0.0"));
+        assert!(!may_start(&order, &failed, alive, awake, node(3), "2.0.0"));
         let second_dead = |id| {
             if id == node(2) {
                 Liveness::Dead
@@ -764,14 +825,32 @@ mod tests {
             &order,
             &first_done,
             second_dead,
+            awake,
+            node(3),
+            "2.0.0"
+        ));
+        // Nor does one that is asleep.
+        let sleeps = |id| id == node(2);
+        assert!(may_start(
+            &order,
+            &first_done,
+            alive,
+            sleeps,
             node(3),
             "2.0.0"
         ));
         // A node that has not reported yet blocks those after it.
         let silent = BTreeMap::from([report(2, "2.0.0"), report(3, "1.0.0")]);
-        assert!(!may_start(&order, &silent, alive, node(3), "2.0.0"));
+        assert!(!may_start(&order, &silent, alive, awake, node(3), "2.0.0"));
         // A node outside the order never starts.
-        assert!(!may_start(&order, &first_done, alive, node(4), "2.0.0"));
+        assert!(!may_start(
+            &order,
+            &first_done,
+            alive,
+            awake,
+            node(4),
+            "2.0.0"
+        ));
     }
 
     fn info(version: &str, rollback: bool, targets: &[&str]) -> state::UpgradeInfo {
@@ -851,7 +930,7 @@ mod tests {
         let downloaded = dir.path().join("downloaded");
         std::fs::write(&downloaded, b"#!/bin/sh\necho evil\n").unwrap();
 
-        let result = install(&paths, &downloaded, &expected, "1.0.0").await;
+        let result = install(&paths, &downloaded, &expected, "2.0.0", "1.0.0").await;
 
         let reason = result.unwrap_err();
         assert!(reason.contains("hash"), "{reason}");
@@ -862,6 +941,52 @@ mod tests {
         assert!(!paths.new.exists());
         assert!(!paths.previous.exists());
         assert!(!paths.previous_version.exists());
+    }
+
+    #[tokio::test]
+    async fn only_a_binary_of_the_published_version_is_installed() {
+        const T: &str = "x86_64-unknown-linux-gnu";
+        let dir = tempfile::tempdir().unwrap();
+        let paths = BinaryPaths::of(dir.path().join("orchester"));
+        std::fs::write(&paths.current, "the running binary").unwrap();
+        let downloaded = dir.path().join("downloaded");
+        let binary = |prints: &str| {
+            let script = format!("#!/bin/sh\necho {prints}\n");
+            std::fs::write(&downloaded, &script).unwrap();
+            UpgradeBinary {
+                target: T.to_owned(),
+                hash: *blake3::hash(script.as_bytes()).as_bytes(),
+                size: script.len() as u64,
+            }
+        };
+
+        let expected = binary(&format!("orchester 1.0.0 {T}"));
+        let reason = install(&paths, &downloaded, &expected, "2.0.0", "1.0.0")
+            .await
+            .unwrap_err();
+        assert!(reason.contains("calls itself"), "{reason}");
+        assert!(!paths.new.exists() && !paths.previous.exists());
+
+        let expected = binary(&format!("orchester 2.0.0 {T}"));
+        install(&paths, &downloaded, &expected, "2.0.0", "1.0.0")
+            .await
+            .unwrap();
+        assert!(!paths.new.exists());
+        assert_eq!(
+            std::fs::read_to_string(&paths.previous).unwrap(),
+            "the running binary"
+        );
+        assert_eq!(previous_version(&paths).as_deref(), Some("1.0.0"));
+        assert!(
+            std::fs::read_to_string(&paths.current)
+                .unwrap()
+                .contains("2.0.0")
+        );
+        restore_previous(&paths).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&paths.current).unwrap(),
+            "the running binary"
+        );
     }
 
     #[test]

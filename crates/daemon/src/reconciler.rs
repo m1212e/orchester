@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use types::{
-    ContainerId, ContainerPath, ContainerSpec, ContainerStatus, Egress, RunSpec, RuntimeError,
+    ContainerId, ContainerPath, ContainerRuntime, ContainerSpec, ContainerStatus, Egress, RunSpec,
+    RuntimeError,
 };
 
 use crate::health::Usage;
@@ -401,8 +402,11 @@ pub(crate) async fn run(node: Node) {
 
 /// Stops and deletes every container orchester runs on this machine: it
 /// was removed from the cluster, so nothing is placed on it any more.
-pub(crate) async fn stop_everything(node: &Node) {
-    let listed = match node.runtime.list_containers().await {
+pub(crate) async fn stop_everything(
+    runtime: &dyn ContainerRuntime,
+    net_host: Option<&dyn crate::net::host::NetHost>,
+) {
+    let listed = match runtime.list_containers().await {
         Ok(listed) => listed,
         Err(e) => {
             tracing::warn!(error = %e, "could not list the containers to stop them");
@@ -410,11 +414,11 @@ pub(crate) async fn stop_everything(node: &Node) {
         }
     };
     let stops = listed.into_iter().map(|container| async move {
-        let _ = node.runtime.stop_container(&container.id).await;
-        if let Err(e) = node.runtime.delete_container(&container.id).await {
+        let _ = runtime.stop_container(&container.id).await;
+        if let Err(e) = runtime.delete_container(&container.id).await {
             tracing::warn!(id = %container.id.0, error = %e, "could not delete a container");
         }
-        if let (Some(host), Some((space, name, replica))) = (&node.net_host, container.id.parts()) {
+        if let (Some(host), Some((space, name, replica))) = (net_host, container.id.parts()) {
             let id = helper_id(&ContainerPath::new(space, name), replica);
             let _ = host.delete_container_network(&id).await;
         }

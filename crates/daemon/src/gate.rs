@@ -31,6 +31,7 @@ struct Inner<M> {
     /// The connections let through, so they can be closed when their node
     /// is removed from the cluster.
     connections: Mutex<HashMap<PublicKey, Vec<WeakConnectionHandle>>>,
+    refused: tokio::sync::broadcast::Sender<PublicKey>,
 }
 
 impl<M: Members> MembershipGate<M> {
@@ -40,6 +41,7 @@ impl<M: Members> MembershipGate<M> {
                 members: OnceLock::new(),
                 open_alpns: open_alpns.to_vec(),
                 connections: Mutex::new(HashMap::new()),
+                refused: tokio::sync::broadcast::channel(16).0,
             }),
         }
     }
@@ -89,18 +91,30 @@ impl<M: Members> MembershipGate<M> {
             .connections
             .lock()
             .expect("connections lock is not poisoned");
+        // Every node is remembered only as long as it is connected.
+        connections.retain(|_, handles| {
+            handles.retain(|handle| handle.upgrade().is_some());
+            !handles.is_empty()
+        });
         let handles = connections.entry(connection.remote_id()).or_default();
-        handles.retain(|handle| handle.upgrade().is_some());
         handles.push(connection.weak_handle());
+    }
+
+    /// The nodes whose connections are refused, as they come.
+    pub(crate) fn refused(&self) -> tokio::sync::broadcast::Receiver<PublicKey> {
+        self.inner.refused.subscribe()
     }
 }
 
 impl<M: Members> EndpointHooks for MembershipGate<M> {
     async fn after_handshake<'a>(&'a self, connection: &'a Connection) -> AfterHandshakeOutcome {
+        // Tracked before the check: a removal that arrives in between then
+        // closes this connection too.
+        self.track(connection);
         if self.allows(connection).await {
-            self.track(connection);
             AfterHandshakeOutcome::Accept
         } else {
+            let _ = self.inner.refused.send(connection.remote_id());
             tracing::debug!(
                 node_id = %connection.remote_id(),
                 alpn = %String::from_utf8_lossy(connection.alpn()),

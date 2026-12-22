@@ -41,7 +41,7 @@ pub async fn handle(init_args: &InitArgs, config: &AppConfig) -> anyhow::Result<
 /// Initializes the cluster on this machine.
 fn init_local(init_args: &InitArgs, config: &AppConfig) -> anyhow::Result<()> {
     let pubkey = match &init_args.pubkey {
-        Some(path) => read_pubkey(path)?,
+        Some(path) => ensure_ed25519(read_pubkey(path)?)?,
         None => {
             let authorized_keys_path = dirs::home_dir()
                 .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?
@@ -63,12 +63,11 @@ fn init_local(init_args: &InitArgs, config: &AppConfig) -> anyhow::Result<()> {
                 );
             }
 
-            pick_key(
-                entries
-                    .into_iter()
-                    .map(|entry| entry.public_key().clone())
-                    .collect(),
-            )?
+            let keys = entries
+                .into_iter()
+                .map(|entry| entry.public_key().clone())
+                .collect();
+            pick_key(only_ed25519(keys, "authorized_keys")?)?
         }
     };
 
@@ -198,7 +197,7 @@ pub(crate) fn agent_keys() -> anyhow::Result<Vec<PublicKey>> {
         );
     }
 
-    only_ed25519(keys)
+    only_ed25519(keys, "the SSH agent")
 }
 
 /// Whether a key can be the root key: Ed25519, like the node keys and the
@@ -219,12 +218,12 @@ pub(crate) fn ensure_ed25519(key: PublicKey) -> anyhow::Result<PublicKey> {
 }
 
 /// Keeps the Ed25519 keys (plain or FIDO), and fails if there are none.
-fn only_ed25519(keys: Vec<PublicKey>) -> anyhow::Result<Vec<PublicKey>> {
+fn only_ed25519(keys: Vec<PublicKey>, source: &str) -> anyhow::Result<Vec<PublicKey>> {
     let found = keys.len();
     let keys: Vec<PublicKey> = keys.into_iter().filter(is_ed25519).collect();
     if keys.is_empty() {
         anyhow::bail!(
-            "Only Ed25519 keys (ssh-ed25519 or sk-ssh-ed25519) can be the root key, and none of the {found} keys in the SSH agent is one. Create one with `ssh-keygen -t ed25519` and add it with `ssh-add`."
+            "Only Ed25519 keys (ssh-ed25519 or sk-ssh-ed25519) can be the root key, and none of the {found} keys in {source} is one. Create one with `ssh-keygen -t ed25519` and add it there."
         );
     }
     Ok(keys)
@@ -316,10 +315,10 @@ mod tests {
 
     #[test]
     fn the_agent_keys_are_narrowed_to_ed25519() {
-        let keys = only_ed25519(vec![rsa_key(), test_key(1, "a")]).unwrap();
+        let keys = only_ed25519(vec![rsa_key(), test_key(1, "a")], "x").unwrap();
 
         assert_eq!(keys, [test_key(1, "a")]);
-        assert!(only_ed25519(vec![rsa_key()]).is_err());
+        assert!(only_ed25519(vec![rsa_key()], "x").is_err());
     }
 
     fn sk_key(byte: u8) -> PublicKey {
@@ -336,7 +335,7 @@ mod tests {
 
     #[test]
     fn only_ed25519_keeps_sk_ed25519_keys() {
-        let keys = only_ed25519(vec![rsa_key(), test_key(1, "a"), sk_key(2)]).unwrap();
+        let keys = only_ed25519(vec![rsa_key(), test_key(1, "a"), sk_key(2)], "x").unwrap();
 
         assert_eq!(keys, [test_key(1, "a"), sk_key(2)]);
     }
