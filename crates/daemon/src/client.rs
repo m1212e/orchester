@@ -414,6 +414,8 @@ impl<C: SessionAuthority> ClientProtocol<C> {
             .await
             .map_err(|_| anyhow::anyhow!("the request timed out"))??;
         let request: ControlRequest = postcard::from_bytes(&bytes)?;
+        // The revoked keys are part of the state.
+        self.cluster.ready().await;
         let root = self.cluster.root_chain().current;
         let now = now_secs();
         let allowed = holder

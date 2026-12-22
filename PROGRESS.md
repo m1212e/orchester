@@ -769,3 +769,7 @@ delete earlier entries. Format:
 - New tests: e2e `egress.rs` (two), testkit `scheduler.rs` (two), unit tests beside each change.
 - Verified: clippy, fmt, the whole workspace's tests; e2e all but the three that need WireGuard or IPv6 in this host's kernel (CI runs them). The last full e2e run was before the wait of a returning node; after it `healing.rs` (three times), `dns.rs`, `scheduler.rs`, `egress.rs`, `upgrade.rs`, `secrets.rs` and `power.rs` ran again.
 - Rulings: docs/questions.md Q83 to Q92. `orchester.md` is unchanged; its §17 and §19 do not describe `egress`, the restarts and the fragments yet.
+
+## 2026-12-22 17:55 UTC — A starting node answers only once it read its state
+- CI on 333356d: `redeploy_counts_a_restart` deployed while node1 was still starting on the slow runner, and `op submit` failed with "has not received the cluster's state document yet": the control socket opens before the state is folded. Requests that need the state (also those over iroh, whose session check needs the revoked keys) now wait up to 30 s for it. This also fixes "No upgrade published" from a node that just restarted (noted as not fixed on 2026-12-22 03:58).
+- Test: `cluster_state::tests::requests_wait_until_a_starting_node_opened_its_state`.

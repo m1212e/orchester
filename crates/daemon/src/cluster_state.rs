@@ -43,6 +43,8 @@ struct Inner {
     registry: NodeRegistry,
     /// The state document, once this node has it.
     doc: OnceLock<Doc>,
+    /// Whether [`ClusterState::open`] ended.
+    opened: watch::Sender<bool>,
     snapshot: watch::Sender<Arc<Snapshot>>,
     ops: Mutex<BTreeMap<OpHash, SignedOperation>>,
     /// The operations this node wrote, the only entries it can delete.
@@ -69,6 +71,7 @@ impl ClusterState {
             inner: Arc::new(Inner {
                 registry: registry.clone(),
                 doc: OnceLock::new(),
+                opened: watch::channel(false).0,
                 snapshot,
                 ops: Mutex::new(BTreeMap::new()),
                 mine: Mutex::new(BTreeSet::new()),
@@ -165,6 +168,19 @@ impl ClusterState {
     /// node that finds none yet keeps the empty snapshot and opens the
     /// document as soon as the founder's entry arrives.
     pub(crate) async fn open(&self, db: &Db, docs: &DocsApi) -> anyhow::Result<()> {
+        self.find_document(db, docs).await?;
+        self.inner.opened.send_replace(true);
+        Ok(())
+    }
+
+    /// Waits until a starting node folded what it holds, at most
+    /// `patience`: the daemon answers requests before that.
+    pub(crate) async fn wait_opened(&self, patience: Duration) {
+        let mut opened = self.inner.opened.subscribe();
+        let _ = tokio::time::timeout(patience, opened.wait_for(|opened| *opened)).await;
+    }
+
+    async fn find_document(&self, db: &Db, docs: &DocsApi) -> anyhow::Result<()> {
         let registry = &self.inner.registry;
         let store = db.registry();
         let named = registry.state_ticket().await?;
@@ -796,6 +812,33 @@ mod tests {
 
         assert_eq!(fetched, 1);
         assert!(state.snapshot().deployments.contains_key(&app));
+    }
+
+    #[tokio::test]
+    async fn requests_wait_until_a_starting_node_opened_its_state() {
+        let key = root_key();
+        let node = test_node().await;
+        node.found(&key);
+        let state = ClusterState::new(&node.registry().await);
+        let submit = {
+            let state = state.clone();
+            let operation = signed(&key, &deploy("my-app", 1));
+            tokio::spawn(async move {
+                state.wait_opened(Duration::from_secs(30)).await;
+                state.submit(&operation).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!submit.is_finished());
+
+        state.open(&node.db, &node.docs).await.unwrap();
+        submit.await.unwrap().unwrap();
+        assert!(
+            state
+                .snapshot()
+                .deployments
+                .contains_key(&"my-app".parse().unwrap())
+        );
     }
 
     #[tokio::test]

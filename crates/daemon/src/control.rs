@@ -28,6 +28,9 @@ const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 /// once; a client that stays silent must not hold a task forever.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a request waits for a starting node to read its state.
+const READY_WITHIN: Duration = Duration::from_secs(30);
+
 /// The changes to the cluster the control socket can make.
 pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     /// Checks that the root key signed the removal for this cluster and
@@ -38,6 +41,10 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
         &self,
         removal: &AnyRemoval,
     ) -> impl Future<Output = anyhow::Result<bool>> + Send;
+    /// Waits until the node read its cluster state after a start.
+    fn ready(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
     /// The members of the cluster.
     fn nodes(&self) -> impl Future<Output = anyhow::Result<Vec<NodeRegistryEntry>>> + Send;
     /// The members with their names and liveness as this node sees it
@@ -113,6 +120,10 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
 }
 
 impl Cluster for Node {
+    async fn ready(&self) {
+        self.state.wait_opened(READY_WITHIN).await;
+    }
+
     async fn wake_node(&self, node: [u8; 32]) -> anyhow::Result<()> {
         let target = PublicKey::from_bytes(&node)?;
         if !crate::health::member_ids(&self.registry)
@@ -541,6 +552,16 @@ pub(crate) async fn respond(
     info: &NodeInfo,
     cluster: &impl Cluster,
 ) -> ControlResponse {
+    // These need only the registry, and must work during the first sync.
+    if !matches!(
+        request,
+        ControlRequest::NodeInfo
+            | ControlRequest::RemoveNode { .. }
+            | ControlRequest::Nodes
+            | ControlRequest::NodeStatus
+    ) {
+        cluster.ready().await;
+    }
     match request {
         ControlRequest::NodeInfo => ControlResponse::NodeInfo {
             node_id: *info.node_id.as_bytes(),
