@@ -856,7 +856,7 @@ The setup never overwrites a disk that holds data: it installs to the only empty
 ### Automatic updates
 
 - **What is updated.** The whole system, as one image. `cluster upgrade` (§20) keeps replacing the binary on nodes set up by hand; orchester-os nodes ignore it and have their own version track, because most of their releases change system packages and not orchester.
-- **Where updates come from.** A scheduled workflow raises the nixpkgs pin every week, builds the image, runs the image tests, and publishes a release signed with the release key. The public half is built into the image and the CLI.
+- **Where updates come from.** A scheduled workflow raises the nixpkgs pin every week, builds the image, runs the image tests, and publishes a release signed with the release key, without anyone's approval. A new orchester version is released by Felix. The public half is built into the image and the CLI.
 - **Who decides.** An operation `SetOsUpdates` (root key, or a key with the `upgrade` right) turns automatic updates on, once per cluster, with a time window and a soak time (default 24 h after the release). Without it a cluster installs nothing.
 - **How they roll out.** One member checks for releases and puts the signed manifest into the registry; the images travel over `iroh-blobs`. Nodes update one at a time in the order of §20 and only with a majority: move the containers away, write the inactive slot, restart.
 - **Who checks.** The helper verifies the release signature and every hash itself, and refuses older versions, so a taken-over daemon cannot install a system of its own.
@@ -3313,8 +3313,8 @@ throwaway `release.pub` of D19.5; no image may be handed out before that.
 
 Steps:
 
-1. `.github/workflows/os-release.yml`: on a tag `os-v<version>`, build, sign (`nix/sign.nix`), run `just os-test`, and publish a GitHub release with `os-manifest`, the zstd-compressed image and the three `system-parts`. The keys are secrets of a protected environment that only this workflow can use.
-2. `.github/workflows/os-packages.yml`: weekly, raise the pin in `nix/nixpkgs.nix` to the newest `nixos-26.11` release and the patch version in `nix/os/version`, run all image tests, and release if they pass. Whether that needs Felix's click is Q81. A failure opens an issue assigned to `m1212e`, and so does a NixOS release that is about to lose support.
+1. `.github/workflows/os-release.yml`: on a tag `os-v<version>`, build, sign (`nix/sign.nix`), run `just os-test`, and publish a GitHub release with `os-manifest`, the zstd-compressed image and the three `system-parts`. The keys are secrets of a protected environment that only this workflow can use; Felix approves each run.
+2. `.github/workflows/os-packages.yml`: weekly, raise the pin in `nix/nixpkgs.nix` to the newest `nixos-26.11` release and the patch version in `nix/os/version`, run all image tests, and release if they pass, without Felix's approval (Q81). It builds from the last released tag plus the new pin, never from `main`, so no unreleased orchester code gets out this way. The keys are therefore in two environments: one for `os-release.yml` with Felix as required reviewer, one without a reviewer that only this workflow on `main` can use. A failure opens an issue assigned to `m1212e`, and so does a NixOS release that is about to lose support.
 3. Pin every action to a commit in both workflows; a changed action could otherwise read the keys.
 
 Done when a node in a test cluster has installed a release of the weekly workflow by itself.
@@ -3498,4 +3498,4 @@ Q21–Q76 are questions of the implementation, in `docs/questions.md`.
 ### Q81 — Do releases with new system packages only need Felix's approval?
 
 - Recommendation: no. They are released once the image tests pass; the soak time, the rollout one node at a time and the rollback limit the damage of a bad one. New orchester versions are still released by Felix. With an approval per release, security updates wait for a click.
-- Answer: (Felix)
+- Answer: Recommendation accepted (Felix, 2026-12-22).
