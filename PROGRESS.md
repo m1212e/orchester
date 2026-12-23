@@ -821,3 +821,9 @@ delete earlier entries. Format:
 - The CLI checks a machine's claims itself before it signs, so a member can't pass off another node id.
 - e2e `an_approved_machine_becomes_a_member` covers the way from the seed to a running member.
 - Next: D19.6 once its spec is checked, see `docs/findings/S5.md`.
+
+## 2026-12-23 — D19.6: First start: disk, encryption, seed
+- `orchester os setup` opens, prepares or installs, or refuses with a reason on the console; `nix/os/state.nix` has the units around it. `/var` is LUKS2, with the TPM where there is a usable one.
+- Found by the image tests: `systemd-repart` adds partitions without telling the kernel their labels, so labels are read from the partition table. And the `fatfs` crate rejects the image's own seed file system, so writing a seed formats it anew. Without the internet a node that just joined never finished its first sync: `relay::keep_map` dropped the addresses from its join ticket.
+- The users of the image are static, each with a fixed id. Otherwise udev, the setup and `/var` wait for each other.
+- Next: D19.7.

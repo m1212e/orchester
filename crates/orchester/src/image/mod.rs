@@ -2,7 +2,7 @@
 //! (orchester.md §27, D19.5).
 
 mod device;
-mod seed;
+pub(crate) mod seed;
 
 use anyhow::Context;
 use clap::{Args, Subcommand};
@@ -353,6 +353,14 @@ mod tests {
         drop(image);
 
         let mut image = File::options().read(true).write(true).open(&path).unwrap();
+        assert_eq!(self::seed::read(&mut image).unwrap(), Some(seed()));
+
+        // The setup wipes it, and nothing of the file system stays (D19.6).
+        self::seed::wipe(&mut image).unwrap();
+        assert!(self::seed::read(&mut image).unwrap().is_none());
+
+        // The stick can be used again.
+        self::seed::write(&mut image, &seed()).unwrap();
         assert_eq!(self::seed::read(&mut image).unwrap(), Some(seed()));
     }
 

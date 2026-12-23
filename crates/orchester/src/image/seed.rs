@@ -37,7 +37,6 @@ pub(super) fn partition(
 }
 
 /// The seed partition's content.
-#[cfg(test)]
 fn read_partition(
     disk: &mut (impl Read + Write + Seek + std::fmt::Debug),
 ) -> anyhow::Result<(u64, Vec<u8>)> {
@@ -72,9 +71,11 @@ pub(super) fn write(
     Ok(())
 }
 
-/// The seed on the image in `disk`, if [`write`] put one there.
-#[cfg(test)]
-pub(super) fn read(disk: &mut std::fs::File) -> anyhow::Result<Option<Seed>> {
+/// The seed on the image in `disk`; none if [`write`] put none there, or if
+/// it was wiped.
+pub(crate) fn read(
+    disk: &mut (impl Read + Write + Seek + std::fmt::Debug),
+) -> anyhow::Result<Option<Seed>> {
     let (_, mut content) = read_partition(disk)?;
     let Ok(files) = fatfs::FileSystem::new(Cursor::new(&mut content), fatfs::FsOptions::new())
     else {
@@ -85,5 +86,16 @@ pub(super) fn read(disk: &mut std::fs::File) -> anyhow::Result<Option<Seed>> {
     };
     let mut text = String::new();
     file.read_to_string(&mut text)?;
-    Ok(Some(toml::from_str(&text)?))
+    // Without toml's own message: it quotes the line, maybe the key.
+    let seed = toml::from_str(&text).map_err(|_| anyhow::anyhow!("The seed is not valid"))?;
+    Ok(Some(seed))
+}
+
+/// Overwrites the whole seed partition with zeros.
+pub(crate) fn wipe(disk: &mut (impl Read + Write + Seek + std::fmt::Debug)) -> anyhow::Result<()> {
+    let (start, length) = partition(disk)?;
+    disk.seek(SeekFrom::Start(start))?;
+    std::io::copy(&mut std::io::repeat(0).take(length), disk)?;
+    disk.flush()?;
+    Ok(())
 }

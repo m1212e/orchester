@@ -106,6 +106,13 @@ pub struct FirstSync {
     peers: Vec<EndpointAddr>,
 }
 
+impl FirstSync {
+    /// The nodes from the ticket and their addresses.
+    pub(crate) fn peers(&self) -> &[EndpointAddr] {
+        &self.peers
+    }
+}
+
 impl NodeRegistry {
     /// Opens the registry this node already has, imports the one received
     /// when joining, or creates a new one for a new cluster.

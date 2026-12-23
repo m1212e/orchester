@@ -1,5 +1,6 @@
 # The system: what a node needs and nothing else (orchester.md §27).
 {
+  config,
   lib,
   pkgs,
   modulesPath,
@@ -56,6 +57,29 @@ in
 
   # Nobody logs in.
   users.allowNoPasswordLogin = true;
+  # The users are part of the image: udev wants to know them before the setup
+  # has opened `/var`, where NixOS would keep them otherwise. So every one
+  # needs an id that no update changes.
+  services.userborn.static = true;
+  users.users.nscd.uid = 901;
+  users.groups.nscd.gid = 901;
+  users.users.systemd-oom.uid = 902;
+  users.groups.systemd-oom.gid = 902;
+  users.groups.polkituser.gid = config.users.users.polkituser.uid;
+  users.groups.systemd-coredump.gid = config.users.users.systemd-coredump.uid;
+  assertions =
+    let
+      enabled = lib.filterAttrs (_: user: user.enable) config.users.users;
+      lacking =
+        lib.attrNames (lib.filterAttrs (_: user: user.uid == null) enabled)
+        ++ lib.attrNames (lib.filterAttrs (_: group: group.gid == null) config.users.groups);
+    in
+    [
+      {
+        assertion = lacking == [ ];
+        message = "These users and groups need a fixed id: ${toString lacking}";
+      }
+    ];
   security.sudo.enable = false;
   systemd.services."getty@".enable = false;
   systemd.services."serial-getty@".enable = false;
@@ -175,6 +199,9 @@ in
         DHCP = "yes";
         IPv6AcceptRA = true;
       };
+      # The name comes from the seed (D19.6).
+      dhcpV4Config.UseHostname = false;
+      dhcpV6Config.UseHostname = false;
     };
     # A server without a cable still starts.
     wait-online.anyInterface = true;

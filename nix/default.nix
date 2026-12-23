@@ -13,6 +13,7 @@ let
   modules = [
     ./os/system.nix
     ./os/orchester.nix
+    ./os/state.nix
     { _module.args = { inherit orchester; }; }
   ];
   os = import (nixpkgs + "/nixos/lib/eval-config.nix") {
