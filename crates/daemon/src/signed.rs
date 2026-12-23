@@ -184,6 +184,15 @@ pub enum Statement<C> {
 }
 
 impl<C: Endorsable> Statement<C> {
+    /// The claims without checking a signature, see
+    /// [`Signed::unverified_claims`].
+    pub fn unverified_claims(&self) -> anyhow::Result<C> {
+        match self {
+            Self::Root(signed) => signed.unverified_claims(),
+            Self::Endorsed(endorsed) => endorsed.statement.unverified_claims(),
+        }
+    }
+
     /// A root statement verifies with one of `roots`; an endorsed one as
     /// [`Endorsed::verify`] says. Callers pick `roots` and `revoked` by what
     /// the statement does (D4.8).

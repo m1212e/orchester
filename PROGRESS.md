@@ -791,3 +791,8 @@ delete earlier entries. Format:
 - `system-parts` is 466 MiB (question above 600).
 - Without `/dev/kvm`, `nix build` refuses the image tests. Build `-A tests.boot.driver` and start its `nixos-test-driver`; that takes about 5 minutes.
 - Next: D19.2 and D19.3.
+
+## 2026-12-23 — D19.3: Enrolment claims and the enrol protocol
+- `daemon::enroll`: `EnrolClaims`, the protocol `orchester/enroll/0`, and the control requests `PendingNodes` and `AdmitNode`. A machine that shows valid claims is only pending; it joins with an ordinary join token for its node id.
+- Checked besides the named tests: an image whose machine already joined and whose copy shows up later is a conflict too.
+- Next: D19.2, D19.5, then D19.4.

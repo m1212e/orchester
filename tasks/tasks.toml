@@ -1257,7 +1257,7 @@ done_when = [
     "cargo test -p testkit an_admitted_node_gets_its_token_and_joins",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D19.4"

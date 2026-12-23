@@ -117,6 +117,12 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     fn sleep_node(&self, statement: Vec<u8>) -> impl Future<Output = ()> + Send;
     /// The members' power reports (D14.5).
     fn power_states(&self) -> impl Future<Output = anyhow::Result<Vec<types::PowerReport>>> + Send;
+    /// The machines that wait for approval (D19.3).
+    fn pending_nodes(
+        &self,
+    ) -> impl Future<Output = anyhow::Result<Vec<types::PendingEntry>>> + Send;
+    /// Makes the node of a join token a member (D19.3).
+    fn admit_node(&self, token: &str) -> impl Future<Output = anyhow::Result<PublicKey>> + Send;
 }
 
 impl Cluster for Node {
@@ -142,6 +148,14 @@ impl Cluster for Node {
 
     async fn power_states(&self) -> anyhow::Result<Vec<types::PowerReport>> {
         Ok(self.registry.power_reports().await?.into_values().collect())
+    }
+
+    async fn pending_nodes(&self) -> anyhow::Result<Vec<types::PendingEntry>> {
+        crate::enroll::pending(&self.registry).await
+    }
+
+    async fn admit_node(&self, token: &str) -> anyhow::Result<PublicKey> {
+        crate::enroll::admit(&self.registry, token).await
     }
 
     fn cluster_config(&self) -> Option<types::ClusterConfig> {
@@ -717,6 +731,20 @@ pub(crate) async fn respond(
                 message: format!("{e:#}"),
             },
         },
+        ControlRequest::PendingNodes => match cluster.pending_nodes().await {
+            Ok(nodes) => ControlResponse::PendingNodes { nodes },
+            Err(e) => ControlResponse::Error {
+                message: format!("{e:#}"),
+            },
+        },
+        ControlRequest::AdmitNode { token } => match cluster.admit_node(&token).await {
+            Ok(node_id) => ControlResponse::NodeAdmitted {
+                node_id: *node_id.as_bytes(),
+            },
+            Err(e) => ControlResponse::Error {
+                message: format!("{e:#}"),
+            },
+        },
     }
 }
 
@@ -935,6 +963,24 @@ pub async fn sleep_node(path: &Path, statement: Vec<u8>) -> anyhow::Result<()> {
 pub async fn power_states(path: &Path) -> anyhow::Result<Vec<types::PowerReport>> {
     match request(path, &ControlRequest::PowerStates).await? {
         ControlResponse::PowerStates { reports } => Ok(reports),
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` for the machines that wait for
+/// approval (D19.3).
+pub async fn pending_nodes(path: &Path) -> anyhow::Result<Vec<types::PendingEntry>> {
+    match request(path, &ControlRequest::PendingNodes).await? {
+        ControlResponse::PendingNodes { nodes } => Ok(nodes),
+        response => unexpected(response),
+    }
+}
+
+/// Hands the daemon listening on `path` a join token for a waiting machine
+/// (D19.3).
+pub async fn admit_node(path: &Path, token: String) -> anyhow::Result<PublicKey> {
+    match request(path, &ControlRequest::AdmitNode { token }).await? {
+        ControlResponse::NodeAdmitted { node_id } => Ok(PublicKey::from_bytes(&node_id)?),
         response => unexpected(response),
     }
 }
@@ -1269,6 +1315,14 @@ pub(crate) mod tests {
 
         async fn power_states(&self) -> anyhow::Result<Vec<types::PowerReport>> {
             Ok(Vec::new())
+        }
+
+        async fn pending_nodes(&self) -> anyhow::Result<Vec<types::PendingEntry>> {
+            Ok(Vec::new())
+        }
+
+        async fn admit_node(&self, _token: &str) -> anyhow::Result<PublicKey> {
+            anyhow::bail!("not a real cluster")
         }
     }
 

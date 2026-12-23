@@ -48,6 +48,26 @@ pub struct JoinClaims {
     pub expires_at: u64,
 }
 
+/// Checks that something has not expired and is valid for at most
+/// `MAX_TOKEN_VALIDITY`. The verbs go with `subject`: ("has", "is") or
+/// ("have", "are").
+pub(crate) fn check_validity(
+    expires_at: u64,
+    subject: &str,
+    (has, is): (&str, &str),
+) -> anyhow::Result<()> {
+    if unix_now() > expires_at {
+        anyhow::bail!("{subject} {has} expired");
+    }
+    let latest = unix_now()
+        .saturating_add(MAX_TOKEN_VALIDITY.as_secs())
+        .saturating_add(CLOCK_SKEW.as_secs());
+    if expires_at > latest {
+        anyhow::bail!("{subject} {is} valid for longer than 7 days");
+    }
+    Ok(())
+}
+
 impl Claims for JoinClaims {
     const NAMESPACE: &'static str = "orchester-join";
 }
@@ -79,16 +99,7 @@ impl JoinClaims {
     /// Checks that the token lets a node join now: it has not expired and
     /// is valid for at most `MAX_TOKEN_VALIDITY`.
     pub fn check_join_time(&self) -> anyhow::Result<()> {
-        if unix_now() > self.expires_at {
-            anyhow::bail!("The join token has expired");
-        }
-        let latest = unix_now()
-            .saturating_add(MAX_TOKEN_VALIDITY.as_secs())
-            .saturating_add(CLOCK_SKEW.as_secs());
-        if self.expires_at > latest {
-            anyhow::bail!("The join token is valid for longer than 7 days");
-        }
-        Ok(())
+        check_validity(self.expires_at, "The join token", ("has", "is"))
     }
 
     pub fn new(cluster_id: ClusterId, node_id: iroh::PublicKey, valid_for: Duration) -> Self {
@@ -231,6 +242,15 @@ impl AnyJoinToken {
                 })
             }
             None => Ok(Self::Root(JoinToken::decode(text)?)),
+        }
+    }
+
+    /// The claims without checking a signature: only to see which node the
+    /// token is for.
+    pub(crate) fn unverified_claims(&self) -> anyhow::Result<JoinClaims> {
+        match self {
+            Self::Root(token) => token.unverified_claims(),
+            Self::Endorsed { token, .. } => token.statement.unverified_claims(),
         }
     }
 
@@ -494,7 +514,7 @@ fn ticket_for_peer(mut ticket: DocTicket, peer: iroh::PublicKey) -> anyhow::Resu
     Ok(ticket)
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("the system clock is after 1970")

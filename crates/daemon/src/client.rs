@@ -243,7 +243,8 @@ pub fn access(request: &ControlRequest) -> Access {
         | ControlRequest::Upgrade
         | ControlRequest::UpgradeStatus
         | ControlRequest::ClusterConfig
-        | ControlRequest::PowerStates => Access::AnySession,
+        | ControlRequest::PowerStates
+        | ControlRequest::PendingNodes => Access::AnySession,
         // Costs power on another machine.
         ControlRequest::WakeNode { .. } => Access::Right {
             right: "nodes",
@@ -260,7 +261,8 @@ pub fn access(request: &ControlRequest) -> Access {
         ControlRequest::RemoveNode { .. }
         | ControlRequest::SubmitOperation { .. }
         | ControlRequest::RotateRoot { .. }
-        | ControlRequest::SleepNode { .. } => Access::AnySession,
+        | ControlRequest::SleepNode { .. }
+        | ControlRequest::AdmitNode { .. } => Access::AnySession,
     }
 }
 

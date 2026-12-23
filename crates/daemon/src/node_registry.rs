@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use crate::cluster_id::ClusterId;
+use crate::enroll::PendingNode;
 use crate::gate::Members;
-use crate::join::{EndorsedJoinToken, JoinToken};
+use crate::join::{AnyJoinToken, EndorsedJoinToken, JoinToken};
 use crate::relay::RelayReport;
 use crate::removal::{AnyRemoval, EndorsedRemoval, NodeRemoval};
 use crate::rotation::{RootChain, RootRotation, current_root, current_root_after};
@@ -50,6 +51,8 @@ const NET_PREFIX: &[u8] = b"net/";
 const VERSION_PREFIX: &[u8] = b"version/";
 /// Each node's power report (D14.2), as `types::PowerReport`.
 const POWER_PREFIX: &[u8] = b"power/";
+/// Machines that wait for approval (D19.3).
+const PENDING_PREFIX: &[u8] = b"pending/";
 
 /// The ticket of the state document, written by the founder (D3.3).
 const STATE_DOC_KEY: &[u8] = b"state-doc";
@@ -568,6 +571,93 @@ impl NodeRegistry {
                 prefixed_key(MEMBERS_PREFIX, &node_id),
                 token.to_bytes()?,
             )
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) fn cluster_id(&self) -> ClusterId {
+        self.cluster_id
+    }
+
+    pub(crate) async fn is_member_or_removed(&self, node_id: PublicKey) -> anyhow::Result<bool> {
+        Ok(self.is_member(node_id).await? || self.is_removed(node_id).await?)
+    }
+
+    /// The token that makes the node a member, as the node was given it, if
+    /// one of the current root key is here and the node was not removed.
+    pub(crate) async fn join_token(
+        &self,
+        node_id: PublicKey,
+    ) -> anyhow::Result<Option<AnyJoinToken>> {
+        if self.is_removed(node_id).await? {
+            return Ok(None);
+        }
+        let root_key = self.root_key();
+        let token = self
+            .find_valid(MEMBERS_PREFIX, node_id, |bytes| {
+                let token = JoinToken::from_bytes(bytes)?;
+                token.verify_member(&root_key, self.cluster_id, node_id)?;
+                Ok(AnyJoinToken::Root(token))
+            })
+            .await?;
+        if token.is_some() {
+            return Ok(token);
+        }
+        self.find_valid(MEMBERS_ENDORSED_PREFIX, node_id, |bytes| {
+            let token = EndorsedJoinToken::from_bytes(bytes)?;
+            let roots = std::slice::from_ref(&root_key);
+            token.verify_member(roots, &BTreeSet::new(), self.cluster_id, node_id)?;
+            Ok(AnyJoinToken::Endorsed {
+                root_key: root_key.clone(),
+                token,
+            })
+        })
+        .await
+    }
+
+    /// Every pending machine any member stored, not yet checked.
+    pub(crate) async fn pending_nodes(&self) -> anyhow::Result<Vec<PendingNode>> {
+        self.pending_nodes_by(|_| true).await
+    }
+
+    /// The pending machines this node stored.
+    pub(crate) async fn own_pending_nodes(&self) -> anyhow::Result<Vec<PendingNode>> {
+        self.pending_nodes_by(|author| author == self.author).await
+    }
+
+    async fn pending_nodes_by(
+        &self,
+        counts: impl Fn(AuthorId) -> bool,
+    ) -> anyhow::Result<Vec<PendingNode>> {
+        Ok(self
+            .entries_under(PENDING_PREFIX)
+            .await?
+            .into_iter()
+            .filter(|(author, _, _)| counts(*author))
+            .filter_map(|(_, key, bytes)| {
+                let pending: PendingNode = postcard::from_bytes(&bytes).ok()?;
+                let node_id = node_of_key(PENDING_PREFIX, &key)?;
+                (pending.node_id == *node_id.as_bytes()).then_some(pending)
+            })
+            .collect())
+    }
+
+    pub(crate) async fn set_pending(
+        &self,
+        node_id: PublicKey,
+        pending: &PendingNode,
+    ) -> anyhow::Result<()> {
+        self.set_own(
+            prefixed_key(PENDING_PREFIX, &node_id),
+            postcard::to_stdvec(pending)?,
+        )
+        .await
+    }
+
+    /// Deletes this node's entry for a pending machine.
+    pub(crate) async fn delete_pending(&self, node_id: PublicKey) -> anyhow::Result<()> {
+        self.doc
+            .del(self.author, prefixed_key(PENDING_PREFIX, &node_id))
             .await?;
         Ok(())
     }
