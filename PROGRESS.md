@@ -757,3 +757,9 @@ delete earlier entries. Format:
 ## 2026-12-22 14:27 UTC — FIX: e2e nodes enable cgroup controllers despite health checks
 - CI (cgroup v2) e2e on 8248eb1: node3 of `a_join_token_only_works_for_the_node_it_was_signed_for` exited at start with "sed: couldn't flush stdout: Device or resource busy". The entrypoint moves every process out of the root cgroup and then writes `cgroup.subtree_control`; a Docker health check process started in between makes the write fail with EBUSY.
 - `node-entrypoint` now moves the processes and writes again, up to 50 times 100 ms apart. Not reproducible here (this host is cgroup v1, see S3); CI proves it.
+
+## 2026-12-22 — design pass D19 (supervised)
+- Added the node image orchester-os: `orchester.md` §27, specs S5 and D19.1–D19.11 in Part IV, Q77–Q82 in Part V, and 12 tasks. S5, D19.1–D19.5, D19.8 and D19.10 are `todo`; D19.6, D19.7 and D19.9 wait for the S5 findings, D19.11 is supervised.
+- Added `just os-image`, `just os-test` and CI's `os` job, which does nothing until D19.1 adds `nix/default.nix`.
+- A probe image (NixOS 26.11) booted in QEMU and ran the daemon and the helper of this branch; polkit works without bash on it.
+- Next: S5, then D19.1.

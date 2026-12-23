@@ -37,6 +37,24 @@ jobs:
       - uses: taiki-e/install-action@just
       - run: just e2e
 
+  # The node image (orchester.md §27). Does nothing until D19.1 adds nix/.
+  os:
+    runs-on: ubuntu-latest
+    needs: check
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - id: nix
+        run: if [ -e nix/default.nix ]; then echo present=true >> "$GITHUB_OUTPUT"; fi
+      - if: steps.nix.outputs.present == 'true'
+        uses: cachix/install-nix-action@v32
+        with:
+          extra_nix_config: "experimental-features = nix-command"
+      - if: steps.nix.outputs.present == 'true'
+        uses: taiki-e/install-action@just
+      - if: steps.nix.outputs.present == 'true'
+        run: just os-test
+
   # Agent pull requests (title "R2: …" or "FIX: …", branch task/… or fix/…) must keep the rules in
   # orchester.md Part II, and a task marked done must meet its done_when.
   guard:
