@@ -307,11 +307,9 @@ mod tests {
             .unwrap();
         table.write().unwrap();
         // The image build leaves a file system there that cannot be used.
-        let start = file
-            .seek(std::io::SeekFrom::End(-20 * 1024 * 1024))
-            .unwrap();
-        assert!(start > 0);
-        file.write_all(&vec![0xeb; 4 * 1024 * 1024]).unwrap();
+        let (start, _) = self::seed::partition(&mut file).unwrap();
+        file.seek(std::io::SeekFrom::Start(start)).unwrap();
+        file.write_all(&[0xeb; 4096]).unwrap();
         file
     }
 
