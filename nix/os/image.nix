@@ -8,6 +8,20 @@
   ...
 }:
 let
+  # The image is built with `unshare --map-root-user fakeroot systemd-repart`.
+  # Hosts such as Ubuntu, and with it GitHub's runners, forbid user
+  # namespaces to unprivileged programs. fakeroot alone is enough for what
+  # this image contains.
+  withoutNamespaces = pkgs.symlinkJoin {
+    name = "systemd-repart-without-namespaces";
+    paths = [
+      (pkgs.writeShellScriptBin "unshare" ''
+        [ "$1" = --map-root-user ] && shift
+        exec "$@"
+      '')
+      config.systemd.package
+    ];
+  };
   efi = "${config.systemd.package}/lib/systemd/boot/efi/systemd-bootx64.efi";
 in
 {
@@ -16,6 +30,7 @@ in
   image.repart = {
     enable = true;
     name = "orchester-os";
+    package = withoutNamespaces;
     verityStore.enable = true;
     # Larger clusters than the default 4 KiB compress better.
     mkfsOptions.erofs = [
