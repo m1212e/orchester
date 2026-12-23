@@ -761,7 +761,8 @@ impl NodeRegistry {
         *self.revoked.write().expect("revoked lock is not poisoned") = revoked;
     }
 
-    /// The addresses a node last reported for itself, member or not.
+    /// The addresses a node last reported for itself, member or not. None
+    /// if the report's content is not here (yet).
     pub async fn reported_addrs(&self, node_id: PublicKey) -> anyhow::Result<Vec<SocketAddr>> {
         let query = Query::author(author_of(node_id))
             .key_exact(prefixed_key(NODES_PREFIX, &node_id))
@@ -769,7 +770,9 @@ impl NodeRegistry {
         let Some(entry) = self.doc.get_one(query).await? else {
             return Ok(Vec::new());
         };
-        let bytes = self.blobs.blobs().get_bytes(entry.content_hash()).await?;
+        let Ok(bytes) = self.blobs.blobs().get_bytes(entry.content_hash()).await else {
+            return Ok(Vec::new());
+        };
         Ok(postcard::from_bytes::<NodeRegistryEntry>(&bytes)?.addrs)
     }
 
@@ -2208,6 +2211,27 @@ pub(crate) mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].capabilities, ["own"]);
         assert_eq!(registry.reported_addrs(node.id()).await.unwrap(), [own]);
+    }
+
+    /// A node removed right after it joined still has to be told, although
+    /// its report did not arrive in full.
+    #[tokio::test]
+    async fn a_report_without_its_content_has_no_addresses() {
+        let node = test_node().await;
+        node.found(&root_key());
+        let registry = node.registry().await;
+        registry
+            .doc
+            .set_hash(
+                author_of(node.id()),
+                prefixed_key(NODES_PREFIX, &node.id()),
+                iroh_blobs::Hash::new(b"not here"),
+                8,
+            )
+            .await
+            .unwrap();
+
+        assert!(registry.reported_addrs(node.id()).await.unwrap().is_empty());
     }
 
     #[tokio::test]

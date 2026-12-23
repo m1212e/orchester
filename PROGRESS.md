@@ -795,4 +795,5 @@ delete earlier entries. Format:
 ## 2026-12-23 — D19.3: Enrolment claims and the enrol protocol
 - `daemon::enroll`: `EnrolClaims`, the protocol `orchester/enroll/0`, and the control requests `PendingNodes` and `AdmitNode`. A machine that shows valid claims is only pending; it joins with an ordinary join token for its node id.
 - Checked besides the named tests: an image whose machine already joined and whose copy shows up later is a conflict too.
+- Fixed on the way: a node removed right after it joined was sometimes never told and ran on, because its report's content had not arrived yet (`a_removed_node_stops` failed now and then).
 - Next: D19.2, D19.5, then D19.4.
