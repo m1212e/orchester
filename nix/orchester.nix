@@ -1,0 +1,26 @@
+# The orchester binary, built from this repository.
+{
+  lib,
+  rustPlatform,
+  protobuf,
+}:
+rustPlatform.buildRustPackage {
+  pname = "orchester";
+  version = (lib.importTOML ../crates/orchester/Cargo.toml).package.version;
+  src = lib.fileset.toSource {
+    root = ../.;
+    fileset = lib.fileset.unions [
+      ../Cargo.toml
+      ../Cargo.lock
+      ../crates
+    ];
+  };
+  cargoLock.lockFile = ../Cargo.lock;
+  cargoBuildFlags = [
+    "-p"
+    "orchester"
+  ];
+  nativeBuildInputs = [ protobuf ];
+  # CI's `check` job runs the tests.
+  doCheck = false;
+}

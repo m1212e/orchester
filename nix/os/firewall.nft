@@ -1,0 +1,18 @@
+# What may reach the node itself (orchester.md §27, "Open ports"). Traffic of
+# containers is forwarded and has rules of its own, set by the helper (§17).
+table inet orchester-os {
+  chain input {
+    type filter hook input priority filter; policy drop;
+
+    ct state { established, related } accept
+    ct state invalid drop
+    iifname { "lo", "orch0", "orchwg0" } accept
+    iifname "oc*" accept
+    meta l4proto { icmp, ipv6-icmp } accept
+
+    # iroh and WireGuard
+    udp dport { 11204, 51820 } accept
+    # DHCPv6 answers
+    ip6 saddr fe80::/10 udp dport 546 accept
+  }
+}
