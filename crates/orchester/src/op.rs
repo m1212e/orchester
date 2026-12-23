@@ -57,6 +57,23 @@ pub enum OpCommand {
         #[arg(long, required = true, help = "Ask the daemon on this machine")]
         local: bool,
     },
+    /// print the machines that wait for approval, encoded (D19.4).
+    PendingNodes {
+        #[arg(long, required = true, help = "Ask the daemon on this machine")]
+        local: bool,
+    },
+    /// make the node a join token is for a member (D19.4).
+    AdmitNode {
+        #[arg(long, required = true, help = "Ask the daemon on this machine")]
+        local: bool,
+        #[arg(long, help = "The join token, or - for stdin")]
+        token_file: PathBuf,
+    },
+    /// print the members with their liveness, encoded (D19.4).
+    NodeStatus {
+        #[arg(long, required = true, help = "Ask the daemon on this machine")]
+        local: bool,
+    },
     /// print the members' version reports, encoded (D12.4).
     UpgradeStatus {
         #[arg(long, required = true, help = "Ask the daemon on this machine")]
@@ -100,6 +117,15 @@ pub async fn handle(command: &OpCommand, config: &AppConfig) -> anyhow::Result<(
         }
         OpCommand::Upgrade { .. } => {
             println!("{}", encode_upgrade(&control::upgrade(&socket).await?));
+        }
+        OpCommand::PendingNodes { .. } => {
+            println!("{}", encode_hex(&control::pending_nodes(&socket).await?));
+        }
+        OpCommand::AdmitNode { token_file, .. } => {
+            control::admit_node(&socket, read(token_file)?.trim().to_owned()).await?;
+        }
+        OpCommand::NodeStatus { .. } => {
+            println!("{}", encode_hex(&control::node_status(&socket).await?));
         }
         OpCommand::UpgradeStatus { .. } => {
             println!("{}", encode_hex(&control::upgrade_status(&socket).await?));

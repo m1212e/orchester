@@ -815,3 +815,9 @@ delete earlier entries. Format:
 - Nothing is published yet, so for now `image write` needs `--image` and `--manifest`.
 - Question Q93 (how a released image is unpacked) is for D19.11.
 - Next: D19.4.
+
+## 2026-12-23 — D19.4: node pending and node approve
+- `orchester node pending` lists machines that wait, `orchester node approve <name | node id>` signs a join token for one (valid for 24 h) and waits until it joined. `image write --wait` does the same right after writing.
+- The CLI checks a machine's claims itself before it signs, so a member can't pass off another node id.
+- e2e `an_approved_machine_becomes_a_member` covers the way from the seed to a running member.
+- Next: D19.6 once its spec is checked, see `docs/findings/S5.md`.

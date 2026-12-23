@@ -23,6 +23,26 @@ pub enum NodeCommand {
         #[command(flatten)]
         remove_args: RemoveArgs,
     },
+    /// list the machines that started from a node image and wait for approval.
+    Pending {
+        #[command(flatten)]
+        target: TargetArgs,
+        /// Signs the session with --iroh.
+        #[command(flatten)]
+        root_key: RootKeyArgs,
+    },
+    /// make a waiting machine a member, signed with the root key or a delegated key with the `join` right.
+    Approve {
+        #[arg(
+            value_name = "NAME|NODE_ID",
+            help = "The machine's name, or the first 8 or more characters of its node id"
+        )]
+        node: String,
+        #[command(flatten)]
+        target: TargetArgs,
+        #[command(flatten)]
+        root_key: RootKeyArgs,
+    },
     /// move the containers off a node, and keep new ones away from it.
     Drain {
         #[arg(value_name = "NODE_ID", help = "The id of the node to drain")]
@@ -114,6 +134,14 @@ pub async fn handle(command: &NodeCommand, config: &AppConfig) -> anyhow::Result
             )
             .await
         }
+        NodeCommand::Pending { target, root_key } => {
+            crate::approve::pending(target, root_key, config).await
+        }
+        NodeCommand::Approve {
+            node,
+            target,
+            root_key,
+        } => crate::approve::approve(node, target, root_key, config).await,
         NodeCommand::Drain {
             node_id,
             cancel,
@@ -248,7 +276,7 @@ async fn sleep(
     Ok(())
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
@@ -391,5 +419,52 @@ fn sign_removal_as(
     match root_key::sign_statement(signer, &claims)? {
         daemon::signed::Statement::Endorsed(removal) => Ok(AnyRemoval::Endorsed(removal)),
         daemon::signed::Statement::Root(_) => unreachable!("signed with a token"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::approve::choose;
+    use types::PendingEntry;
+
+    fn waiting(id: u8, name: &str, conflict: bool) -> PendingEntry {
+        PendingEntry {
+            node_id: [id; 32],
+            name: name.to_owned(),
+            enrol_key: [id; 32],
+            since: 0,
+            expires_at: 60,
+            conflict,
+            statement: Vec::new(),
+            proof: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn approve_refuses_an_ambiguous_name() {
+        let entries = [
+            waiting(1, "web1", false),
+            waiting(2, "web2", false),
+            waiting(3, "web2", false),
+        ];
+        let error = |machine: &str| choose(&entries, machine).unwrap_err().to_string();
+
+        assert_eq!(choose(&entries, "web1").unwrap(), &entries[0]);
+        assert_eq!(choose(&entries, "03030303").unwrap(), &entries[2]);
+        let ambiguous = error("web2");
+        assert!(ambiguous.contains("Several machines"), "{ambiguous}");
+        assert!(ambiguous.contains(&"02".repeat(32)) && ambiguous.contains(&"03".repeat(32)));
+        assert!(error("web3").contains("No machine `web3` waits"));
+        // Too short to name a node by.
+        assert!(error("0303030").contains("No machine"));
+    }
+
+    #[test]
+    fn approve_refuses_a_conflict() {
+        let entries = [waiting(1, "web1", true), waiting(2, "web1", true)];
+        for machine in ["web1", "01010101"] {
+            let error = choose(&entries, machine).unwrap_err().to_string();
+            assert!(error.contains("Two machines used the image"), "{error}");
+        }
     }
 }

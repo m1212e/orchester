@@ -52,6 +52,10 @@ pub(crate) trait NodeApi {
     async fn sleep_node(&self, statement: Vec<u8>) -> anyhow::Result<()>;
     /// The members' power reports (D14.5).
     async fn power_states(&self) -> anyhow::Result<Vec<types::PowerReport>>;
+    /// The machines that wait for approval (D19.4).
+    async fn pending_nodes(&self) -> anyhow::Result<Vec<types::PendingEntry>>;
+    /// Makes the node a join token is for a member (D19.4).
+    async fn admit_node(&self, token: String) -> anyhow::Result<()>;
 }
 
 /// The daemon on this machine, through its control socket.
@@ -137,6 +141,14 @@ impl NodeApi for ControlSocket {
 
     async fn power_states(&self) -> anyhow::Result<Vec<types::PowerReport>> {
         control::power_states(&self.0).await
+    }
+
+    async fn pending_nodes(&self) -> anyhow::Result<Vec<types::PendingEntry>> {
+        control::pending_nodes(&self.0).await
+    }
+
+    async fn admit_node(&self, token: String) -> anyhow::Result<()> {
+        control::admit_node(&self.0, token).await.map(|_| ())
     }
 }
 
@@ -301,6 +313,20 @@ impl NodeApi for IrohClient {
             .await?
         {
             ControlResponse::SleepSent => Ok(()),
+            response => unexpected(response),
+        }
+    }
+
+    async fn pending_nodes(&self) -> anyhow::Result<Vec<types::PendingEntry>> {
+        match self.request(&ControlRequest::PendingNodes).await? {
+            ControlResponse::PendingNodes { nodes } => Ok(nodes),
+            response => unexpected(response),
+        }
+    }
+
+    async fn admit_node(&self, token: String) -> anyhow::Result<()> {
+        match self.request(&ControlRequest::AdmitNode { token }).await? {
+            ControlResponse::NodeAdmitted { .. } => Ok(()),
             response => unexpected(response),
         }
     }

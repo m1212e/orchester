@@ -97,6 +97,15 @@ impl SigningKey {
 }
 
 impl RootKeyArgs {
+    /// The cluster's root key: the one that signs, or the one that made the
+    /// delegated key's token.
+    pub fn cluster_root(&self, signer: &SigningKey) -> anyhow::Result<PublicKey> {
+        match &self.token {
+            Some(path) => read_token_root(path),
+            None => Ok(signer.signer.public_key()),
+        }
+    }
+
     /// Picks the key, from `--identity` (`config.identity`) or the agent,
     /// and reads the token.
     pub fn resolve(&self, config: &AppConfig) -> anyhow::Result<SigningKey> {
