@@ -74,7 +74,8 @@ async fn plan_once(
             tracker.liveness(member)
         }
     };
-    let written = owner::plan(
+    let restarting = crate::os_update::restarting_nodes(&node.registry.os_reports().await?);
+    let written = owner::plan_around_restarts(
         &snapshot,
         &placements,
         &liveness,
@@ -84,6 +85,7 @@ async fn plan_once(
         tracker.sees_majority(&members),
         &names,
         &node_states,
+        &restarting,
     );
     let asleep: Vec<PublicKey> = members
         .iter()
@@ -128,8 +130,9 @@ async fn plan_once(
             .iter()
             .find(|p| p.container == placement.container && p.replica == placement.replica)
             .and_then(|p| p.node_id());
-        let off_draining =
-            from.is_some_and(|from| node_states.get(&from) == Some(&NodeState::Draining));
+        let off_draining = from.is_some_and(|from| {
+            node_states.get(&from) == Some(&NodeState::Draining) || restarting.contains(&from)
+        });
         if off_draining && placement.node.is_some() {
             if drained.contains_key(&placement.container) {
                 continue;

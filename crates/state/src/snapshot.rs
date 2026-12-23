@@ -42,6 +42,18 @@ pub struct Snapshot {
     /// turned out `Invalid`: the next change must be numbered above it, or
     /// it would lose to the refused one for good.
     pub last_seq: BTreeMap<ObjectKey, u64>,
+    /// How orchester-os updates itself (D19.8), once that was set.
+    pub os_updates: Option<OsUpdatesInfo>,
+}
+
+/// The policy the newest valid `SetOsUpdates` set (D19.8).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OsUpdatesInfo {
+    /// `None`: updates were turned off.
+    pub policy: Option<types::OsUpdatePolicy>,
+    pub seq: u64,
+    /// The operation that set it.
+    pub version: OpHash,
 }
 
 /// The cluster config the newest valid `ApplyClusterConfig` set (D14.3).

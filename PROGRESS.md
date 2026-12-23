@@ -831,3 +831,8 @@ delete earlier entries. Format:
 ## 2026-12-23 — D19.7: Update one node
 - `helper::system` writes a signed release into the unused slot and starts it on trial; `os healthy` makes it stay. `os sign-release` makes the manifest.
 - Next: D19.8.
+
+## 2026-12-23 — D19.8: The cluster updates itself
+- `cluster os-updates` sets the signed policy. `daemon::os_update` decides without side effects who updates when; `checker` finds releases, `updater` installs them.
+- Nodes with orchester-os don't take part in `cluster upgrade`: their binary comes with the system.
+- Next: D19.9 and D19.10.

@@ -295,6 +295,12 @@ impl Remote {
         op::decode_hex(&text, "list of members")
     }
 
+    /// Asks the remote node how orchester-os updates itself (D19.8).
+    pub fn os_updates(&self) -> anyhow::Result<types::OsUpdateStatus> {
+        let text = self.run(&format!("{} op os-updates --local", self.bin), None)?;
+        op::decode_hex(&text, "update status")
+    }
+
     /// Asks the remote node for the members' version reports (D12.4).
     pub fn upgrade_status(&self) -> anyhow::Result<Vec<types::VersionEntry>> {
         let text = self.run(&format!("{} op upgrade-status --local", self.bin), None)?;

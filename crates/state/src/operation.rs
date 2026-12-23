@@ -8,7 +8,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 use types::{
-    ClusterConfig, Container, ContainerPath, NodeState, Pin, SecretPath, SpacePath, UpgradeBinary,
+    ClusterConfig, Container, ContainerPath, NodeState, OsUpdatePolicy, Pin, SecretPath, SpacePath,
+    UpgradeBinary,
 };
 
 use crate::Hlc;
@@ -234,6 +235,12 @@ pub enum Operation {
     /// Sets the cluster's config from `cluster.rhai` (D14.3): the power
     /// policy of each node.
     ApplyClusterConfig { config: ClusterConfig, seq: u64 },
+    /// Lets the nodes that run orchester-os update themselves (D19.8), or
+    /// with `None` stops that.
+    SetOsUpdates {
+        policy: Option<OsUpdatePolicy>,
+        seq: u64,
+    },
 }
 
 #[cfg(test)]

@@ -117,6 +117,8 @@ pub enum ControlRequest {
     PendingNodes,
     /// Makes the node of a join token (its text) a member (D19.3).
     AdmitNode { token: String },
+    /// Asks how orchester-os updates itself (D19.8).
+    OsUpdates,
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -227,6 +229,10 @@ pub enum ControlResponse {
     },
     NodeAdmitted {
         node_id: [u8; 32],
+    },
+    /// The policy, the releases and the nodes (D19.8).
+    OsUpdates {
+        status: crate::OsUpdateStatus,
     },
 }
 

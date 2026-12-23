@@ -167,6 +167,12 @@ impl AppConfig {
         Path::new(&self.data_dir).join("incoming")
     }
 
+    /// Where a node keeps what it needs for an update of orchester-os
+    /// (D19.8).
+    pub fn os_update_path(&self) -> PathBuf {
+        Path::new(&self.data_dir).join("os-update")
+    }
+
     /// The marker a node writes before it restarts into a new binary
     /// (D12.4).
     pub fn upgrade_attempt_path(&self) -> PathBuf {

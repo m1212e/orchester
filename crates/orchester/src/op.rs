@@ -74,6 +74,11 @@ pub enum OpCommand {
         #[arg(long, required = true, help = "Ask the daemon on this machine")]
         local: bool,
     },
+    /// print how orchester-os updates itself, encoded (D19.8).
+    OsUpdates {
+        #[arg(long, required = true, help = "Ask the daemon on this machine")]
+        local: bool,
+    },
     /// print the members' version reports, encoded (D12.4).
     UpgradeStatus {
         #[arg(long, required = true, help = "Ask the daemon on this machine")]
@@ -126,6 +131,9 @@ pub async fn handle(command: &OpCommand, config: &AppConfig) -> anyhow::Result<(
         }
         OpCommand::NodeStatus { .. } => {
             println!("{}", encode_hex(&control::node_status(&socket).await?));
+        }
+        OpCommand::OsUpdates { .. } => {
+            println!("{}", encode_hex(&control::os_updates(&socket).await?));
         }
         OpCommand::UpgradeStatus { .. } => {
             println!("{}", encode_hex(&control::upgrade_status(&socket).await?));
@@ -333,6 +341,7 @@ pub(crate) fn format_object(object: &ObjectKey) -> String {
         ObjectKey::Secret(path) => format!("secret:{path}"),
         ObjectKey::Upgrade => "upgrade:".to_owned(),
         ObjectKey::ClusterConfig => "cluster-config:".to_owned(),
+        ObjectKey::OsUpdates => "os-updates:".to_owned(),
     }
 }
 
@@ -351,8 +360,9 @@ pub(crate) fn parse_object(text: &str) -> anyhow::Result<ObjectKey> {
         Some(("secret", path)) => Ok(ObjectKey::Secret(path.parse()?)),
         Some(("upgrade", "")) => Ok(ObjectKey::Upgrade),
         Some(("cluster-config", "")) => Ok(ObjectKey::ClusterConfig),
+        Some(("os-updates", "")) => Ok(ObjectKey::OsUpdates),
         _ => anyhow::bail!(
-            "Not an object: `{text}`. Expected deployment:<root>, key:<name>, pin:<space>/<name>, node-state:<node id>, secrets-key:, secret:[<space>/]<name>, upgrade: or cluster-config:."
+            "Not an object: `{text}`. Expected deployment:<root>, key:<name>, pin:<space>/<name>, node-state:<node id>, secrets-key:, secret:[<space>/]<name>, upgrade:, cluster-config: or os-updates:."
         ),
     }
 }

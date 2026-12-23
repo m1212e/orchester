@@ -123,6 +123,8 @@ fn anchor_of(winners: &[&Candidate]) -> Option<OpHash> {
             Operation::Upgrade { .. } => return None,
             // Each sets the whole config.
             Operation::ApplyClusterConfig { .. } => return None,
+            // Each sets the whole policy.
+            Operation::SetOsUpdates { .. } => return None,
         }
     }
     None
@@ -140,7 +142,8 @@ fn always_kept(operation: &Operation) -> bool {
         | Operation::SetNodeState { .. }
         | Operation::SetSecret { .. }
         | Operation::DeleteSecret { .. }
-        | Operation::ApplyClusterConfig { .. } => false,
+        | Operation::ApplyClusterConfig { .. }
+        | Operation::SetOsUpdates { .. } => false,
         // Whether one is valid depends on the ones before it (a hotfix after
         // a rollback on the rollback, that on the upgrade it goes back to),
         // so dropping an old one could bring a broken version back.

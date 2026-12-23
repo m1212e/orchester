@@ -95,7 +95,7 @@ pub fn right_of(operation: &Operation) -> Option<&'static str> {
         | Operation::SetSecret { .. }
         | Operation::DeleteSecret { .. } => Some("secrets"),
         Operation::RegisterKey { .. } | Operation::RevokeKey { .. } => None,
-        Operation::Upgrade { .. } => Some("upgrade"),
+        Operation::Upgrade { .. } | Operation::SetOsUpdates { .. } => Some("upgrade"),
         Operation::ApplyClusterConfig { .. } => Some("cluster-config"),
     }
 }
@@ -129,7 +129,8 @@ pub fn touched_spaces(operation: &Operation) -> Vec<SpacePath> {
         | Operation::SetNodeState { .. }
         | Operation::SetSecretsKey { .. }
         | Operation::Upgrade { .. }
-        | Operation::ApplyClusterConfig { .. } => vec![],
+        | Operation::ApplyClusterConfig { .. }
+        | Operation::SetOsUpdates { .. } => vec![],
     }
 }
 
@@ -156,7 +157,8 @@ pub fn needs_host_access(operation: &Operation) -> bool {
         | Operation::SetSecret { .. }
         | Operation::DeleteSecret { .. }
         | Operation::Upgrade { .. }
-        | Operation::ApplyClusterConfig { .. } => false,
+        | Operation::ApplyClusterConfig { .. }
+        | Operation::SetOsUpdates { .. } => false,
     }
 }
 

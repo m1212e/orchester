@@ -1342,7 +1342,7 @@ done_when = [
     "just check",
     "just os-test rollout",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D19.9"

@@ -3,6 +3,8 @@
 //! back. `orchester cluster apply` and `show` (D14.3): the cluster's own
 //! config from `cluster.rhai`.
 
+mod os_updates;
+
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use orchester_config::AppConfig;
@@ -16,11 +18,14 @@ use crate::node_api::{ControlSocket, NodeApi};
 use crate::ops;
 use crate::remote::{Remote, TargetArgs, on_any_node};
 use crate::root_key::RootKeyArgs;
+pub(crate) use os_updates::os_text;
 
 #[derive(Subcommand, Debug)]
 pub enum ClusterCommand {
     /// upgrade the orchester binary on all nodes, one at a time.
     Upgrade(UpgradeArgs),
+    /// update orchester-os on the nodes that run it, one at a time.
+    OsUpdates(os_updates::OsUpdatesArgs),
     /// apply a cluster.rhai: the power policy of each node.
     Apply(ApplyArgs),
     /// show the applied cluster config.
@@ -75,6 +80,7 @@ pub struct UpgradeAction {
 
 pub async fn handle(command: &ClusterCommand, config: &AppConfig) -> anyhow::Result<()> {
     match command {
+        ClusterCommand::OsUpdates(args) => os_updates::handle(args, config).await,
         ClusterCommand::Apply(args) => apply(args, config).await,
         ClusterCommand::Show(args) => show(args, config).await,
         ClusterCommand::Upgrade(args) => {
