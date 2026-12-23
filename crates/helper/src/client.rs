@@ -30,9 +30,10 @@ fn time_limit(request: &HelperRequest) -> Duration {
     const USUAL: Duration = Duration::from_secs(60);
     match request {
         // Creating a container may pull the image into its namespace.
-        HelperRequest::PullImage { .. } | HelperRequest::CreateContainer { .. } => {
-            Duration::from_secs(30 * 60)
-        }
+        // A new system is about 500 MB to write.
+        HelperRequest::PullImage { .. }
+        | HelperRequest::CreateContainer { .. }
+        | HelperRequest::InstallSystem { .. } => Duration::from_secs(30 * 60),
         HelperRequest::Stop { timeout_secs, .. } => {
             USUAL + Duration::from_secs((*timeout_secs).into())
         }

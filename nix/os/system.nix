@@ -135,6 +135,9 @@ in
     "nft_fib_inet"
     "nft_masq"
     "nft_reject_inet"
+    # To read and write the ESP.
+    "nls_cp437"
+    "nls_iso8859-1"
     "overlay"
     "tun"
     "veth"

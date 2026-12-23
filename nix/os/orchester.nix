@@ -111,6 +111,33 @@ in
     };
   };
 
+  # A new version may stay once the node works again; else the machine
+  # restarts, and after three tries it is back on the version before (D19.7).
+  # Later starts never wait for this: an unreachable cluster is no reason to
+  # restart.
+  systemd.services.orchester-healthy = {
+    description = "Check of a new version of the system";
+    requiredBy = [ "boot-complete.target" ];
+    before = [ "boot-complete.target" ];
+    after = [
+      "containerd.service"
+      "orchester.service"
+      "orchester-helper.service"
+    ];
+    unitConfig = {
+      ConditionPathExists = "/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+      FailureAction = "reboot";
+    };
+    inherit environment;
+    serviceConfig = unprivileged // {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = "${orchester}/bin/orchester os healthy";
+      # Longer than it waits itself.
+      TimeoutStartSec = "12min";
+    };
+  };
+
   # The daemon has no login session, so logind asks polkit whether it may
   # suspend the machine (§19).
   security.polkit = {

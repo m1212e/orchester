@@ -16,6 +16,7 @@ pub mod release;
 pub mod seccomp;
 pub mod server;
 pub mod service;
+pub mod system;
 pub mod wireguard;
 
 pub use client::request;

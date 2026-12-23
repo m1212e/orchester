@@ -4,13 +4,13 @@ use anyhow::Context;
 use daemon::enroll::Seed;
 use std::fmt;
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-use super::{efi, partitions};
 use crate::image::seed;
+use helper::system::disk::{self, SYS, partition};
+use helper::system::efi;
 
-const SYS: &str = "/sys/class/block";
 const IDS: &str = "/dev/disk/by-id";
 
 /// The disk whose boot loader was started.
@@ -55,19 +55,11 @@ pub(super) fn started() -> anyhow::Result<StartedDisk> {
     let esp = esp
         .canonicalize()
         .with_context(|| format!("There is no partition {}", esp.display()))?;
-    // `/sys/class/block/sda1` leads to `…/block/sda/sda1`.
-    let sys = Path::new(SYS)
-        .join(esp.file_name().context("The partition has no name")?)
-        .canonicalize()?;
-    let name = sys
-        .parent()
-        .and_then(Path::file_name)
-        .context("The partition is on no disk")?
-        .to_string_lossy()
-        .into_owned();
+    let name = esp.file_name().context("The partition has no name")?;
+    let name = disk::disk_of(&name.to_string_lossy())?;
     Ok(StartedDisk {
         removable: removable(&Path::new(SYS).join(&name))?,
-        has_state: partition(&name, partitions::STATE)?.is_some(),
+        has_state: partition(&name, disk::STATE)?.is_some(),
         name,
     })
 }
@@ -90,8 +82,8 @@ pub(super) fn others(started: &str, seed: Option<&Seed>) -> anyhow::Result<Vec<D
             // A card reader without a card.
             continue;
         }
-        let installed = partition(&name, partitions::SEED)?.is_some()
-            && partition(&name, partitions::STORE)?.is_some();
+        let installed =
+            partition(&name, disk::SEED)?.is_some() && partition(&name, disk::STORE)?.is_some();
         // A seed that cannot be read is not the same one.
         let same_seed =
             installed && seed.is_some() && seed_on(&name).ok().flatten().as_ref() == seed;
@@ -164,51 +156,9 @@ fn empty(name: &str) -> anyhow::Result<bool> {
     Ok(output.status.code() == Some(2) && output.stdout.is_empty())
 }
 
-/// The device of the disk's partition with this label.
-pub(super) fn partition(disk: &str, label: &str) -> anyhow::Result<Option<PathBuf>> {
-    Ok(find(disk, label)?.map(|(name, _)| Path::new("/dev").join(name)))
-}
-
-pub(super) fn partition_number(disk: &str, label: &str) -> anyhow::Result<Option<u32>> {
-    Ok(find(disk, label)?.map(|(_, number)| number))
-}
-
-/// The name and number of a partition. Its label is read from the partition
-/// table: the kernel does not know those of partitions that `systemd-repart`
-/// just added.
-fn find(disk: &str, label: &str) -> anyhow::Result<Option<(String, u32)>> {
-    let Some(labelled) = number_of(File::open(Path::new("/dev").join(disk))?, label) else {
-        return Ok(None);
-    };
-    for entry in std::fs::read_dir(Path::new(SYS).join(disk))? {
-        let entry = entry?;
-        let Ok(number) = std::fs::read_to_string(entry.path().join("partition")) else {
-            continue;
-        };
-        if number.trim().parse() == Ok(labelled) {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            return Ok(Some((name, labelled)));
-        }
-    }
-    anyhow::bail!("The kernel does not know partition {labelled} of {disk}")
-}
-
-/// The number of the partition with this label. A disk without a partition
-/// table that can be read has none.
-fn number_of(disk: File, label: &str) -> Option<u32> {
-    let table = gpt::GptConfig::new()
-        .writable(false)
-        .open_from_device(disk)
-        .ok()?;
-    let mut partitions = table.partitions().iter();
-    partitions
-        .find(|(_, partition)| partition.name == label)
-        .map(|(number, _)| *number)
-}
-
 /// The seed on the disk's seed partition, if there is one.
 pub(super) fn seed_on(disk: &str) -> anyhow::Result<Option<Seed>> {
-    if partition(disk, partitions::SEED)?.is_none() {
+    if partition(disk, disk::SEED)?.is_none() {
         return Ok(None);
     }
     seed::read(&mut File::open(Path::new("/dev").join(disk))?)

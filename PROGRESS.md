@@ -827,3 +827,7 @@ delete earlier entries. Format:
 - Found by the image tests: `systemd-repart` adds partitions without telling the kernel their labels, so labels are read from the partition table. And the `fatfs` crate rejects the image's own seed file system, so writing a seed formats it anew. Without the internet a node that just joined never finished its first sync: `relay::keep_map` dropped the addresses from its join ticket.
 - The users of the image are static, each with a fixed id. Otherwise udev, the setup and `/var` wait for each other.
 - Next: D19.7.
+
+## 2026-12-23 — D19.7: Update one node
+- `helper::system` writes a signed release into the unused slot and starts it on trial; `os healthy` makes it stay. `os sign-release` makes the manifest.
+- Next: D19.8.
