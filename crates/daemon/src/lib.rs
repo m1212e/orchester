@@ -218,6 +218,12 @@ async fn run_until_on(
         anyhow::bail!("{REMOVED}");
     }
     gate.set_members(node_registry.clone());
+    // `relay::keep_map` replaces the endpoint's address lookups, the one that
+    // iroh-docs added for the ticket's peers too. Without this only n0's
+    // lookup could find them, so no node could join without the internet.
+    for peer in first_sync.iter().flat_map(|sync| sync.peers()) {
+        lookup.add_endpoint_info(peer.clone());
+    }
     // The members' addresses as this node last synced them, before gossip
     // and the documents dial the members by id: a restarted node (an
     // upgrade, D12.3) otherwise finds no address for them and does not

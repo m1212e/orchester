@@ -23,6 +23,8 @@
       subprocess.run([
         "${nodes.machine.virtualisation.qemu.package}/bin/qemu-img", "create", "-f", "qcow2",
         "-b", "${nodes.machine.system.build.image}/${nodes.machine.image.filePath}", "-F", "raw", disk.name,
+        # Room for the second slot and `state`.
+        "8G",
       ], check=True)
       os.environ["NIX_DISK_IMAGE"] = disk.name
 
@@ -38,6 +40,9 @@
         machine.fail("touch /nix/store/x")
         machine.fail("touch /usr/x")
         machine.succeed(". /etc/os-release && test \"$IMAGE_VERSION\" = ${os.config.system.image.version}")
+
+      with subtest("`/var` is the disk's state partition"):
+        assert machine.succeed("findmnt -no SOURCE,FSTYPE /var").split() == ["/dev/mapper/state", "ext4"]
 
       with subtest("containerd answers"):
         machine.succeed("test -S /run/containerd/containerd.sock")

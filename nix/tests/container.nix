@@ -79,6 +79,8 @@
       subprocess.run([
         "${nodes.machine.virtualisation.qemu.package}/bin/qemu-img", "create", "-f", "qcow2",
         "-b", "${nodes.machine.system.build.image}/${nodes.machine.image.filePath}", "-F", "raw", disk.name,
+        # Room for the second slot and `state`.
+        "8G",
       ], check=True)
 
       registry.start()
