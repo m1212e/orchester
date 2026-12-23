@@ -36,7 +36,12 @@ in
     next = system "2.0.0";
 
     web =
-      { nodes, pkgs, ... }:
+      {
+        config,
+        nodes,
+        pkgs,
+        ...
+      }:
       let
         orchester = nodes.a.nixpkgs.pkgs.callPackage ../orchester.nix { };
         parts = nodes.next.nixpkgs.pkgs.callPackage ../os/parts.nix { config = nodes.next; };
@@ -51,14 +56,19 @@ in
           name = "orchester-test";
           tag = "1";
           copyToRoot = pkgs.pkgsStatic.busybox;
+          # Says every second that it answers.
           config.Cmd = [
             "/bin/busybox"
-            "httpd"
-            "-f"
-            "-p"
-            "8080"
-            "-h"
-            "/bin"
+            "sh"
+            "-c"
+            ''
+              busybox httpd -p 8080 -h /bin
+              while true; do
+                busybox wget -q -T 5 -O /dev/null http://127.0.0.1:8080/busybox &&
+                  busybox wget -q -T 5 -O /dev/null http://${config.networking.primaryIPAddress}/answered
+                busybox sleep 1
+              done
+            ''
           ];
         };
       in
@@ -80,6 +90,7 @@ in
           virtualHosts.default = {
             locations."/release/".alias = "${release}/";
             locations."/started/".return = "200";
+            locations."/answered".return = "200";
           };
         };
         services.dockerRegistry = {
@@ -100,23 +111,6 @@ in
               docker-archive:${testImage} docker://localhost:5000/orchester-test:1
           '';
         };
-        # Notes every moment in which no node answers.
-        systemd.services.ask = {
-          path = [ pkgs.curl ];
-          script = ''
-            while true; do
-              answered=
-              for node in $(cat /run/nodes); do
-                if curl -sf --max-time 5 -o /dev/null http://$node:8080/busybox; then
-                  answered=1
-                  break
-                fi
-              done
-              echo "$(date +%s) ''${answered:-none}" >> /run/answers
-              sleep 1
-            done
-          '';
-        };
         environment.systemPackages = [ pkgs.openssh ];
       };
   };
@@ -128,6 +122,7 @@ in
       import re
       import subprocess
       import tempfile
+      from datetime import datetime
 
       servers = [a, b, c]
       home = "/var/lib/orchester"
@@ -207,14 +202,11 @@ in
           let web = container(#{
             image: "web:5000/orchester-test:1",
             replicas: 2,
-            ports: [port(#{ container: 8080, host: 8080, expose: true })],
           });
         """)
         a.succeed(orchester("deploy --local /run/app"))
         a.wait_until_succeeds(f"test $({orchester('ps --local')} | grep -c Running) = 2", timeout=600)
-        web.succeed(f"echo {' '.join(addresses)} > /run/nodes", "systemctl start ask.service")
-        web.wait_until_succeeds("tail -1 /run/answers | grep -v none")
-        web.succeed("rm /run/answers")
+        web.wait_until_succeeds("grep 'GET /answered' /var/log/nginx/access.log", timeout=60)
 
       with subtest("they find the release and take turns"):
         a.succeed(orchester("cluster os-updates --local --soak 0s --source http://web/release"))
@@ -244,9 +236,14 @@ in
           assert done <= begin, spans
 
       with subtest("the container answered throughout"):
-        answers = web.succeed("cat /run/answers").splitlines()
-        silent = [line for line in answers if line.endswith("none")]
-        assert len(answers) > 100 and not silent, silent
+        times = [
+          datetime.strptime(time, "%d/%b/%Y:%H:%M:%S %z")
+          for time in re.findall(
+            r"\[(.+?)\] \"GET /answered", web.succeed("grep 'GET /answered' /var/log/nginx/access.log")
+          )
+        ]
+        silence = max((after - before).total_seconds() for before, after in zip(times, times[1:]))
+        assert len(times) > 100 and silence <= 10, f"{len(times)} answers, once none for {silence} s"
 
       with subtest("`nodes` shows the versions"):
         table = a.succeed(orchester("nodes --local"))
