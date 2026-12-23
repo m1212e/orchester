@@ -1,0 +1,38 @@
+# The node image orchester-os (orchester.md §27).
+#
+#   nix build -f nix image        the disk image
+#   nix build -f nix tests.boot   one image test (`just os-test boot`)
+{
+  nixpkgs ? import ./nixpkgs.nix,
+}:
+let
+  pkgs = import nixpkgs { system = "x86_64-linux"; };
+  inherit (pkgs) lib;
+  orchester = pkgs.callPackage ./orchester.nix { };
+  # Every NixOS module of the image, without the disk layout.
+  modules = [
+    ./os/system.nix
+    { _module.args = { inherit orchester; }; }
+  ];
+  os = import (nixpkgs + "/nixos/lib/eval-config.nix") {
+    system = null;
+    modules = modules ++ [
+      ./os/image.nix
+      ./os/closure.nix
+      { nixpkgs.pkgs = pkgs; }
+    ];
+  };
+  test = file: pkgs.testers.runNixOSTest (import file { inherit modules os; });
+in
+{
+  inherit orchester;
+  inherit (os.config.system.build) image;
+  # What an update needs: both store partitions, their root hash and the UKI.
+  system-parts = pkgs.callPackage ./os/parts.nix { inherit (os) config; };
+  tests = lib.recurseIntoAttrs (
+    lib.mapAttrs' (name: _: {
+      name = lib.removeSuffix ".nix" name;
+      value = test (./tests + "/${name}");
+    }) (builtins.readDir ./tests)
+  );
+}

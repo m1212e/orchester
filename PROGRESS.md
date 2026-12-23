@@ -784,3 +784,10 @@ delete earlier entries. Format:
 - Verdict: works with changes (`docs/findings/S5.md`, proof in `spikes/s5/`). In QEMU with OVMF and swtpm: install from a stick, LUKS2 `/var` sealed to the TPM, update that still opens it, rollback after three failed starts, own Secure Boot keys.
 - Found on the way: a version that ends in emergency mode never rolls back unless `emergency.service` restarts the machine; a stick and the disk it installed share the store's partition UUIDs; NixOS leaves the PCR phases and the stub's tmpfiles rule out.
 - Next: D19.1. The findings list what changes in the specs of D19.1, D19.6, D19.7, D19.9 and D19.11; D19.6, D19.7 and D19.9 stay blocked until Felix has checked them.
+
+## 2026-12-23 — D19.1: Build and boot the node image
+- `nix/`: the orchester binary, the image (ESP, seed, first slot with dm-verity), `system-parts` for updates, and the image test `boot`. CI's `os` job runs it from now on.
+- What S5 found is in: emergency mode restarts, the machine id comes from the firmware, room behind the first slot.
+- `system-parts` is 466 MiB (question above 600).
+- Without `/dev/kvm`, `nix build` refuses the image tests. Build `-A tests.boot.driver` and start its `nixos-test-driver`; that takes about 5 minutes.
+- Next: D19.2 and D19.3.
