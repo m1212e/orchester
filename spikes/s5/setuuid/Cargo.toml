@@ -1,0 +1,10 @@
+[package]
+name = "setuuid"
+version = "0.0.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+gpt = "4.1.0"
+uuid = "1"

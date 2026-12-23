@@ -779,3 +779,8 @@ delete earlier entries. Format:
 ## 2026-12-22 17:55 UTC — A starting node answers only once it read its state
 - CI on 333356d: `redeploy_counts_a_restart` deployed while node1 was still starting on the slow runner, and `op submit` failed with "has not received the cluster's state document yet": the control socket opens before the state is folded. Requests that need the state (also those over iroh, whose session check needs the revoked keys) now wait up to 30 s for it. This also fixes "No upgrade published" from a node that just restarted (noted as not fixed on 2026-12-22 03:58).
 - Test: `cluster_state::tests::requests_wait_until_a_starting_node_opened_its_state`.
+
+## 2026-12-23 13:55 UTC — S5: encrypted state, A/B slots and boot counting
+- Verdict: works with changes (`docs/findings/S5.md`, proof in `spikes/s5/`). In QEMU with OVMF and swtpm: install from a stick, LUKS2 `/var` sealed to the TPM, update that still opens it, rollback after three failed starts, own Secure Boot keys.
+- Found on the way: a version that ends in emergency mode never rolls back unless `emergency.service` restarts the machine; a stick and the disk it installed share the store's partition UUIDs; NixOS leaves the PCR phases and the stub's tmpfiles rule out.
+- Next: D19.1. The findings list what changes in the specs of D19.1, D19.6, D19.7, D19.9 and D19.11; D19.6, D19.7 and D19.9 stay blocked until Felix has checked them.
