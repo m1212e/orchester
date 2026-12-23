@@ -113,6 +113,10 @@ pub enum ControlRequest {
     SleepNode { statement: Vec<u8> },
     /// Asks for the members' power reports (D14.5).
     PowerStates,
+    /// Asks for the machines that wait for approval (D19.3).
+    PendingNodes,
+    /// Makes the node of a join token (its text) a member (D19.3).
+    AdmitNode { token: String },
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -216,6 +220,13 @@ pub enum ControlResponse {
     /// The members' power reports (D14.5).
     PowerStates {
         reports: Vec<crate::PowerReport>,
+    },
+    /// Sorted by name (D19.3).
+    PendingNodes {
+        nodes: Vec<crate::PendingEntry>,
+    },
+    NodeAdmitted {
+        node_id: [u8; 32],
     },
 }
 

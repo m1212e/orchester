@@ -7,6 +7,7 @@ mod containers;
 mod content;
 pub mod control;
 mod dns;
+pub mod enroll;
 mod gate;
 mod gossip;
 mod health;
@@ -168,7 +169,7 @@ async fn run_until_on(
     // Joining is how a node becomes a member, and a removed node can only
     // be told over an open protocol, so only those are open to everyone;
     // clients prove themselves with a session (D0.1).
-    let gate = MembershipGate::new(&[join::ALPN, removal::ALPN, client::ALPN]);
+    let gate = MembershipGate::new(&[join::ALPN, enroll::ALPN, removal::ALPN, client::ALPN]);
 
     // The members' reported addresses, so every member is dialable by its
     // id alone (D2.1).
@@ -370,6 +371,13 @@ async fn run_until_on(
                 registry: node_registry.clone(),
                 limit: ConnectionLimit::new(MAX_OPEN_REQUESTS),
             },
+        )
+        .accept(
+            enroll::ALPN,
+            enroll::EnrolProtocol::new(
+                node_registry.clone(),
+                ConnectionLimit::new(MAX_OPEN_REQUESTS),
+            ),
         )
         .accept(
             removal::ALPN,
