@@ -839,7 +839,7 @@ A probe image (NixOS 26.11, systemd 262.2, kernel 6.18.70, containerd 2.4.1) boo
 - There is no shell, SSH server, Nix, Perl, Python, sudo or login. The build fails if bash or Perl gets into the system.
 - Open ports: iroh (11204/udp), WireGuard (51820/udp), a member relay's ports, and what a placement asks for.
 - The daemon runs as the system user `orchester`, not as a user service (§4). Only `orchester-helper` and the short-lived setup are root (§16).
-- `orchester nodes` shows what protects a node: a node without a TPM or Secure Boot joins and is marked, unless its image was written with `--require-tpm` or `--require-secure-boot`.
+- `orchester nodes` shows what protects a node: a node without a TPM or Secure Boot joins and is marked, unless its image was written with `--require-tpm` or `--require-secure-boot`. Without a TPM `state` is not protected at all, so the node is shown as not encrypted. A TPM without Secure Boot protects a disk that is taken out, not a server that is taken whole.
 
 ### Joining
 
@@ -3096,8 +3096,8 @@ module needs iptables.
 Steps:
 
 1. `nix/nixpkgs.nix` and `nix/default.nix` as above. `orchester`: `rustPlatform.buildRustPackage` with `cargoLock.lockFile = ../Cargo.lock`, `protobuf` as a native build input, `doCheck = false` (CI's `check` job runs the tests). nixpkgs 26.11 has Rust 1.99, the workspace 1.100; if the code needs the newer one, that is a question.
-2. `nix/os/image.nix`: partitions of §27 with ESP 512 MiB, `store` and `store-verity` minimized (erofs, `-zzstd`), `seed` (vfat, 16 MiB, empty). The second slot and `state` are created on the server (D19.6).
-3. `nix/os/system.nix`: networkd with DHCP and IPv6 autoconfiguration on every wired interface, resolved, timesyncd; an nftables rule set of our own that drops incoming traffic except the ports of §27; no getty; kernel modules for common server disks and NICs plus `wireguard`, `tun`, `veth`, `overlay`, `nf_tables`; `security.lockKernelModules` once they are loaded; redistributable firmware for NICs only.
+2. `nix/os/image.nix`: partitions of §27 with ESP 512 MiB, `store` and `store-verity` minimized (erofs, `-zzstd`), `seed` (vfat, 16 MiB, empty). The second slot and `state` are created on the server (D19.6). Room stays behind `store` (`PaddingMinBytes`), so that the slot can grow there. The image's own UKI has no tries: on a stick they would count down with every start.
+3. `nix/os/system.nix`: networkd with DHCP and IPv6 autoconfiguration on every wired interface, resolved, timesyncd; an nftables rule set of our own that drops incoming traffic except the ports of §27; no getty; kernel modules for common server disks and NICs plus `wireguard`, `tun`, `veth`, `overlay`, `nf_tables`; `security.lockKernelModules` once they are loaded; redistributable firmware for NICs only; `systemd.machine_id=firmware` on the kernel command line; `emergency.service` restarts the machine, in the initrd too, because boot counting needs a restart and nobody can log in.
 4. `nix/tests/boot.nix`.
 
 Image test `boot`: the image reaches `multi-user.target` with no failed unit; `/usr` is a verity device; writing to `/nix/store` and `/usr` fails; containerd answers; no listening TCP port but orchester's; the system closure has no path matching `bash`, `perl`, `python` or `openssh`.
@@ -3197,7 +3197,7 @@ Tests (write first):
 
 **First start: disk, encryption, seed.**
 
-Waits for S5; the supervised check after it adjusts these steps.
+Adjusted to what S5 found (`docs/findings/S5.md`).
 
 Steps:
 
@@ -3207,10 +3207,18 @@ Steps:
    - *Install*: started from a removable disk with a seed: copy the system and the seed to the target disk, wipe the stick's seed, set the boot entry, restart.
    - *Hand over*: started from a stick without a seed, and an internal disk holds orchester-os: boot that one.
    - *Refuse*: anything else; the reason goes to the console and the setup stops.
+
+   The disk it works on is the one whose ESP was started: the EFI variable `LoaderDevicePartUUID` holds that partition's UUID. A stick and the disk it installed have the same store UUIDs, so a udev rule in the initrd lets only the started disk offer its store (`ID_PART_GPT_AUTO_ROOT_DISK`, see `spikes/s5/default.nix`).
 2. The target of *Install* is the seed's `disk`, else the only internal disk without a partition table or file system. Two such disks, or none, refuse. With `disk` set the disk is overwritten: naming it was the approval.
 3. Copy the seed to `/var/lib/orchester/seed.toml`, sync, then overwrite the whole seed partition with zeros.
 4. The host name is the seed's `name`, a static network goes to `/run/systemd/network/`; both are kept in `/var/lib/orchester-os/` and set again on each boot.
-5. `state` is LUKS2 as S5 found. `require_tpm` and `require_secure_boot` refuse before anything is written.
+5. `state` is LUKS2, made by `systemd-repart` and opened by `systemd-cryptsetup`:
+   - With a TPM its key is bound to the signed PCR 11 policy of the phase `enter-initrd:leave-initrd`, and to PCR 7 only when Secure Boot is on. This needs `boot.initrd.systemd.tpm2.pcrphases.enable`, `systemd.tpm2.pcrphases.enable` and systemd's `20-systemd-stub.conf` in the initrd. Until D19.9 the policy is signed with a throwaway key from `nix/tests/keys/`.
+   - The setup uses the TPM only if the EFI variable `StubPcrKernelImage` exists: a firmware that does not know its TPM measured nothing, although `/dev/tpmrm0` is there.
+   - Without a TPM the key is empty. That protects nothing and only keeps one layout, so the setup says on the console that the node is not encrypted, and `orchester nodes` shows it (D19.8).
+6. `/var` is a `systemd.mounts` unit, not a `fileSystems` entry (those are mounted in the initrd). Its device unit has `JobRunningTimeoutSec=infinity`, since installing takes longer than 90 s.
+7. *Install* copies both store partitions with `CopyBlocks`, sets their UUIDs from `usrhash=`, uses `--seed=random` so the new ESP gets a UUID of its own, fills the ESP with `CopyFiles=/boot:/`, and makes the boot entry and `BootNext` with `efibootmgr`.
+8. `require_tpm` and `require_secure_boot` refuse before anything is written.
 
 Tests (write first, `orchester os::setup::tests`):
 
@@ -3226,12 +3234,12 @@ Tests (write first, `orchester os::setup::tests`):
 
 **Update one node.**
 
-Waits for S5; the supervised check after it adjusts these steps.
+Adjusted to what S5 found (`docs/findings/S5.md`).
 
 Steps:
 
-1. Append `HelperRequest::InstallSystem { manifest: Vec<u8> /* postcard SignedManifest */, dir: String }` and `HelperRequest::SystemStatus`, `HelperRequest::RestartSystem`; responses `Done` and an appended `HelperResponse::SystemStatus { version: String, other: Option<String>, counting: bool, tpm: bool, secure_boot: bool }`. On a machine that is not orchester-os they fail with "This machine does not run orchester-os".
-2. `InstallSystem` (`crates/helper/src/system.rs`): verify the manifest with the built-in release key; refuse another target and a version that is not newer than the running one; open the files in `dir` without following links; write `store` and `store-verity` to the inactive slot, hashing what is written; set the partition UUIDs from `roothash`; only when every hash matches, copy the UKI to the ESP with three tries. A failure leaves the ESP as it was. The ESP keeps the running and the new UKI only.
+1. Append `HelperRequest::InstallSystem { manifest: Vec<u8> /* postcard SignedManifest */, dir: String }` and `HelperRequest::SystemStatus`, `HelperRequest::RestartSystem`; responses `Done` and an appended `HelperResponse::SystemStatus { version: String, other: Option<String>, counting: bool, tpm: bool, secure_boot: bool, encrypted: bool }`. On a machine that is not orchester-os they fail with "This machine does not run orchester-os".
+2. `InstallSystem` (`crates/helper/src/system.rs`): verify the manifest with the built-in release key; refuse another target and a version that is not newer than the running one; open the files in `dir` without following links; write `store` and `store-verity` to the inactive slot, hashing what is written; set the partition UUIDs from `roothash` with the crate `gpt` (the first half is `store`'s, the second `store-verity`'s; the kernel keeps the old ones until the restart, which does no harm); only when every hash matches, copy the UKI to the ESP with three tries. A failure leaves the ESP as it was. The ESP keeps the running and the new UKI only.
 3. `orchester os healthy` (hidden) succeeds when the control socket, the helper and containerd answer and another member is alive (or there is none). `orchester-healthy.service` runs it for up to 10 min, `RequiredBy=boot-complete.target`, only while the boot is being counted, and restarts the machine when it fails. Later boots never restart for an unreachable cluster.
 4. `orchester os update --local --manifest <file> --dir <dir>` (hidden) does this on one node by hand, for the test and for recovery.
 
@@ -3276,15 +3284,15 @@ Tests (write first):
 
 **Secure Boot and signed PCR policy.**
 
-Waits for S5; the supervised check after it adjusts these steps.
+Adjusted to what S5 found (`docs/findings/S5.md`).
 
 Steps:
 
-1. `nix/os/secure-boot.nix`: sign systemd-boot and the UKI with a db key, add the enrolment files to the ESP, and sign the PCR 11 policy into the UKI. The keys are build arguments that point outside the Nix store; `nix/tests/keys/` holds throwaway ones for the tests.
-2. Signing is a step after the build, so the private keys never enter a derivation: `system-parts` is built unsigned, and `nix/sign.nix` builds a program that signs it with the key files it is given.
+1. `nix/os/secure-boot.nix`: sign systemd-boot and the UKI with a db key, add the enrolment files to the ESP with `secure-boot-enroll force`, and sign the PCR 11 policy into the UKI. `db` also holds Microsoft's UEFI CA certificates, because the firmware of network and storage cards is signed with them and a server may not start without it. A loader signed by Microsoft can start then, but not open `state`: PCR 7 records which certificate vouched for the loader. The keys are build arguments that point outside the Nix store; `nix/tests/keys/` holds throwaway ones for the tests.
+2. Signing is a step after the build, so the private keys never enter a derivation: `system-parts` is built unsigned, and `nix/sign.nix` builds a program that signs it with the key files it is given (`systemd-sbsign`, `ukify` with `SignKernel=false`). The NixOS module for Secure Boot signs inside the build, so it is not used.
 3. Bind the LUKS key to the signed policy as S5 found, and to PCR 7 once Secure Boot is on.
 
-Image test `secure-boot`: firmware in setup mode enrols the keys and starts the image; a UKI with a changed command line does not start; with Secure Boot off, that UKI starts but cannot open `state`.
+Image test `secure-boot`: firmware in setup mode enrols the keys and starts the image; a loader signed with a second key in `db` starts but cannot open `state`; a UKI with a changed command line does not start; with Secure Boot off, that UKI starts but cannot open `state`.
 
 ---
 
@@ -3316,14 +3324,15 @@ throwaway `release.pub` of D19.5; no image may be handed out before that.
 
 Steps:
 
-1. `.github/workflows/os-release.yml`: on a tag `os-v<version>`, build, sign (`nix/sign.nix`), run `just os-test`, and publish a GitHub release with `os-manifest`, the zstd-compressed image and the three `system-parts`. The keys are secrets of a protected environment that only this workflow can use; Felix approves each run.
-2. `.github/workflows/os-packages.yml`, daily:
+1. Felix creates three keys and keeps a copy of each offline: the release key, the Secure Boot keys and the key of the PCR 11 policy. **The PCR key must never get lost or be replaced at once:** the LUKS header on every node holds its public half, so after an update signed with another key no node opens `/var`. A new one is enrolled by a version still signed with the old one.
+2. `.github/workflows/os-release.yml`: on a tag `os-v<version>`, build, sign (`nix/sign.nix`), run `just os-test`, and publish a GitHub release with `os-manifest`, the zstd-compressed image and the three `system-parts`. The keys are secrets of a protected environment that only this workflow can use; Felix approves each run.
+3. `.github/workflows/os-packages.yml`, daily:
    - Build the last released tag with the newest `nixos-26.11-small` pin. That channel follows the same stable branch as `nixos-26.11`, but moves without waiting for desktop packages; our own image tests take the place of that wait. Never build from `main`, so no unreleased orchester code gets out this way.
    - Scan the closure of the last release and of the new build with `vulnix`. If the new build closes a CVE of CVSS 7 or higher, release it as a security release (`security: true`, the CVE ids in the release notes). Otherwise release once a week, and only if the closure changed.
    - Before releasing raise the patch version in `nix/os/version` and run all image tests. No approval is needed (Q81).
    - Open an issue assigned to `m1212e`, one per cause, when a build or test fails, when a CVE of CVSS 9 or higher has no fix in the branch for 3 days, and 30 days before the NixOS release loses support.
    - The keys are in two environments: one for `os-release.yml` with Felix as required reviewer, one without a reviewer that only this workflow on `main` can use.
-3. Pin every action to a commit in both workflows; a changed action could otherwise read the keys.
+4. Pin every action to a commit in both workflows; a changed action could otherwise read the keys.
 
 Done when a node in a test cluster has installed a normal and a security release of the daily workflow by itself.
 
