@@ -12,6 +12,7 @@ let
   # Every NixOS module of the image, without the disk layout.
   modules = [
     ./os/system.nix
+    ./os/orchester.nix
     { _module.args = { inherit orchester; }; }
   ];
   os = import (nixpkgs + "/nixos/lib/eval-config.nix") {

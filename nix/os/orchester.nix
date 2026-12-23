@@ -1,0 +1,105 @@
+# orchester on the node: the daemon as a user of its own and the helper as
+# root (orchester.md §16, D19.2).
+{ pkgs, orchester, ... }:
+let
+  user = "orchester";
+  uid = 900;
+  home = "/var/lib/orchester";
+in
+{
+  users.users.${user} = {
+    inherit uid home;
+    isSystemUser = true;
+    group = user;
+  };
+  users.groups.${user}.gid = uid;
+
+  environment.etc."orchester/helper.toml".source = (pkgs.formats.toml { }).generate "helper.toml" {
+    inherit user uid;
+    ip = "${pkgs.iproute2}/bin/ip";
+    nft = "${pkgs.nftables}/bin/nft";
+  };
+
+  # Not `StateDirectory` of the daemon alone: the node is set up in there
+  # before the daemon starts for the first time.
+  systemd.tmpfiles.rules = [ "d ${home} 0700 ${user} ${user}" ];
+
+  systemd.services.orchester-helper = {
+    description = "Orchester privileged helper";
+    wantedBy = [ "multi-user.target" ];
+    wants = [ "network-online.target" ];
+    requires = [ "firewall.service" ];
+    after = [
+      "containerd.service"
+      "firewall.service"
+      "network-online.target"
+    ];
+    environment.RUST_LOG = "info";
+    serviceConfig = {
+      ExecStart = "${orchester}/bin/orchester helper";
+      Restart = "always";
+      RestartSec = 2;
+    };
+  };
+
+  systemd.services.orchester = {
+    description = "Orchester daemon";
+    wantedBy = [ "multi-user.target" ];
+    wants = [
+      "network-online.target"
+      "orchester-helper.service"
+    ];
+    after = [
+      "network-online.target"
+      "orchester-helper.service"
+    ];
+    # A machine that is in no cluster yet has nothing to run.
+    unitConfig.ConditionPathExists = "${home}/data/data.db";
+    environment = {
+      HOME = home;
+      ORCHESTER_DATA_DIR = "${home}/data";
+      ORCHESTER_MANAGED = "true";
+      RUST_LOG = "info";
+    };
+    serviceConfig = {
+      ExecStart = "${orchester}/bin/orchester daemon";
+      Restart = "on-failure";
+      RestartSec = 2;
+      User = user;
+      Group = user;
+      StateDirectory = "orchester";
+      StateDirectoryMode = "0700";
+      CapabilityBoundingSet = "";
+      LockPersonality = true;
+      NoNewPrivileges = true;
+      PrivateTmp = true;
+      ProtectControlGroups = true;
+      ProtectHome = true;
+      ProtectKernelModules = true;
+      ProtectKernelTunables = true;
+      ProtectSystem = "strict";
+      RestrictSUIDSGID = true;
+    };
+  };
+
+  # The daemon has no login session, so logind asks polkit whether it may
+  # suspend the machine (§19).
+  security.polkit = {
+    enable = true;
+    extraConfig = ''
+      polkit.addRule(function (action, subject) {
+        const allowed = [
+          "org.freedesktop.login1.suspend",
+          "org.freedesktop.login1.suspend-multiple-sessions",
+          "org.freedesktop.login1.hibernate",
+          "org.freedesktop.login1.hibernate-multiple-sessions",
+          "org.freedesktop.login1.inhibit-block-sleep",
+          "org.freedesktop.login1.inhibit-delay-sleep",
+        ];
+        if (subject.user === "${user}" && allowed.indexOf(action.id) >= 0) {
+          return polkit.Result.YES;
+        }
+      });
+    '';
+  };
+}

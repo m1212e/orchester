@@ -57,6 +57,10 @@ pub struct AppConfig {
     /// Run the member relay even if no other member confirmed that this
     /// node is reachable from outside (D2.5).
     pub relay: bool,
+    /// The system this node runs on brings orchester's services and its
+    /// updates (orchester-os, §27): orchester sets up no service and does
+    /// not replace its own binary.
+    pub managed: bool,
     /// The container runtime of this node.
     pub runtime: Runtime,
     /// An OpenSSH private key file the CLI signs with instead of the SSH
@@ -96,6 +100,7 @@ impl Default for AppConfig {
             n0_services: true,
             n0_services_given: false,
             relay: false,
+            managed: false,
             runtime: Runtime::default(),
             identity: None,
             power: PowerConfig::default(),
@@ -221,6 +226,7 @@ mod tests {
             std::env::remove_var("ORCHESTER_N0_SERVICES");
             std::env::remove_var("ORCHESTER_RUNTIME");
             std::env::remove_var("ORCHESTER_RELAY");
+            std::env::remove_var("ORCHESTER_MANAGED");
         }
     }
 
@@ -278,6 +284,7 @@ mod tests {
             std::env::set_var("ORCHESTER_IROH_PORT", "4242");
             std::env::set_var("ORCHESTER_N0_SERVICES", "false");
             std::env::set_var("ORCHESTER_RUNTIME", "podman");
+            std::env::set_var("ORCHESTER_MANAGED", "true");
         }
 
         let loaded = AppConfig::load(None).unwrap();
@@ -291,6 +298,7 @@ mod tests {
         assert_eq!(loaded.iroh_port, 4242);
         assert!(!loaded.n0_services);
         assert_eq!(loaded.runtime, Runtime::Podman);
+        assert!(loaded.managed);
 
         clear_env();
     }

@@ -85,6 +85,7 @@ async fn run() -> anyhow::Result<()> {
         anyhow::bail!("orchester helper must run as root");
     }
     let config = HelperConfig::load(Path::new(helper::config::CONFIG_PATH))?;
+    helper::programs::configure(&config);
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let service = helper::service::Service::new(&config);
     tokio::spawn(helper::logs::keep_small(helper::containerd::LOG_DIR.into()));

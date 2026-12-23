@@ -12,6 +12,10 @@ table inet orchester-os {
 
     # iroh and WireGuard
     udp dport { 11204, 51820 } accept
+    # The relay for other members; nothing listens there while it is off
+    # (D2.5).
+    tcp dport 11204 accept
+    udp dport 11205 accept
     # DHCPv6 answers
     ip6 saddr fe80::/10 udp dport 546 accept
   }

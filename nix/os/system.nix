@@ -100,12 +100,15 @@ in
     "xen_blkfront"
     "xhci_pci"
   ];
+  # Everything the helper needs, too: what is missing here cannot be loaded
+  # later.
   boot.kernelModules = [
     "br_netfilter"
     "nf_conntrack"
     "nf_tables"
     "nft_chain_nat"
     "nft_ct"
+    "nft_fib_inet"
     "nft_masq"
     "nft_reject_inet"
     "overlay"

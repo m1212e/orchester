@@ -463,9 +463,6 @@ fn open_host_forward_chains() {
     }
 }
 
-/// Where `nft` may be: the helper runs no command by a name from `PATH`.
-const NFT_PATHS: &[&str] = &["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft", "/bin/nft"];
-
 /// Replaces the table with the rules for `allowed`, atomically.
 pub async fn apply(allowed: BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>) -> anyhow::Result<()> {
     apply_dual(allowed, BTreeMap::new()).await
@@ -500,14 +497,11 @@ pub async fn apply_isolation(
 async fn replace_table(
     ruleset: impl FnOnce() -> Nftables<'static> + Send + 'static,
 ) -> anyhow::Result<()> {
-    let nft = NFT_PATHS
-        .iter()
-        .find(|path| std::path::Path::new(path).exists())
-        .ok_or_else(|| anyhow::anyhow!("nftables' `nft` is not installed"))?;
+    let nft = crate::programs::nft()?;
     tokio::task::spawn_blocking(move || {
         nftables::helper::apply_ruleset_with_args(
             &ruleset(),
-            Some(*nft),
+            Some(&nft),
             nftables::helper::DEFAULT_ARGS,
         )
         .map_err(|e| anyhow::anyhow!("Could not apply the firewall: {e}"))

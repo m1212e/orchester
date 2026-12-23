@@ -309,6 +309,8 @@ mod tests {
             user: "test".into(),
             uid: nix_uid(),
             root_key: String::new(),
+            ip: None,
+            nft: None,
         };
         let serving = socket.clone();
         let handler = recorder.clone();

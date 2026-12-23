@@ -83,6 +83,27 @@ fn init_local(init_args: &InitArgs, config: &AppConfig) -> anyhow::Result<()> {
     finish_setup(db, config)
 }
 
+/// Who starts the daemon and the helper on this machine.
+#[derive(Debug, PartialEq, Eq)]
+enum Services {
+    /// Their services are part of the system (`managed`, §27).
+    OfTheSystem,
+    /// Nobody: a debug build is started by hand.
+    None,
+    /// orchester registers both.
+    Register,
+}
+
+fn services(config: &AppConfig, debug_build: bool) -> Services {
+    if config.managed {
+        Services::OfTheSystem
+    } else if debug_build {
+        Services::None
+    } else {
+        Services::Register
+    }
+}
+
 /// The last steps of setting up a node, once it has its root key: creates
 /// the node key, starts the daemon as a service and prints what another
 /// machine needs to reach the node.
@@ -105,20 +126,22 @@ pub(crate) fn finish_setup(db: Db, config: &AppConfig) -> anyhow::Result<()> {
     // The service starts the daemon, which needs the database.
     drop(db);
 
-    if cfg!(debug_assertions) {
-        tracing::info!(
+    match services(config, cfg!(debug_assertions)) {
+        Services::OfTheSystem => tracing::info!("this system brings its own orchester services"),
+        Services::None => tracing::info!(
             "skipping systemd user service registration in a debug build; \
              start the daemon manually with `orchester daemon`"
-        );
-    } else {
-        if let Err(e) = service::register_daemon_user_service() {
-            tracing::warn!(
-                error = %e,
-                "failed to register the orchester daemon as a systemd user service; \
-                 you can start it manually with `orchester daemon`"
-            );
+        ),
+        Services::Register => {
+            if let Err(e) = service::register_daemon_user_service() {
+                tracing::warn!(
+                    error = %e,
+                    "failed to register the orchester daemon as a systemd user service; \
+                     you can start it manually with `orchester daemon`"
+                );
+            }
+            crate::helper::install_for_this_user(root_key);
         }
-        crate::helper::install_for_this_user(root_key);
     }
 
     // What another machine needs to reach this node; a remote init or join
@@ -270,12 +293,23 @@ pub(crate) fn describe_key(key: &PublicKey) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_key, ensure_ed25519, only_ed25519};
+    use super::{Services, describe_key, ensure_ed25519, only_ed25519, services};
+    use orchester_config::AppConfig;
     use ssh_key::public::{Ed25519PublicKey, KeyData, RsaPublicKey, SkEd25519};
     use ssh_key::{Mpint, PublicKey};
 
     fn test_key(byte: u8, comment: &str) -> PublicKey {
         PublicKey::new(KeyData::Ed25519(Ed25519PublicKey([byte; 32])), comment)
+    }
+
+    #[test]
+    fn a_managed_machine_registers_no_service() {
+        let mut config = AppConfig::default();
+        assert_eq!(services(&config, false), Services::Register);
+
+        config.managed = true;
+        assert_eq!(services(&config, false), Services::OfTheSystem);
+        assert_eq!(services(&config, true), Services::OfTheSystem);
     }
 
     #[test]

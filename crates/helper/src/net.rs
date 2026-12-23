@@ -134,9 +134,6 @@ pub(crate) fn enable_ipv6_on(name: &str) -> anyhow::Result<()> {
     enable_sysctl_value(&format!("/proc/sys/net/ipv6/conf/{name}/disable_ipv6"), "0")
 }
 
-/// Where `ip` may be: the helper runs no command by a name from `PATH`.
-const IP_PATHS: &[&str] = &["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"];
-
 /// Runs `ip` with `args`; fails with its error output.
 pub(crate) async fn ip(args: &[&str]) -> anyhow::Result<()> {
     ip_output(args).await.map(|_| ())
@@ -144,11 +141,7 @@ pub(crate) async fn ip(args: &[&str]) -> anyhow::Result<()> {
 
 /// [`ip`], and returns what it printed.
 async fn ip_output(args: &[&str]) -> anyhow::Result<String> {
-    let binary = IP_PATHS
-        .iter()
-        .find(|path| std::path::Path::new(path).exists())
-        .ok_or_else(|| anyhow::anyhow!("iproute2's `ip` is not installed"))?;
-    let output = tokio::process::Command::new(binary)
+    let output = tokio::process::Command::new(crate::programs::ip()?)
         .args(args)
         .stdin(std::process::Stdio::null())
         .output()
