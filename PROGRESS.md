@@ -808,3 +808,10 @@ delete earlier entries. Format:
 - The specs of D19.1, D19.6, D19.7, D19.9 and D19.11 and §27 follow `docs/findings/S5.md`. D19.6, D19.7 and D19.9 are `todo`.
 - Decided in passing for D19.9: Microsoft's UEFI CA certificates go into `db`. They keep servers bootable whose cards bring signed firmware, and PCR 7 still keeps a loader signed by Microsoft away from `state`.
 - D19.11 names the keys to keep: losing the PCR policy key locks every node's `/var` at the next update.
+
+## 2026-12-23 — D19.5: orchester image write
+- `orchester image write` signs enrolment claims, writes them with the peers into the image's seed partition, and puts the image on a device or into a file. `helper::release` holds the signed release manifest; `release.pub` is a throwaway key until D19.11 (private half in `nix/tests/keys/`).
+- Hidden `orchester os enroll --seed`, run by `orchester-enroll.service` before the daemon: asks the peers until an admin approved, joins, deletes the seed.
+- Nothing is published yet, so for now `image write` needs `--image` and `--manifest`.
+- Question Q93 (how a released image is unpacked) is for D19.11.
+- Next: D19.4.

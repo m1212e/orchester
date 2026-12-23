@@ -5,6 +5,32 @@ let
   user = "orchester";
   uid = 900;
   home = "/var/lib/orchester";
+  # What an image was written for; the setup puts it there (D19.6).
+  seed = "${home}/seed.toml";
+
+  # Shared by the daemon and by what runs before it as the same user.
+  environment = {
+    HOME = home;
+    ORCHESTER_DATA_DIR = "${home}/data";
+    ORCHESTER_MANAGED = "true";
+    RUST_LOG = "info";
+  };
+  unprivileged = {
+    User = user;
+    Group = user;
+    StateDirectory = "orchester";
+    StateDirectoryMode = "0700";
+    CapabilityBoundingSet = "";
+    LockPersonality = true;
+    NoNewPrivileges = true;
+    PrivateTmp = true;
+    ProtectControlGroups = true;
+    ProtectHome = true;
+    ProtectKernelModules = true;
+    ProtectKernelTunables = true;
+    ProtectSystem = "strict";
+    RestrictSUIDSGID = true;
+  };
 in
 {
   users.users.${user} = {
@@ -42,6 +68,25 @@ in
     };
   };
 
+  # Waits until an admin approved this machine, and joins (D19.5).
+  systemd.services.orchester-enroll = {
+    description = "Orchester enrolment";
+    wants = [ "network-online.target" ];
+    after = [ "network-online.target" ];
+    unitConfig.ConditionPathExists = seed;
+    inherit environment;
+    serviceConfig = unprivileged // {
+      Type = "oneshot";
+      ExecStart = "${orchester}/bin/orchester os enroll --seed ${seed}";
+      Restart = "on-failure";
+      # `direct`: the daemon keeps waiting for the next attempt instead of
+      # failing with this one.
+      RestartMode = "direct";
+      RestartSec = 30;
+      TimeoutStartSec = "infinity";
+    };
+  };
+
   systemd.services.orchester = {
     description = "Orchester daemon";
     wantedBy = [ "multi-user.target" ];
@@ -49,36 +94,20 @@ in
       "network-online.target"
       "orchester-helper.service"
     ];
+    # Without a seed the enrolment is skipped, which counts as success.
+    requires = [ "orchester-enroll.service" ];
     after = [
       "network-online.target"
+      "orchester-enroll.service"
       "orchester-helper.service"
     ];
     # A machine that is in no cluster yet has nothing to run.
     unitConfig.ConditionPathExists = "${home}/data/data.db";
-    environment = {
-      HOME = home;
-      ORCHESTER_DATA_DIR = "${home}/data";
-      ORCHESTER_MANAGED = "true";
-      RUST_LOG = "info";
-    };
-    serviceConfig = {
+    inherit environment;
+    serviceConfig = unprivileged // {
       ExecStart = "${orchester}/bin/orchester daemon";
       Restart = "on-failure";
       RestartSec = 2;
-      User = user;
-      Group = user;
-      StateDirectory = "orchester";
-      StateDirectoryMode = "0700";
-      CapabilityBoundingSet = "";
-      LockPersonality = true;
-      NoNewPrivileges = true;
-      PrivateTmp = true;
-      ProtectControlGroups = true;
-      ProtectHome = true;
-      ProtectKernelModules = true;
-      ProtectKernelTunables = true;
-      ProtectSystem = "strict";
-      RestrictSUIDSGID = true;
     };
   };
 

@@ -6,6 +6,7 @@ mod deployments;
 mod discover;
 mod helper;
 mod id;
+mod image;
 mod init;
 mod iroh_client;
 mod join;
@@ -18,6 +19,7 @@ mod node_api;
 mod nodes;
 mod op;
 mod ops;
+mod os;
 mod pin;
 mod ps;
 mod redeploy;
@@ -40,6 +42,7 @@ use crate::deploy::DeployArgs;
 use crate::deployments::DeploymentsArgs;
 use crate::discover::DiscoverArgs;
 use crate::helper::HelperArgs;
+use crate::image::ImageCommand;
 use crate::init::InitArgs;
 use crate::join::JoinArgs;
 use crate::keys::KeysCommand;
@@ -47,6 +50,7 @@ use crate::logs::LogsArgs;
 use crate::node::NodeCommand;
 use crate::nodes::NodesArgs;
 use crate::op::OpCommand;
+use crate::os::OsCommand;
 use crate::pin::PinCommand;
 use crate::ps::PsArgs;
 use crate::redeploy::RedeployArgs;
@@ -78,7 +82,8 @@ impl Cli {
                 false,
                 Commands::Helper {
                     helper_args: HelperArgs { command: None },
-                },
+                }
+                | Commands::Os { .. },
             ) => "info",
             (false, _) => "warn",
         }
@@ -284,6 +289,11 @@ enum Commands {
         #[command(subcommand)]
         command: ClusterCommand,
     },
+    /// make the node image for a new machine.
+    Image {
+        #[command(subcommand)]
+        command: ImageCommand,
+    },
     /// the privileged helper that runs containers: `helper install`, `helper check`
     /// (without a subcommand, as root: run the helper service).
     Helper {
@@ -301,6 +311,12 @@ enum Commands {
     Blob {
         #[command(subcommand)]
         command: blob::BlobCommand,
+    },
+    /// what the services of the node image run.
+    #[command(hide = true)]
+    Os {
+        #[command(subcommand)]
+        command: OsCommand,
     },
     /// check that this binary runs here: print its version and target,
     /// read the config and reach the running daemon (D12.4).
@@ -374,6 +390,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::Helper { helper_args } => helper::handle(helper_args).await?,
         Commands::Op { command } => op::handle(command, &config).await?,
         Commands::Blob { command } => blob::handle(command, &config).await?,
+        Commands::Image { command } => image::handle(command, &config).await?,
+        Commands::Os { command } => os::handle(command, &config).await?,
         Commands::SelfCheck => self_check(&config).await?,
     }
 

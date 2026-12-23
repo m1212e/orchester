@@ -416,3 +416,9 @@ Format:
 - Options: (a) only `block` locks hold a node; only interfaces that lead outside count (a network card, a bridge, bond or VLAN on one, or the default route's); before it sleeps a node waits 2 s so its `Asleep` report reaches the others; (b) wait until a member confirmed the report. I'd pick (a).
 - Decided provisionally on branch claude/project-thread-86pqxn: (a).
 - Answer: (Felix)
+
+## Q93 — D19.11 — Unpacking a released image
+- Context: The image is about 2.1 GB, and GitHub takes release files up to 2 GiB. So D19.11 publishes it compressed with zstd, as its spec says. `orchester image write` has to unpack it, and no spec names a crate for that. D19.5 reads the uncompressed image only.
+- Options: (a) add the crate `zstd` (the C library, linked in) with D19.11; (b) `ruzstd`, all Rust, slower; (c) make the image smaller than 2 GiB, by leaving out the room behind the first slot, and publish it uncompressed. I'd pick (a).
+- Decided provisionally: none needed before D19.11.
+- Answer: (Felix)

@@ -34,6 +34,10 @@ biscuit-auth = "=7.0.0"
 zeroize = "1.9.2"
 blake3 = "1"
 semver = "1.0.28"
+gpt = "4.1.0"
+fatfs = "0.3.6"
+ipnet = { version = "2", features = ["serde"] }
+nix = { version = "0.31", features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
