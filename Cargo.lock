@@ -4752,6 +4752,7 @@ dependencies = [
  "clap",
  "compose",
  "daemon",
+ "data-encoding",
  "db",
  "dirs",
  "fatfs",

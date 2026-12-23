@@ -1,3 +1,4 @@
+mod approve;
 mod blob;
 mod cluster;
 mod daemon;

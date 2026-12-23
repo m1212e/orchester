@@ -276,6 +276,25 @@ impl Remote {
         op::decode_upgrade(&self.run(&format!("{} op upgrade --local", self.bin), None)?)
     }
 
+    /// Asks the remote node for the machines that wait for approval (D19.4).
+    pub fn pending_nodes(&self) -> anyhow::Result<Vec<types::PendingEntry>> {
+        let text = self.run(&format!("{} op pending-nodes --local", self.bin), None)?;
+        op::decode_hex(&text, "list of waiting machines")
+    }
+
+    /// Hands the remote node the join token of an approved machine (D19.4).
+    pub fn admit_node(&self, token: &str) -> anyhow::Result<()> {
+        let command = format!("{} op admit-node --local --token-file -", self.bin);
+        self.run(&command, Some(token))?;
+        Ok(())
+    }
+
+    /// Asks the remote node for the members with their liveness (D19.4).
+    pub fn node_status(&self) -> anyhow::Result<Vec<types::NodeStatusEntry>> {
+        let text = self.run(&format!("{} op node-status --local", self.bin), None)?;
+        op::decode_hex(&text, "list of members")
+    }
+
     /// Asks the remote node for the members' version reports (D12.4).
     pub fn upgrade_status(&self) -> anyhow::Result<Vec<types::VersionEntry>> {
         let text = self.run(&format!("{} op upgrade-status --local", self.bin), None)?;

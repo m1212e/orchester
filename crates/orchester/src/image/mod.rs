@@ -11,13 +11,14 @@ use daemon::releases::{self, Source};
 use helper::release::{OsManifest, SignedManifest, release_key};
 use orchester_config::AppConfig;
 use std::fs::File;
-use std::io::{IsTerminal, Seek};
+use std::io::{IsTerminal, Seek, Write};
 use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::join::Peer;
+use crate::remote::TargetArgs;
 use crate::root_key::{self, RootKeyArgs};
 use crate::token;
 
@@ -102,8 +103,18 @@ pub struct WriteArgs {
         help = "Where to fetch the release from"
     )]
     source: String,
+    // For tests: what the image would hold, without an image.
+    #[arg(long, hide = true, requires = "out")]
+    seed_only: bool,
     #[arg(long, help = "Overwrite the device without asking")]
     yes: bool,
+    #[arg(
+        long,
+        help = "Wait until the machine started from the image, and approve it"
+    )]
+    wait: bool,
+    #[command(flatten)]
+    target: TargetArgs,
     #[command(flatten)]
     root_key: RootKeyArgs,
 }
@@ -132,7 +143,12 @@ async fn write(args: &WriteArgs, config: &AppConfig) -> anyhow::Result<()> {
     {
         confirm(device)?;
     }
-    let seed = new_seed(args, config)?;
+    let (seed, claims) = new_seed(args, config)?;
+
+    if let (true, Some(out)) = (args.seed_only, &args.out) {
+        create(out)?.write_all(seed.render()?.as_bytes())?;
+        return Ok(());
+    }
 
     let (manifest, mut image) = match (&args.image, &args.manifest) {
         (Some(image), Some(manifest)) => {
@@ -160,15 +176,31 @@ async fn write(args: &WriteArgs, config: &AppConfig) -> anyhow::Result<()> {
         .sync_all()
         .with_context(|| format!("Failed to write {name}"))?;
 
+    if !args.wait {
+        println!(
+            "Wrote the image for {}. Start the machine from it, then approve it with `orchester node approve {}`.",
+            args.name, args.name
+        );
+        return Ok(());
+    }
     println!(
-        "Wrote the image for {}. Start the machine from it, then approve it with `orchester node approve {}`.",
-        args.name, args.name
+        "Wrote the image for {}. Start the machine from it; waiting for it to ask.",
+        args.name
     );
-    Ok(())
+    drop(target);
+    let enrol_key = iroh::PublicKey::from_bytes(&claims.enrol_key)?;
+    crate::approve::approve_image(
+        enrol_key,
+        claims.expires_at,
+        &args.target,
+        &args.root_key,
+        config,
+    )
+    .await
 }
 
 /// The seed for a new machine, with an enrolment key made for it alone.
-fn new_seed(args: &WriteArgs, config: &AppConfig) -> anyhow::Result<Seed> {
+fn new_seed(args: &WriteArgs, config: &AppConfig) -> anyhow::Result<(Seed, EnrolClaims)> {
     let (known, cluster_id) = token::known_cluster(config)?;
     let peers = if args.peers.is_empty() {
         known
@@ -188,11 +220,8 @@ fn new_seed(args: &WriteArgs, config: &AppConfig) -> anyhow::Result<Seed> {
     let enrol = iroh::SecretKey::generate();
     let claims = EnrolClaims::new(cluster_id, enrol.public(), &args.name, args.expires);
     let statement = root_key::sign_statement(&signer, &claims)?;
-    let root = match &args.root_key.token {
-        Some(path) => root_key::read_token_root(path)?,
-        None => signer.signer.public_key(),
-    };
-    Ok(Seed {
+    let root = args.root_key.cluster_root(&signer)?;
+    let seed = Seed {
         cluster_id: cluster_id.to_string(),
         root_key: root.to_openssh()?,
         name: args.name.clone(),
@@ -210,7 +239,8 @@ fn new_seed(args: &WriteArgs, config: &AppConfig) -> anyhow::Result<Seed> {
                 gateway,
                 dns: args.dns.clone(),
             }),
-    })
+    };
+    Ok((seed, claims))
 }
 
 fn confirm(device: &device::Device) -> anyhow::Result<()> {
@@ -266,7 +296,6 @@ fn create(path: &Path) -> anyhow::Result<File> {
 mod tests {
     use super::*;
     use helper::release::OsFile;
-    use std::io::Write;
 
     fn seed() -> Seed {
         Seed {
