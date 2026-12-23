@@ -6,9 +6,12 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use daemon::node_info::NodeInfo;
+use state::OpHash;
+use types::{ObjectKey, OperationStatus};
 
 use crate::join::Peer;
 use crate::known_nodes::KnownNodes;
+use crate::op;
 
 /// Which node a command talks to.
 #[derive(Args, Debug)]
@@ -25,6 +28,12 @@ pub struct TargetArgs {
         help = "The node to ask, reached over SSH [default: the nodes in the cluster file]"
     )]
     pub via: Option<String>,
+    #[arg(
+        long,
+        conflicts_with_all = ["local", "via"],
+        help = "Reach the nodes in the cluster file over iroh instead of SSH"
+    )]
+    pub iroh: bool,
     #[command(flatten)]
     pub remote: RemoteArgs,
 }
@@ -37,6 +46,9 @@ pub fn on_any_node<T>(
     except: Option<&str>,
     action: impl Fn(&Remote) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    if target.iroh {
+        anyhow::bail!("This command does not work over --iroh yet. Use --via or --local.");
+    }
     let targets: Vec<String> = match &target.via {
         Some(via) => vec![via.clone()],
         None => known
@@ -128,9 +140,163 @@ impl Remote {
         Ok(())
     }
 
+    /// Asks the remote node to wake `node` (D14.5).
+    pub fn wake_node(&self, node: &iroh::PublicKey) -> anyhow::Result<()> {
+        self.run(&format!("{} node wake --local {node}", self.bin), None)?;
+        Ok(())
+    }
+
+    /// Hands the remote node a signed sleep request, hex-encoded (D14.5).
+    pub fn sleep_node(&self, node: &iroh::PublicKey, statement: &str) -> anyhow::Result<()> {
+        let command = format!("{} node sleep --local {node} --statement-file -", self.bin);
+        self.run(&command, Some(statement))?;
+        Ok(())
+    }
+
     /// Asks the remote node for the members of the cluster, as text.
     pub fn nodes(&self) -> anyhow::Result<String> {
         self.run(&format!("{} nodes --local", self.bin), None)
+    }
+
+    /// Hands an encoded signed operation to the remote node and returns its
+    /// hash.
+    pub fn submit_operation(&self, encoded: &str) -> anyhow::Result<OpHash> {
+        let command = format!("{} op submit --local --op-file -", self.bin);
+        self.run(&command, Some(encoded))?.trim().parse()
+    }
+
+    /// Asks the remote node what became of an operation.
+    pub fn operation_status(&self, hash: OpHash) -> anyhow::Result<OperationStatus> {
+        let command = format!("{} op status --local {hash}", self.bin);
+        op::parse_status(&self.run(&command, None)?)
+    }
+
+    /// Asks the remote node for an object's `seq` and whether it is live.
+    pub fn object_version(&self, object: &ObjectKey) -> anyhow::Result<(u64, bool)> {
+        let command = format!(
+            "{} op version --local {}",
+            self.bin,
+            op::format_object(object)
+        );
+        op::parse_version(&self.run(&command, None)?)
+    }
+
+    /// Asks the remote node what a root rotation needs.
+    pub fn root_state(&self) -> anyhow::Result<op::RootState> {
+        op::RootState::parse(&self.run(&format!("{} op root --local", self.bin), None)?)
+    }
+
+    /// Hands an encoded root rotation to the remote node and returns its
+    /// sequence.
+    pub fn store_rotation(&self, encoded: &str) -> anyhow::Result<u64> {
+        let command = format!("{} root-key store --local --rotation-file -", self.bin);
+        let output = self.run(&command, Some(encoded))?;
+        output
+            .trim()
+            .parse()
+            .with_context(|| format!("Unexpected answer: `{}`", output.trim()))
+    }
+
+    /// Asks the remote node what a revocation of the key `name` names.
+    pub fn revocation(&self, name: &str) -> anyhow::Result<op::Revocation> {
+        let command = format!("{} op revocation --local '{name}'", self.bin);
+        op::Revocation::parse(&self.run(&command, None)?)
+    }
+
+    /// Asks the remote node for the delegated keys, as text.
+    pub fn keys(&self) -> anyhow::Result<String> {
+        self.run(&format!("{} keys list --local", self.bin), None)
+    }
+
+    /// Asks the remote node for the deployments, as text.
+    pub fn deployments(&self) -> anyhow::Result<String> {
+        self.run(&format!("{} deployments --local", self.bin), None)
+    }
+
+    /// Asks the remote node where the replicas in `space` run, as text;
+    /// with the full node ids if `ids`.
+    pub fn ps(
+        &self,
+        space: Option<&types::SpacePath>,
+        ids: bool,
+        wide: bool,
+    ) -> anyhow::Result<String> {
+        let space = space.map_or_else(String::new, |space| format!(" {space}"));
+        let ids = if ids { " --ids" } else { "" };
+        let wide = if wide { " --wide" } else { "" };
+        self.run(&format!("{} ps --local{ids}{wide}{space}", self.bin), None)
+    }
+
+    /// Asks the remote node for the last lines of a replica it runs, as
+    /// text.
+    pub fn logs(
+        &self,
+        container: &types::ContainerPath,
+        replica: u32,
+        lines: u32,
+    ) -> anyhow::Result<String> {
+        let command = format!(
+            "{} logs --local {container} --replica {replica} --lines {lines}",
+            self.bin
+        );
+        self.run(&command, None)
+    }
+
+    /// Asks the remote node for the newest generation of the secrets key.
+    pub fn secrets_key(&self) -> anyhow::Result<crate::secrets::KeyState> {
+        let command = format!("{} op secrets-key --local", self.bin);
+        crate::secrets::KeyState::parse(&self.run(&command, None)?)
+    }
+
+    /// Streams `file` into the remote node's blob store and returns the
+    /// hash it stored it under (D12.2).
+    pub fn add_blob(&self, file: &std::path::Path) -> anyhow::Result<[u8; 32]> {
+        let input =
+            std::fs::File::open(file).with_context(|| format!("Cannot read {}", file.display()))?;
+        let command = format!("{} blob add --local --file -", self.bin);
+        let output = Command::new(&self.ssh)
+            .args(["--", &self.target, &command])
+            .stdin(Stdio::from(input))
+            .stdout(Stdio::piped())
+            .output()
+            .context("Failed to run ssh")?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "`{command}` on {} failed with {}",
+                self.target,
+                output.status
+            );
+        }
+        let hash: OpHash = String::from_utf8_lossy(&output.stdout).trim().parse()?;
+        Ok(hash.0)
+    }
+
+    /// Asks the remote node for the published upgrade (D12.2).
+    pub fn upgrade(&self) -> anyhow::Result<Option<types::UpgradeEntry>> {
+        op::decode_upgrade(&self.run(&format!("{} op upgrade --local", self.bin), None)?)
+    }
+
+    /// Asks the remote node for the members' version reports (D12.4).
+    pub fn upgrade_status(&self) -> anyhow::Result<Vec<types::VersionEntry>> {
+        let text = self.run(&format!("{} op upgrade-status --local", self.bin), None)?;
+        op::decode_hex(&text, "version list")
+    }
+
+    /// Asks the remote node for the applied cluster config, as text
+    /// (D14.3).
+    pub fn cluster_show(&self) -> anyhow::Result<String> {
+        self.run(&format!("{} cluster show --local", self.bin), None)
+    }
+
+    /// Asks the remote node for the secrets in `scope`, as text.
+    pub fn secrets_list(&self, scope: Option<&types::SpacePath>) -> anyhow::Result<String> {
+        let scope = scope.map_or_else(String::new, |scope| format!(" {scope}"));
+        self.run(&format!("{} secrets list --local{scope}", self.bin), None)
+    }
+
+    /// Asks the remote node how a container is pinned, as text.
+    pub fn pin_show(&self, container: &types::ContainerPath) -> anyhow::Result<String> {
+        self.run(&format!("{} pin show --local {container}", self.bin), None)
     }
 
     /// Joins the remote machine to the cluster through one of the given
@@ -203,7 +369,24 @@ fn host_of(target: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{Remote, RemoteArgs, host_of};
+    use super::{Remote, RemoteArgs, TargetArgs, host_of};
+    use clap::Parser;
+
+    #[derive(Parser, Debug)]
+    struct Cli {
+        #[command(flatten)]
+        target: TargetArgs,
+    }
+
+    #[test]
+    fn iroh_conflicts_with_local_and_via() {
+        let parsed = Cli::try_parse_from(["orchester", "--iroh"]).unwrap();
+        assert!(parsed.target.iroh);
+        assert!(!parsed.target.local);
+
+        assert!(Cli::try_parse_from(["orchester", "--iroh", "--local"]).is_err());
+        assert!(Cli::try_parse_from(["orchester", "--iroh", "--via", "node1"]).is_err());
+    }
 
     fn args() -> RemoteArgs {
         RemoteArgs {

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# A node behind a router: its only way out is the router ($GATEWAY).
+set -euo pipefail
+ip route replace default via "$GATEWAY"
+exec /spike/spike-s4 "$@"

@@ -1,20 +1,29 @@
+mod blob;
 mod cluster;
 mod daemon;
 mod deploy;
+mod deployments;
 mod discover;
+mod helper;
 mod id;
 mod init;
+mod iroh_client;
 mod join;
 mod keys;
 mod logs;
 // Shared by the commands run from the admin's machine.
 mod known_nodes;
 mod node;
+mod node_api;
 mod nodes;
+mod op;
+mod ops;
 mod pin;
+mod ps;
 mod redeploy;
 mod remote;
 mod root_key;
+mod root_key_cmd;
 mod secrets;
 mod status;
 mod token;
@@ -28,15 +37,20 @@ use std::path::PathBuf;
 use crate::cluster::ClusterCommand;
 use crate::daemon::DaemonArgs;
 use crate::deploy::DeployArgs;
+use crate::deployments::DeploymentsArgs;
 use crate::discover::DiscoverArgs;
+use crate::helper::HelperArgs;
 use crate::init::InitArgs;
 use crate::join::JoinArgs;
 use crate::keys::KeysCommand;
 use crate::logs::LogsArgs;
 use crate::node::NodeCommand;
 use crate::nodes::NodesArgs;
+use crate::op::OpCommand;
 use crate::pin::PinCommand;
+use crate::ps::PsArgs;
 use crate::redeploy::RedeployArgs;
+use crate::root_key_cmd::RootKeyCommand;
 use crate::secrets::SecretsCommand;
 use crate::token::TokenCommand;
 use crate::undeploy::UndeployArgs;
@@ -60,6 +74,12 @@ impl Cli {
         match (self.verbose, &self.command) {
             (true, _) => "debug",
             (false, Commands::Daemon { .. }) => "info",
+            (
+                false,
+                Commands::Helper {
+                    helper_args: HelperArgs { command: None },
+                },
+            ) => "info",
             (false, _) => "warn",
         }
     }
@@ -103,7 +123,7 @@ struct ConfigArgs {
         long,
         global = true,
         env = "ORCHESTER_CLUSTER_FILE",
-        help = "The cluster file to use, instead of ./cluster.toml or the one in the client directory"
+        help = "The cluster file to use [default: cluster.toml in the client directory]"
     )]
     cluster_file: Option<PathBuf>,
     #[arg(
@@ -112,7 +132,7 @@ struct ConfigArgs {
         env = "ORCHESTER_N0_SERVICES",
         value_name = "BOOL",
         action = clap::ArgAction::Set,
-        help = "Use number 0's public relays and address lookup, which help nodes reach each other behind NAT but publish node ids and addresses to n0's servers [default: true]"
+        help = "Use number 0's public relays and address lookup, which help nodes reach each other behind NAT but publish node ids and addresses to n0's servers [default: true, or false once a member runs a relay]"
     )]
     n0_services: Option<bool>,
     #[arg(
@@ -121,13 +141,21 @@ struct ConfigArgs {
         env = "ORCHESTER_RUNTIME",
         help = "The container runtime of this node: containerd or podman [default: containerd]"
     )]
-    runtime: Option<config::Runtime>,
+    runtime: Option<orchester_config::Runtime>,
+    #[arg(
+        long,
+        global = true,
+        env = "ORCHESTER_IDENTITY",
+        value_name = "FILE",
+        help = "Sign with this OpenSSH private key file instead of the SSH agent (for CI)"
+    )]
+    identity: Option<PathBuf>,
 }
 
 impl ConfigArgs {
     /// Overrides the loaded config with the settings given on the command
     /// line or in the environment.
-    fn apply(&self, config: &mut config::AppConfig) {
+    fn apply(&self, config: &mut orchester_config::AppConfig) {
         let text = |path: &PathBuf| path.to_string_lossy().into_owned();
 
         if let Some(data_dir) = &self.data_dir {
@@ -144,9 +172,13 @@ impl ConfigArgs {
         }
         if let Some(n0_services) = self.n0_services {
             config.n0_services = n0_services;
+            config.n0_services_given = true;
         }
         if let Some(runtime) = self.runtime {
             config.runtime = runtime;
+        }
+        if let Some(identity) = &self.identity {
+            config.identity = Some(text(identity));
         }
     }
 }
@@ -195,17 +227,27 @@ enum Commands {
         #[command(flatten)]
         deploy_args: DeployArgs,
     },
+    /// list the deployments of the cluster.
+    Deployments {
+        #[command(flatten)]
+        deployments_args: DeploymentsArgs,
+    },
+    /// list where the containers of the deployments run.
+    Ps {
+        #[command(flatten)]
+        ps_args: PsArgs,
+    },
     /// check the compose.rhai files in a directory without deploying them.
     Validate {
         #[command(flatten)]
         validate_args: ValidateArgs,
     },
-    /// remove a space or container from the cluster.
+    /// remove a deployment from the cluster.
     Undeploy {
         #[command(flatten)]
         undeploy_args: UndeployArgs,
     },
-    /// deploy a space or container again.
+    /// restart every container of a deployment.
     Redeploy {
         #[command(flatten)]
         redeploy_args: RedeployArgs,
@@ -232,14 +274,52 @@ enum Commands {
         #[command(subcommand)]
         command: KeysCommand,
     },
+    /// manage the cluster's root key.
+    RootKey {
+        #[command(subcommand)]
+        command: RootKeyCommand,
+    },
     /// manage the cluster as a whole.
     Cluster {
         #[command(subcommand)]
         command: ClusterCommand,
     },
+    /// the privileged helper that runs containers: `helper install`, `helper check`
+    /// (without a subcommand, as root: run the helper service).
+    Helper {
+        #[command(flatten)]
+        helper_args: HelperArgs,
+    },
+    /// signed operations, as the CLI hands them to a node over SSH.
+    #[command(hide = true)]
+    Op {
+        #[command(subcommand)]
+        command: OpCommand,
+    },
+    /// files for the blob store, as the CLI hands them to a node over SSH.
+    #[command(hide = true)]
+    Blob {
+        #[command(subcommand)]
+        command: blob::BlobCommand,
+    },
+    /// check that this binary runs here: print its version and target,
+    /// read the config and reach the running daemon (D12.4).
+    #[command(hide = true)]
+    SelfCheck,
+}
+
+/// `orchester self-check` (D12.4): opens nothing exclusive (the daemon
+/// holds the database); the config was read before.
+async fn self_check(config: &orchester_config::AppConfig) -> anyhow::Result<()> {
+    println!("orchester {} {}", ::daemon::VERSION, ::daemon::TARGET);
+    ::daemon::control::node_info(&config.control_socket_path())
+        .await
+        .map_err(|e| anyhow::anyhow!("Cannot reach the running daemon: {e:#}"))?;
+    Ok(())
 }
 
 /// For commands that parse their arguments but do nothing yet.
+#[allow(dead_code)] // Every command has its logic now; kept for the next.
 pub(crate) fn not_implemented(command: &str) -> anyhow::Result<()> {
     anyhow::bail!("`orchester {command}` is not implemented yet")
 }
@@ -258,14 +338,16 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let mut config = config::AppConfig::load(cli.config.config.as_deref())?;
+    let mut config = orchester_config::AppConfig::load(cli.config.config.as_deref())?;
     cli.config.apply(&mut config);
 
     // Only commands that run on the node itself open its database.
     match &cli.command {
         Commands::Init { init_args } => init::handle(init_args, &config).await?,
         Commands::Daemon { daemon_args } => {
-            let db = Db::open(&config)?;
+            // `orchester init` starts the service while the admin may still
+            // run short commands that open the database (`orchester id`).
+            let db = Db::open_waiting(&config, std::time::Duration::from_secs(10))?;
             daemon::handle(daemon_args, &db, &config).await?
         }
         Commands::Id => id::handle(&config).await?,
@@ -274,16 +356,25 @@ async fn main() -> anyhow::Result<()> {
         Commands::Token { command } => token::handle(command, &config)?,
         Commands::Node { command } => node::handle(command, &config).await?,
         Commands::Nodes { nodes_args } => nodes::handle(nodes_args, &config).await?,
-        Commands::Deploy { deploy_args } => deploy::handle(deploy_args)?,
+        Commands::Deploy { deploy_args } => deploy::handle(deploy_args, &config).await?,
+        Commands::Deployments { deployments_args } => {
+            deployments::handle(deployments_args, &config).await?
+        }
+        Commands::Ps { ps_args } => ps::handle(ps_args, &config).await?,
         Commands::Validate { validate_args } => validate::handle(validate_args)?,
-        Commands::Undeploy { undeploy_args } => undeploy::handle(undeploy_args)?,
-        Commands::Redeploy { redeploy_args } => redeploy::handle(redeploy_args)?,
+        Commands::Undeploy { undeploy_args } => undeploy::handle(undeploy_args, &config).await?,
+        Commands::Redeploy { redeploy_args } => redeploy::handle(redeploy_args, &config).await?,
         Commands::Status => status::handle().await?,
-        Commands::Logs { logs_args } => logs::handle(logs_args)?,
-        Commands::Pin { command } => pin::handle(command)?,
-        Commands::Secrets { command } => secrets::handle(command)?,
-        Commands::Keys { command } => keys::handle(command)?,
-        Commands::Cluster { command } => cluster::handle(command)?,
+        Commands::Logs { logs_args } => logs::handle(logs_args, &config).await?,
+        Commands::Pin { command } => pin::handle(command, &config).await?,
+        Commands::Secrets { command } => secrets::handle(command, &config).await?,
+        Commands::Keys { command } => keys::handle(command, &config).await?,
+        Commands::RootKey { command } => root_key_cmd::handle(command, &config).await?,
+        Commands::Cluster { command } => cluster::handle(command, &config).await?,
+        Commands::Helper { helper_args } => helper::handle(helper_args).await?,
+        Commands::Op { command } => op::handle(command, &config).await?,
+        Commands::Blob { command } => blob::handle(command, &config).await?,
+        Commands::SelfCheck => self_check(&config).await?,
     }
 
     Ok(())
@@ -407,7 +498,7 @@ mod tests {
             "--runtime",
             "podman",
         ]);
-        let mut config = config::AppConfig::default();
+        let mut config = orchester_config::AppConfig::default();
 
         cli.config.apply(&mut config);
 
@@ -416,7 +507,8 @@ mod tests {
         assert_eq!(config.client_dir, "/tmp/client");
         assert_eq!(config.cluster_file, None);
         assert!(!config.n0_services);
-        assert_eq!(config.runtime, config::Runtime::Podman);
+        assert!(config.n0_services_given);
+        assert_eq!(config.runtime, orchester_config::Runtime::Podman);
     }
 
     #[test]

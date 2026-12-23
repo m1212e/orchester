@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+humantime = "2"
 rhai = { version = "1.27.0", features = ["serde"] }
 serde = { workspace = true }
 tracing = { workspace = true }

@@ -49,8 +49,32 @@ pub struct AppConfig {
     /// help them reach each other behind NAT but publish their ids and
     /// addresses to n0's servers.
     pub n0_services: bool,
+    /// Whether `n0_services` was set (config file, environment or flag)
+    /// rather than left at its default: with a member relay, the daemon
+    /// uses n0's services only when they were asked for (D2.5).
+    #[serde(skip)]
+    pub n0_services_given: bool,
+    /// Run the member relay even if no other member confirmed that this
+    /// node is reachable from outside (D2.5).
+    pub relay: bool,
     /// The container runtime of this node.
     pub runtime: Runtime,
+    /// An OpenSSH private key file the CLI signs with instead of the SSH
+    /// agent (D0.3, for CI).
+    pub identity: Option<String>,
+    /// The node's own power settings (§19, D14.3).
+    #[serde(default)]
+    pub power: PowerConfig,
+}
+
+/// `[power]` in `config.toml`: what only the node's own config may set.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PowerConfig {
+    /// A command this node runs to wake another node instead of sending
+    /// the magic packet (smart plug, Home Assistant). Never read from the
+    /// cluster file: setting it there would be remote command execution.
+    #[serde(default)]
+    pub wake_hook: Option<String>,
 }
 
 const CLUSTER_FILE_NAME: &str = "cluster.toml";
@@ -70,7 +94,11 @@ impl Default for AppConfig {
             client_dir: home_dir.to_string_lossy().into_owned(),
             cluster_file: None,
             n0_services: true,
+            n0_services_given: false,
+            relay: false,
             runtime: Runtime::default(),
+            identity: None,
+            power: PowerConfig::default(),
         }
     }
 }
@@ -92,16 +120,25 @@ impl AppConfig {
     pub fn load(config_file: Option<&Path>) -> Result<Self, ConfigError> {
         let default_config = AppConfig::default();
 
-        let file = match config_file {
+        let file = || match config_file {
             Some(path) => File::from(path),
             None => File::from(default_config_file()).required(false),
         };
         let builder = Config::builder()
             .add_source(Config::try_from(&default_config)?)
-            .add_source(file)
+            .add_source(file())
             .add_source(Environment::with_prefix("ORCHESTER"));
 
-        builder.build()?.try_deserialize()
+        let mut config: Self = builder.build()?.try_deserialize()?;
+        // Read again without the defaults, to tell a value that was given
+        // from the default.
+        config.n0_services_given = Config::builder()
+            .add_source(file())
+            .add_source(Environment::with_prefix("ORCHESTER"))
+            .build()?
+            .get_bool("n0_services")
+            .is_ok();
+        Ok(config)
     }
 
     /// Where the node-local `redb` database lives inside the data directory.
@@ -120,28 +157,48 @@ impl AppConfig {
         Path::new(&self.data_dir).join("blobs")
     }
 
+    /// Where files wait to be imported into the blob store (D12.2).
+    pub fn incoming_path(&self) -> PathBuf {
+        Path::new(&self.data_dir).join("incoming")
+    }
+
+    /// The marker a node writes before it restarts into a new binary
+    /// (D12.4).
+    pub fn upgrade_attempt_path(&self) -> PathBuf {
+        Path::new(&self.data_dir).join("upgrade-attempt")
+    }
+
     /// The socket the daemon listens on for CLI commands run on the same
     /// machine.
     pub fn control_socket_path(&self) -> PathBuf {
         Path::new(&self.data_dir).join("daemon.sock")
     }
 
-    /// The nodes the CLI on this machine knows how to reach. In order of
-    /// precedence: the configured `cluster_file`, a `cluster.toml` in the
-    /// working directory, the one in the client directory.
+    /// The nodes the CLI on this machine knows how to reach: the configured
+    /// `cluster_file`, else `cluster.toml` in the client directory. A
+    /// `cluster.toml` in the working directory is only used when passed with
+    /// `--cluster-file`, so a file planted in a directory cannot redirect
+    /// the CLI to other nodes.
     pub fn cluster_file_path(&self) -> PathBuf {
         self.cluster_file_path_from(std::env::current_dir().ok().as_deref())
     }
 
-    fn cluster_file_path_from(&self, working_dir: Option<&Path>) -> PathBuf {
-        if let Some(path) = &self.cluster_file {
-            return PathBuf::from(path);
-        }
+    /// Whether `./cluster.toml` exists but is not used, because no cluster
+    /// file is configured.
+    pub fn ignores_working_dir_cluster_file(&self) -> bool {
+        self.cluster_file.is_none()
+            && std::env::current_dir()
+                .map(|dir| dir.join(CLUSTER_FILE_NAME).is_file())
+                .unwrap_or(false)
+    }
 
-        working_dir
-            .map(|dir| dir.join(CLUSTER_FILE_NAME))
-            .filter(|path| path.is_file())
-            .unwrap_or_else(|| Path::new(&self.client_dir).join(CLUSTER_FILE_NAME))
+    /// [`AppConfig::cluster_file_path`], as seen from `working_dir`, which
+    /// it ignores on purpose.
+    fn cluster_file_path_from(&self, _working_dir: Option<&Path>) -> PathBuf {
+        match &self.cluster_file {
+            Some(path) => PathBuf::from(path),
+            None => Path::new(&self.client_dir).join(CLUSTER_FILE_NAME),
+        }
     }
 }
 
@@ -163,7 +220,32 @@ mod tests {
             std::env::remove_var("ORCHESTER_IROH_PORT");
             std::env::remove_var("ORCHESTER_N0_SERVICES");
             std::env::remove_var("ORCHESTER_RUNTIME");
+            std::env::remove_var("ORCHESTER_RELAY");
         }
+    }
+
+    #[test]
+    fn n0_services_count_as_given_only_when_set() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_env();
+        let dir = tempfile::tempdir().unwrap();
+        let plain = write_config(&dir, "iroh_port = 5000\n");
+
+        let loaded = AppConfig::load(Some(&plain)).unwrap();
+        assert!(loaded.n0_services && !loaded.n0_services_given);
+        assert!(!loaded.relay);
+
+        let set = write_config(&dir, "n0_services = true\nrelay = true\n");
+        let loaded = AppConfig::load(Some(&set)).unwrap();
+        assert!(loaded.n0_services && loaded.n0_services_given);
+        assert!(loaded.relay);
+
+        unsafe {
+            std::env::set_var("ORCHESTER_N0_SERVICES", "false");
+        }
+        let loaded = AppConfig::load(Some(&plain)).unwrap();
+        assert!(!loaded.n0_services && loaded.n0_services_given);
+        clear_env();
     }
 
     #[test]
@@ -248,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn cluster_file_in_the_working_dir_takes_precedence() {
+    fn cluster_file_in_the_working_dir_is_ignored_without_the_flag() {
         let working_dir = tempfile::tempdir().unwrap();
         let local = working_dir.path().join("cluster.toml");
         std::fs::write(&local, "").unwrap();
@@ -256,7 +338,7 @@ mod tests {
 
         assert_eq!(
             config.cluster_file_path_from(Some(working_dir.path())),
-            local
+            Path::new("/tmp/client/cluster.toml")
         );
     }
 
@@ -290,6 +372,25 @@ mod tests {
         assert_eq!(loaded.iroh_port, 5000);
         assert!(!loaded.n0_services);
         assert_eq!(loaded.data_dir, AppConfig::default().data_dir);
+    }
+
+    #[test]
+    fn load_reads_the_wake_hook() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_env();
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_config(
+            &dir,
+            "[power]\nwake_hook = \"curl -X POST http://plug/on\"\n",
+        );
+
+        let loaded = AppConfig::load(Some(&file)).unwrap();
+
+        assert_eq!(
+            loaded.power.wake_hook.as_deref(),
+            Some("curl -X POST http://plug/on")
+        );
+        assert_eq!(AppConfig::default().power.wake_hook, None);
     }
 
     #[test]

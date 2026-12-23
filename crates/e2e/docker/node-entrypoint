@@ -1,48 +1,112 @@
 #!/usr/bin/env bash
-# What runs on a node besides orchester: sshd, which the admin's machine
-# reaches the node through, and a stand-in for the systemd user manager,
-# which runs the unit `orchester init` or `orchester join` installed and
-# restarts it when it fails.
+# What runs on a node besides orchester: containerd, sshd, which the admin's
+# machine reaches the node through, and a stand-in for systemd, which runs
+# the user unit `orchester init` or `orchester join` installed (the daemon)
+# and the system unit `orchester helper install` wrote (the helper), and
+# restarts them when they stop.
 set -uo pipefail
 
-unit=/root/.config/systemd/user/orchester.service
-enabled=/run/orchester/enabled # written by the systemctl stand-in
+# This machine's own copy of orchester, which an upgrade replaces (D12.3);
+# only when missing, so an upgraded binary survives a restart (D9.5).
+[ -e /usr/local/bin/orchester ] || install -m 0755 /target/e2e/orchester /usr/local/bin/orchester || exit 1
+
+markers=/var/lib/orchester-e2e # written by the systemctl stand-in
+daemon_unit=/root/.config/systemd/user/orchester.service
+helper_unit=/etc/systemd/system/orchester-helper.service
+
+# Behind a NAT router (nat.yaml): out through the router only, and the
+# networks behind other routers are out of reach, as on the internet.
+if [ -n "${GATEWAY:-}" ]; then
+    ip route replace default via "$GATEWAY" || exit 1
+fi
+for net in ${UNREACHABLE:-}; do
+    ip route add unreachable "$net" || exit 1
+done
+
+# containerd (compose.yaml's privileged nodes; see docs/findings/S3.md).
+if [ -n "${CONTAINERD:-}" ]; then
+    # cgroup v2: runc can enable controllers for the containers' cgroups only
+    # if no process sits in this container's root cgroup, so move there into
+    # a child first, as docker's own dind entrypoint does.
+    if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+        # Docker's health checks start processes in the root cgroup at any
+        # time, and one landing between the move and the write fails it with
+        # EBUSY, so move and write again until it holds.
+        mkdir -p /sys/fs/cgroup/init
+        controllers=$(sed -e 's/ / +/g' -e 's/^/+/' </sys/fs/cgroup/cgroup.controllers)
+        enabled=
+        for _ in $(seq 1 50); do
+            xargs -rn1 </sys/fs/cgroup/cgroup.procs >/sys/fs/cgroup/init/cgroup.procs 2>/dev/null || true
+            if echo "$controllers" >/sys/fs/cgroup/cgroup.subtree_control 2>/dev/null; then
+                enabled=1
+                break
+            fi
+            sleep 0.1
+        done
+        [ -n "$enabled" ] || { echo "could not enable the cgroup controllers" >&2; exit 1; }
+    fi
+    # Docker may hand its client's proxy settings to the container; the
+    # registry is local.
+    env -u HTTPS_PROXY -u https_proxy -u HTTP_PROXY -u http_proxy \
+        containerd >/var/log/containerd.log 2>&1 &
+    for _ in $(seq 1 100); do
+        [ -S /run/containerd/containerd.sock ] && break
+        sleep 0.1
+    done
+    [ -S /run/containerd/containerd.sock ] || { cat /var/log/containerd.log; exit 1; }
+fi
 
 ssh-keygen -A >/dev/null
+mkdir -p /run/sshd # /run is a fresh tmpfs on compose.yaml's nodes
 # SSH sessions start with a fresh environment; pass on the settings the
 # container was started with.
 echo "SetEnv $(env | grep -E '^(ORCHESTER_|RUST_LOG=|NO_COLOR=|LLVM_PROFILE_FILE=)' | tr '\n' ' ')" \
     >>/etc/ssh/sshd_config.d/orchester.conf
 /usr/sbin/sshd -e || exit 1
 
-# The daemon stops cleanly on SIGINT (ctrl-c), which also writes its
-# coverage profile.
-stopping=
-pid=
-trap 'stopping=1; [ -n "$pid" ] && kill -INT "$pid" 2>/dev/null' INT TERM
+# Runs a unit's ExecStart while its marker exists, like systemd: restarts
+# it 2 s after a failure, and also after a clean exit with `always`. On
+# SIGTERM it stops the service with SIGINT, which also writes its coverage
+# profile. Run in the background, where SIGINT is ignored.
+supervise() {
+    local name=$1 unit=$2 marker=$3 restart=$4
+    local stopping= pid= status
+    trap 'stopping=1; [ -n "$pid" ] && kill -INT "$pid" 2>/dev/null' TERM
+    while [ -z "$stopping" ]; do
+        if [ ! -e "$marker" ]; then
+            sleep 0.2
+            continue
+        fi
 
-while [ -z "$stopping" ]; do
-    if [ ! -e "$enabled" ]; then
-        sleep 0.2
-        continue
-    fi
-
-    $(sed -n 's/^ExecStart=//p' "$unit") &
-    pid=$!
-    wait "$pid"
-    status=$?
-    if [ -n "$stopping" ]; then
-        # The signal interrupted the wait, not the daemon.
+        $(sed -n 's/^ExecStart=//p' "$unit") &
+        pid=$!
+        echo "$pid" >"$markers/$name.pid"
         wait "$pid"
-        break
-    fi
-    pid=
+        status=$?
+        if [ -n "$stopping" ]; then
+            # The signal interrupted the wait, not the service.
+            wait "$pid"
+            break
+        fi
+        pid=
 
-    # Restart=on-failure
-    if [ "$status" = 0 ]; then
-        rm -f "$enabled"
-    else
-        echo "orchester.service failed with status $status, restarting" >&2
-        sleep 2 # RestartSec
-    fi
-done
+        if [ "$status" = 0 ]; then
+            [ "$restart" = always ] || rm -f "$marker"
+        else
+            echo "$name.service failed with status $status, restarting" >&2
+            sleep 2 # RestartSec
+        fi
+    done
+}
+
+mkdir -p "$markers"
+supervise orchester-helper "$helper_unit" "$markers/helper-enabled" always &
+helper=$!
+supervise orchester "$daemon_unit" "$markers/enabled" on-failure &
+daemon=$!
+# docker stops the node with SIGINT.
+trap 'kill -TERM "$helper" "$daemon" 2>/dev/null' INT TERM
+# A signal interrupts a wait; the second one waits for the end.
+wait "$daemon"
+wait "$daemon"
+wait "$helper"

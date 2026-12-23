@@ -28,9 +28,26 @@ x-machine: &machine
 x-node: &node
   <<: *machine
   entrypoint: node-entrypoint
+  # containerd and runc run the containers (D7; docs/findings/S3.md).
+  privileged: true
+  environment:
+    <<: *environment
+    CONTAINERD: "1"
+    # e2e machines cannot suspend: the daemon's fake power control writes
+    # its markers here and wakes on a magic packet (D14).
+    ORCHESTER_FAKE_POWER: /var/lib/orchester-e2e/power
+  tmpfs:
+    - /run
   volumes:
     - target:/target
     - keys:/keys:ro
+    # overlayfs cannot stack on the container's own overlay file system. A
+    # volume, unlike a tmpfs, keeps the containers across a stop and start
+    # of the machine, as a disk does across a reboot (D9.5).
+    - /var/lib/containerd
+  depends_on:
+    registry-seed:
+      condition: service_completed_successfully
   # The daemon shuts down cleanly on SIGINT only.
   stop_signal: SIGINT
   healthcheck:
@@ -39,6 +56,30 @@ x-node: &node
     retries: 40
 
 services:
+  # The registry the nodes pull test images from, over plain HTTP.
+  registry:
+    image: registry:2
+    # A domain outside the cluster, for what containers may reach (egress).
+    networks:
+      default:
+        aliases: [registry.example]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5000/v2/"]
+      interval: 500ms
+      retries: 40
+
+  # One shot: pushes registry:5000/orchester-test:1, built FROM scratch with
+  # a static busybox, running `busybox httpd -f -p 8080`.
+  registry-seed:
+    image: orchester-e2e-machine
+    entrypoint: ["push-test-image", "registry:5000", "orchester-test", "1"]
+    environment:
+      NO_PROXY: registry
+      no_proxy: registry
+    depends_on:
+      registry:
+        condition: service_healthy
+
   admin:
     <<: *machine
     entrypoint: admin-entrypoint

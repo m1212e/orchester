@@ -16,6 +16,10 @@ eval "$(cargo llvm-cov show-env --sh 2>/dev/null)"
 
 case "${1:-}" in
     build)
+        # A second binary that reports version 99.0.0, to upgrade to (D12.2).
+        ORCHESTER_VERSION=99.0.0 cargo build --locked --profile "$profile" -p orchester
+        cp "$CARGO_TARGET_DIR/$profile/orchester" "$CARGO_TARGET_DIR/$profile/orchester-99.tmp"
+        mv "$CARGO_TARGET_DIR/$profile/orchester-99.tmp" "$CARGO_TARGET_DIR/$profile/orchester-99"
         cargo build --locked --profile "$profile" -p orchester
         ;;
     test)

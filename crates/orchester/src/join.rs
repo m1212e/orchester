@@ -1,9 +1,9 @@
 use anyhow::Context;
 use clap::Args;
-use config::AppConfig;
-use daemon::join::{JoinToken, join_cluster};
+use daemon::join::{AnyJoinToken, join_cluster};
 use db::Db;
 use iroh::{EndpointAddr, TransportAddr};
+use orchester_config::AppConfig;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -48,8 +48,13 @@ pub async fn handle(args: &JoinArgs, config: &AppConfig) -> anyhow::Result<()> {
     match (&args.target, &args.token_file) {
         (Some(target), _) => join_remote(args, target, config),
         (None, Some(path)) => {
+            if args.root_key.token.is_some() {
+                anyhow::bail!(
+                    "--token signs a join token for another machine; this machine joins with --token-file"
+                );
+            }
             let token =
-                JoinToken::decode(&read_token(path)?).context("The join token is not valid")?;
+                AnyJoinToken::decode(&read_token(path)?).context("The join token is not valid")?;
             join_local(&token, &args.peers, config).await
         }
         (None, None) => unreachable!("clap requires a target or a token file"),
@@ -67,7 +72,11 @@ fn read_token(path: &Path) -> anyhow::Result<String> {
 
 /// Joins this machine to the cluster through the first peer that accepts
 /// the token.
-async fn join_local(token: &JoinToken, peers: &[Peer], config: &AppConfig) -> anyhow::Result<()> {
+async fn join_local(
+    token: &AnyJoinToken,
+    peers: &[Peer],
+    config: &AppConfig,
+) -> anyhow::Result<()> {
     if peers.is_empty() {
         anyhow::bail!("Pass a node of the cluster to join through with --peer NODE_ID@HOST:PORT.");
     }
@@ -111,7 +120,13 @@ fn join_remote(args: &JoinArgs, target: &str, config: &AppConfig) -> anyhow::Res
         anyhow::bail!("{target} is already part of a cluster.");
     }
 
-    let token = token::sign(&args.token, &args.root_key, cluster_id, node.node_id)?;
+    let token = token::sign(
+        &args.token,
+        &args.root_key,
+        config,
+        cluster_id,
+        node.node_id,
+    )?;
     let info = remote.join(&token.encode()?, &peers)?;
     known_nodes::remember(config, &remote, &info)
 }

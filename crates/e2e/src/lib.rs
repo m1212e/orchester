@@ -2,11 +2,14 @@
 //! containers, set up from an admin container over SSH the way an admin sets
 //! up real machines. See `docker/compose.yaml`; `just e2e` runs the tests.
 
+use std::cell::RefCell;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const COMPOSE_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/docker/compose.yaml");
+/// The machines of a cluster across NAT (D2.5): see `docker/nat.yaml`.
+const NAT_COMPOSE_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/docker/nat.yaml");
 /// The port every node listens on; each has its own network address.
 pub const IROH_PORT: u16 = 11204;
 /// How long [`eventually`] waits for the cluster to get somewhere.
@@ -41,20 +44,41 @@ impl Output {
 /// dropped, unless `ORCHESTER_E2E_KEEP` is set.
 pub struct Cluster {
     project: String,
+    file: &'static str,
+    /// The machines [`Cluster::partition`] cut off, until [`Cluster::heal`].
+    cut_off: RefCell<Vec<usize>>,
 }
 
 impl Cluster {
     /// Starts the admin's machine and the given number of machines, at most
-    /// four. `name` tells the clusters of tests running side by side apart.
+    /// four, once the registry they pull test images from is healthy and
+    /// holds `registry:5000/orchester-test:1`. `name` tells the clusters of
+    /// tests running side by side apart.
     pub fn start(name: &str, nodes: usize) -> Self {
+        let machines: Vec<String> = std::iter::once("registry".to_string())
+            .chain((1..=nodes).map(machine))
+            .collect();
+        Self::start_from(COMPOSE_FILE, name, &machines)
+    }
+
+    /// Starts the machines of a cluster across NAT: `node1` on the public
+    /// network, configured to run the member relay; `node2` and `node3`
+    /// each behind its own masquerading router (see `docker/nat.yaml`).
+    pub fn start_behind_nat(name: &str) -> Self {
+        let machines = ["router2", "router3", "node1", "node2", "node3"].map(String::from);
+        Self::start_from(NAT_COMPOSE_FILE, name, &machines)
+    }
+
+    fn start_from(file: &'static str, name: &str, machines: &[String]) -> Self {
         let cluster = Self {
             project: format!("orchester-e2e-{name}"),
+            file,
+            cut_off: RefCell::new(Vec::new()),
         };
         // What an interrupted run may have left behind.
         cluster.compose(&["down", "--volumes"], None);
 
         let mut up = vec!["up", "--detach", "--wait", "admin"];
-        let machines: Vec<String> = (1..=nodes).map(machine).collect();
         up.extend(machines.iter().map(String::as_str));
         let started = cluster.compose(&up, None);
         assert!(
@@ -176,6 +200,101 @@ impl Cluster {
         assert!(restarted.success, "{}", restarted.stderr);
     }
 
+    /// Stops the machine `nodeN` the way a shutdown does, with its state
+    /// kept.
+    #[track_caller]
+    pub fn stop(&self, n: usize) {
+        let stopped = self.compose(&["stop", &machine(n)], None);
+        assert!(stopped.success, "{}", stopped.stderr);
+    }
+
+    /// Starts the machine `nodeN` again after [`Cluster::stop`], and waits
+    /// (up to a minute) until its healthcheck passes and its daemon
+    /// answers. The node entrypoint starts the daemon on boot.
+    #[track_caller]
+    pub fn start_machine(&self, n: usize) {
+        let started = self.compose(&["start", &machine(n)], None);
+        assert!(started.success, "{}", started.stderr);
+        eventually_within(
+            Duration::from_secs(60),
+            &format!("node{n} is healthy and its daemon answers"),
+            || {
+                let health = self.compose(&["ps", "--format", "{{.Health}}", &machine(n)], None);
+                health.success
+                    && health.stdout.trim() == "healthy"
+                    && self.node(n, &["nodes", "--local"]).success
+            },
+        );
+    }
+
+    /// Cuts the machines `alone` off the cluster's network: each is
+    /// disconnected from the compose project's default network. The
+    /// admin's machine stays on it and reaches the other side; commands run
+    /// on a cut-off machine with [`Cluster::node`], which does not use the
+    /// network.
+    #[track_caller]
+    pub fn partition(&self, alone: &[usize]) {
+        for &n in alone {
+            let cut = self.docker(&["network", "disconnect", &self.network(), &self.container(n)]);
+            assert!(cut.success, "{}", cut.stderr);
+            self.cut_off.borrow_mut().push(n);
+        }
+    }
+
+    /// Reconnects every machine [`Cluster::partition`] cut off.
+    #[track_caller]
+    pub fn heal(&self) {
+        let cut_off = std::mem::take(&mut *self.cut_off.borrow_mut());
+        for n in cut_off {
+            let healed = self.reconnect(n);
+            assert!(healed.success, "{}", healed.stderr);
+        }
+    }
+
+    /// Connects the machine `nodeN` to the default network again, under
+    /// its own name.
+    fn reconnect(&self, n: usize) -> Output {
+        self.docker(&[
+            "network",
+            "connect",
+            "--alias",
+            &machine(n),
+            &self.network(),
+            &self.container(n),
+        ])
+    }
+
+    /// The compose project's default network.
+    fn network(&self) -> String {
+        format!("{}_default", self.project)
+    }
+
+    /// The Docker container of the machine `nodeN`.
+    fn container(&self, n: usize) -> String {
+        format!("{}-{}-1", self.project, machine(n))
+    }
+
+    /// The network namespaces on the machine `nodeN` (`ip netns list`),
+    /// by name.
+    #[track_caller]
+    pub fn netns(&self, n: usize) -> Vec<String> {
+        self.exec(&machine(n), &["ip", "netns", "list"], None)
+            .expect_success()
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Runs `command` on the machine `nodeN` inside the network namespace
+    /// `netns` (`nsenter --net`).
+    pub fn in_netns(&self, n: usize, netns: &str, command: &[&str]) -> Output {
+        let path = format!("--net=/run/netns/{netns}");
+        let mut args = vec!["nsenter", path.as_str()];
+        args.extend(command);
+        self.exec(&machine(n), &args, None)
+    }
+
     #[track_caller]
     fn node_info(&self, n: usize, key: &str) -> Option<String> {
         let info = self.node(n, &["id"]).expect_success();
@@ -192,9 +311,18 @@ impl Cluster {
     }
 
     fn compose(&self, args: &[&str], stdin: Option<&str>) -> Output {
+        let mut command = vec!["compose", "--file", self.file, "--project-name"];
+        command.push(&self.project);
+        command.extend(args);
+        self.run_docker(&command, stdin)
+    }
+
+    fn docker(&self, args: &[&str]) -> Output {
+        self.run_docker(args, None)
+    }
+
+    fn run_docker(&self, args: &[&str], stdin: Option<&str>) -> Output {
         let mut child = Command::new("docker")
-            .args(["compose", "--file", COMPOSE_FILE, "--project-name"])
-            .arg(&self.project)
             .args(args)
             .stdin(if stdin.is_some() {
                 Stdio::piped()
@@ -224,6 +352,12 @@ impl Cluster {
 
 impl Drop for Cluster {
     fn drop(&mut self) {
+        // Heal a partition first, so `down` finds every machine where
+        // compose put it.
+        let cut_off = std::mem::take(&mut *self.cut_off.borrow_mut());
+        for n in cut_off {
+            let _ = self.reconnect(n);
+        }
         if std::thread::panicking() {
             let logs = self.compose(&["logs"], None);
             eprintln!("--- machines of {} ---\n{}", self.project, logs.stdout);
@@ -251,8 +385,15 @@ pub fn peer(node_id: &str, n: usize) -> String {
 /// Waits until the condition holds. Panics if it does not within half a
 /// minute.
 #[track_caller]
-pub fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + PATIENCE;
+pub fn eventually(what: &str, condition: impl FnMut() -> bool) {
+    eventually_within(PATIENCE, what, condition);
+}
+
+/// Waits until the condition holds. Panics if it does not within
+/// `patience`.
+#[track_caller]
+pub fn eventually_within(patience: Duration, what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + patience;
     while !condition() {
         assert!(Instant::now() < deadline, "gave up waiting until {what}");
         std::thread::sleep(Duration::from_millis(250));

@@ -1,0 +1,22 @@
+[package]
+name = "spike-s4"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Spike S4 (orchester.md#s4): island gateways as iroh relays.
+# Not a workspace member. `cargo run --release -- local` runs the in-process
+# proofs; docker/ runs the NAT proofs (see docs/findings/S4.md).
+[workspace]
+
+[dependencies]
+anyhow = "1"
+iroh        = "1.0.3"
+iroh-relay  = { version = "1.0.3", features = ["server"] }
+n0-future   = "0.3.2"
+tokio = { version = "1", features = ["full"] }
+rcgen = "0.14"
+rustls = { version = "0.23.33", default-features = false, features = ["ring", "std"] }
+sha2 = "0.10"
+data-encoding = "2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

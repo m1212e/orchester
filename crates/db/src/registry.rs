@@ -10,6 +10,8 @@ pub(crate) const TICKET_NAME: &str = "registry_ticket";
 pub struct RegistryStore<'db> {
     id: StoredValue<'db>,
     ticket: StoredValue<'db>,
+    state_id: StoredValue<'db>,
+    followed_rotations: StoredValue<'db>,
 }
 
 impl<'db> RegistryStore<'db> {
@@ -17,6 +19,8 @@ impl<'db> RegistryStore<'db> {
         Self {
             id: StoredValue::new(db, "registry_id"),
             ticket: StoredValue::new(db, TICKET_NAME),
+            state_id: StoredValue::new(db, "state_id"),
+            followed_rotations: StoredValue::new(db, "followed_rotations"),
         }
     }
 
@@ -35,6 +39,30 @@ impl<'db> RegistryStore<'db> {
     pub fn set_id(&self, id: &[u8; 32]) -> anyhow::Result<()> {
         self.id.set(id)?;
         self.ticket.remove()
+    }
+
+    /// The id of the cluster's state document, once this node opened it.
+    pub fn state_id(&self) -> anyhow::Result<Option<[u8; 32]>> {
+        self.state_id
+            .get()?
+            .map(|bytes| {
+                <[u8; 32]>::try_from(bytes)
+                    .map_err(|_| anyhow::anyhow!("stored state document id has unexpected length"))
+            })
+            .transpose()
+    }
+
+    pub fn set_state_id(&self, id: &[u8; 32]) -> anyhow::Result<()> {
+        self.state_id.set(id)
+    }
+
+    /// The root key rotations this node followed, encoded by the daemon.
+    pub fn followed_rotations(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        self.followed_rotations.get()
+    }
+
+    pub fn set_followed_rotations(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        self.followed_rotations.set(bytes)
     }
 
     pub fn ticket(&self) -> anyhow::Result<Option<String>> {
@@ -63,6 +91,17 @@ mod tests {
 
         assert!(store.id().unwrap().is_none());
         assert!(store.ticket().unwrap().is_none());
+    }
+
+    #[test]
+    fn state_id_round_trips() {
+        let (_dir, db) = temp_db();
+        let store = db.registry();
+        assert!(store.state_id().unwrap().is_none());
+
+        store.set_state_id(&[5; 32]).unwrap();
+
+        assert_eq!(store.state_id().unwrap(), Some([5; 32]));
     }
 
     #[test]

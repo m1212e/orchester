@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Builds an image FROM scratch holding a static busybox (busybox-static)
+# and pushes it to a registry over its HTTP API, without docker or skopeo:
+#
+#   push-test-image <registry> <name> <tag>
+set -euo pipefail
+registry=$1 name=$2 tag=$3
+work=$(mktemp -d)
+mkdir -p "$work/root/bin"
+cp /bin/busybox "$work/root/bin/busybox"
+# What `busybox httpd` serves at / (it runs in /).
+echo "orchester-test" >"$work/root/index.html"
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$work/root" -cf "$work/layer.tar" .
+gzip -n -c "$work/layer.tar" >"$work/layer.tar.gz"
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+diff_id=sha256:$(sha "$work/layer.tar")
+arch=$(dpkg --print-architecture)
+cat >"$work/config.json" <<JSON
+{"architecture":"$arch","os":"linux","config":{"Env":["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],"Cmd":["busybox","httpd","-f","-p","8080"]},"rootfs":{"type":"layers","diff_ids":["$diff_id"]}}
+JSON
+push_blob() {
+    local file=$1 digest=sha256:$(sha "$1") location
+    location=$(curl -fsS -X POST -D - -o /dev/null "http://$registry/v2/$name/blobs/uploads/" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p')
+    case "$location" in http*) ;; *) location="http://$registry$location" ;; esac
+    case "$location" in *\?*) sep='&' ;; *) sep='?' ;; esac
+    curl -fsS -X PUT -H 'Content-Type: application/octet-stream' --data-binary "@$file" "$location${sep}digest=$digest" >/dev/null
+    echo "$digest"
+}
+config_digest=$(push_blob "$work/config.json")
+layer_digest=$(push_blob "$work/layer.tar.gz")
+cat >"$work/manifest.json" <<JSON
+{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"$config_digest","size":$(stat -c %s "$work/config.json")},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"$layer_digest","size":$(stat -c %s "$work/layer.tar.gz")}]}
+JSON
+curl -fsS -X PUT -H 'Content-Type: application/vnd.oci.image.manifest.v1+json' --data-binary "@$work/manifest.json" "http://$registry/v2/$name/manifests/$tag"
+echo "pushed $registry/$name:$tag"

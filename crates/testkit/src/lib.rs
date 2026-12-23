@@ -6,12 +6,13 @@
 //! Only use it from integration tests: a unit test inside `daemon` or `db`
 //! that pulls it in gets a second copy of its own crate.
 
+mod power;
 mod runtime;
 
+pub use power::{FakePower, FakeWaker, PowerCall};
 pub use runtime::{Call, MockContainerRuntime};
 
 use anyhow::Context;
-use config::AppConfig;
 use daemon::cluster_id::ClusterId;
 use daemon::join::{JoinClaims, JoinToken, join_cluster};
 use daemon::node_info::NodeInfo;
@@ -19,9 +20,11 @@ use daemon::signed::test_root_key;
 use daemon::{control, node_identity};
 use db::Db;
 use iroh::{EndpointAddr, TransportAddr};
+use orchester_config::AppConfig;
 use std::future::Future;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -39,6 +42,8 @@ pub struct TestNode {
     /// The node id and the port it really bound.
     pub info: NodeInfo,
     pub config: AppConfig,
+    /// The container runtime the daemon runs containers with.
+    pub runtime: MockContainerRuntime,
     _dir: tempfile::TempDir,
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<anyhow::Result<()>>,
@@ -88,7 +93,7 @@ impl TestCluster {
             &self.root_key,
             &JoinClaims::new(self.cluster_id, node_id, Duration::from_secs(60)),
         );
-        join_cluster(&db, &config, &token, &[peer]).await?;
+        join_cluster(&db, &config, &token.into(), &[peer]).await?;
 
         self.nodes.push(TestNode::start(dir, config, db).await?);
         Ok(self.nodes.last().expect("a node was just added"))
@@ -112,13 +117,20 @@ impl TestNode {
         // The daemon future is not `Send`, so it cannot be spawned on the
         // test's runtime: it gets a runtime and a thread of its own.
         let daemon_config = config.clone();
+        let runtime = MockContainerRuntime::default();
+        let daemon_runtime = runtime.clone();
         let task = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(daemon::run_until(&db, &daemon_config, async {
-                    let _ = stop.await;
-                }))
+                .block_on(daemon::run_until_with(
+                    &db,
+                    &daemon_config,
+                    Arc::new(daemon_runtime),
+                    async {
+                        let _ = stop.await;
+                    },
+                ))
         });
 
         let socket = config.control_socket_path();
@@ -150,6 +162,7 @@ impl TestNode {
         Ok(Self {
             info,
             config,
+            runtime,
             _dir: dir,
             shutdown: Some(shutdown),
             task,

@@ -1,0 +1,19 @@
+[package]
+name = "spike-s3"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Spike S3 (orchester.md#s3): containerd-client against containerd 2.x and 1.7.
+# Not a workspace member. docker/ runs it in a privileged container with
+# containerd, runc and a local registry (see docs/findings/S3.md).
+[workspace]
+
+[dependencies]
+anyhow = "1"
+containerd-client = "0.9.0"
+oci-spec = { version = "0.10.0", default-features = false, features = ["runtime", "image"] }
+prost-types = "0.14"
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }

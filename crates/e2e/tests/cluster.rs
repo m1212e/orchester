@@ -1,7 +1,8 @@
 //! End-to-end tests against a cluster in Docker containers. They are ignored
 //! by default since they need the images and the binary `just e2e` builds.
 
-use e2e::{Cluster, eventually, peer};
+use e2e::{Cluster, eventually, eventually_within, peer};
+use std::time::Duration;
 
 const REMOVED: &str = "This node was removed from the cluster";
 
@@ -284,8 +285,44 @@ fn init_refuses_a_root_key_that_is_not_ed25519() {
         .expect_failure();
 
     assert!(
-        error.contains("Only Ed25519 keys can be the root key"),
+        error.contains("Only Ed25519 keys (ssh-ed25519 or sk-ssh-ed25519) can be the root key"),
         "{error}"
     );
     assert_eq!(cluster.cluster_id(1), None);
+}
+
+/// The NAME and STATUS columns `orchester nodes --via node1` shows for the
+/// node, or nothing while node1 does not answer or list it.
+fn name_and_status(cluster: &Cluster, node_id: &str) -> Option<(String, String)> {
+    let nodes = cluster.admin(&["nodes", "--via", "node1"]);
+    if !nodes.success {
+        return None;
+    }
+    let line = nodes
+        .stdout
+        .lines()
+        .find(|line| line.starts_with(node_id))?;
+    let mut columns = line.split_whitespace().skip(1);
+    Some((columns.next()?.to_owned(), columns.next()?.to_owned()))
+}
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn nodes_shows_a_stopped_node_as_dead() {
+    let cluster = Cluster::start("nodes-dead", 3);
+    let ids = [cluster.init(), cluster.join(2), cluster.join(3)];
+    let shows = |n: usize, status: &str| {
+        name_and_status(&cluster, &ids[n - 1]) == Some((format!("node{n}"), status.to_owned()))
+    };
+    eventually("node1 shows every node alive", || {
+        (1..=3).all(|n| shows(n, "alive"))
+    });
+
+    cluster.stop(3);
+
+    // Suspect after 6 s without a heartbeat, dead 16 s later.
+    eventually_within(Duration::from_secs(60), "node1 shows node3 dead", || {
+        shows(3, "dead")
+    });
+    assert!(shows(1, "alive") && shows(2, "alive"));
 }

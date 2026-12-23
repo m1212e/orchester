@@ -1,9 +1,9 @@
 mod service;
 
 use clap::Args;
-use config::AppConfig;
 use db::Db;
 use inquire::{InquireError, Select};
+use orchester_config::AppConfig;
 use ssh_key::{Algorithm, AuthorizedKeys, HashAlg, PublicKey};
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -41,7 +41,7 @@ pub async fn handle(init_args: &InitArgs, config: &AppConfig) -> anyhow::Result<
 /// Initializes the cluster on this machine.
 fn init_local(init_args: &InitArgs, config: &AppConfig) -> anyhow::Result<()> {
     let pubkey = match &init_args.pubkey {
-        Some(path) => read_pubkey(path)?,
+        Some(path) => ensure_ed25519(read_pubkey(path)?)?,
         None => {
             let authorized_keys_path = dirs::home_dir()
                 .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?
@@ -63,12 +63,11 @@ fn init_local(init_args: &InitArgs, config: &AppConfig) -> anyhow::Result<()> {
                 );
             }
 
-            pick_key(
-                entries
-                    .into_iter()
-                    .map(|entry| entry.public_key().clone())
-                    .collect(),
-            )?
+            let keys = entries
+                .into_iter()
+                .map(|entry| entry.public_key().clone())
+                .collect();
+            pick_key(only_ed25519(keys, "authorized_keys")?)?
         }
     };
 
@@ -96,6 +95,13 @@ pub(crate) fn finish_setup(db: Db, config: &AppConfig) -> anyhow::Result<()> {
         cluster_id: ClusterId::load(&db)?,
     };
 
+    let root_key = db
+        .root_key()
+        .get()?
+        .map(|key| key.to_openssh())
+        .transpose()?
+        .unwrap_or_default();
+
     // The service starts the daemon, which needs the database.
     drop(db);
 
@@ -104,12 +110,15 @@ pub(crate) fn finish_setup(db: Db, config: &AppConfig) -> anyhow::Result<()> {
             "skipping systemd user service registration in a debug build; \
              start the daemon manually with `orchester daemon`"
         );
-    } else if let Err(e) = service::register_daemon_user_service() {
-        tracing::warn!(
-            error = %e,
-            "failed to register the orchester daemon as a systemd user service; \
-             you can start it manually with `orchester daemon`"
-        );
+    } else {
+        if let Err(e) = service::register_daemon_user_service() {
+            tracing::warn!(
+                error = %e,
+                "failed to register the orchester daemon as a systemd user service; \
+                 you can start it manually with `orchester daemon`"
+            );
+        }
+        crate::helper::install_for_this_user(root_key);
     }
 
     // What another machine needs to reach this node; a remote init or join
@@ -132,6 +141,12 @@ fn init_remote(init_args: &InitArgs, target: &str, config: &AppConfig) -> anyhow
 /// The root key the admin works with: the one in the given public key file,
 /// or one of the keys in the SSH agent.
 pub(crate) fn root_key_from_agent(pubkey: Option<&Path>) -> anyhow::Result<PublicKey> {
+    key_from_agent(pubkey, "root key")
+}
+
+/// A key to sign with, as [`root_key_from_agent`] picks it; `label` names
+/// it in the message saying which key is used.
+pub(crate) fn key_from_agent(pubkey: Option<&Path>, label: &str) -> anyhow::Result<PublicKey> {
     let key = match pubkey {
         Some(path) => ensure_ed25519(read_pubkey(path)?)?,
         None => {
@@ -144,11 +159,11 @@ pub(crate) fn root_key_from_agent(pubkey: Option<&Path>) -> anyhow::Result<Publi
         }
     };
 
-    eprintln!("Using root key {}", describe_key(&key));
+    eprintln!("Using {label} {}", describe_key(&key));
     Ok(key)
 }
 
-fn read_pubkey(path: &Path) -> anyhow::Result<PublicKey> {
+pub(crate) fn read_pubkey(path: &Path) -> anyhow::Result<PublicKey> {
     let (content, source) = if path == Path::new("-") {
         let mut content = String::new();
         std::io::stdin().read_to_string(&mut content)?;
@@ -165,7 +180,7 @@ fn read_pubkey(path: &Path) -> anyhow::Result<PublicKey> {
 }
 
 /// The public keys held by this machine's SSH agent.
-fn agent_keys() -> anyhow::Result<Vec<PublicKey>> {
+pub(crate) fn agent_keys() -> anyhow::Result<Vec<PublicKey>> {
     let output = Command::new("ssh-add")
         .arg("-L")
         .output()
@@ -182,31 +197,33 @@ fn agent_keys() -> anyhow::Result<Vec<PublicKey>> {
         );
     }
 
-    only_ed25519(keys)
+    only_ed25519(keys, "the SSH agent")
 }
 
-/// The root key must be Ed25519, like the node keys and the iroh documents
-/// it signs for.
-fn ensure_ed25519(key: PublicKey) -> anyhow::Result<PublicKey> {
-    if key.algorithm() != Algorithm::Ed25519 {
+/// Whether a key can be the root key: Ed25519, like the node keys and the
+/// iroh documents it signs for, kept in a file or on a FIDO hardware key.
+fn is_ed25519(key: &PublicKey) -> bool {
+    matches!(key.algorithm(), Algorithm::Ed25519 | Algorithm::SkEd25519)
+}
+
+/// The root key must be Ed25519 (`ssh-ed25519` or `sk-ssh-ed25519`).
+pub(crate) fn ensure_ed25519(key: PublicKey) -> anyhow::Result<PublicKey> {
+    if !is_ed25519(&key) {
         anyhow::bail!(
-            "Only Ed25519 keys can be the root key, but this is a {} key. Create one with `ssh-keygen -t ed25519`.",
+            "Only Ed25519 keys (ssh-ed25519 or sk-ssh-ed25519) can be the root key, but this is a {} key. Create one with `ssh-keygen -t ed25519`.",
             key.algorithm()
         );
     }
     Ok(key)
 }
 
-/// Keeps the Ed25519 keys, and fails if there are none.
-fn only_ed25519(keys: Vec<PublicKey>) -> anyhow::Result<Vec<PublicKey>> {
+/// Keeps the Ed25519 keys (plain or FIDO), and fails if there are none.
+fn only_ed25519(keys: Vec<PublicKey>, source: &str) -> anyhow::Result<Vec<PublicKey>> {
     let found = keys.len();
-    let keys: Vec<PublicKey> = keys
-        .into_iter()
-        .filter(|key| key.algorithm() == Algorithm::Ed25519)
-        .collect();
+    let keys: Vec<PublicKey> = keys.into_iter().filter(is_ed25519).collect();
     if keys.is_empty() {
         anyhow::bail!(
-            "Only Ed25519 keys can be the root key, and none of the {found} keys in the SSH agent is one. Create one with `ssh-keygen -t ed25519` and add it with `ssh-add`."
+            "Only Ed25519 keys (ssh-ed25519 or sk-ssh-ed25519) can be the root key, and none of the {found} keys in {source} is one. Create one with `ssh-keygen -t ed25519` and add it there."
         );
     }
     Ok(keys)
@@ -242,7 +259,7 @@ fn pick_key(keys: Vec<PublicKey>) -> anyhow::Result<PublicKey> {
 
 /// One-line label for a key in the picker: algorithm, fingerprint and, if
 /// present, the key's comment.
-fn describe_key(key: &PublicKey) -> String {
+pub(crate) fn describe_key(key: &PublicKey) -> String {
     let algo = key.algorithm();
     let fingerprint = key.fingerprint(HashAlg::Sha256);
     match key.comment() {
@@ -254,7 +271,7 @@ fn describe_key(key: &PublicKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::{describe_key, ensure_ed25519, only_ed25519};
-    use ssh_key::public::{Ed25519PublicKey, KeyData, RsaPublicKey};
+    use ssh_key::public::{Ed25519PublicKey, KeyData, RsaPublicKey, SkEd25519};
     use ssh_key::{Mpint, PublicKey};
 
     fn test_key(byte: u8, comment: &str) -> PublicKey {
@@ -298,9 +315,28 @@ mod tests {
 
     #[test]
     fn the_agent_keys_are_narrowed_to_ed25519() {
-        let keys = only_ed25519(vec![rsa_key(), test_key(1, "a")]).unwrap();
+        let keys = only_ed25519(vec![rsa_key(), test_key(1, "a")], "x").unwrap();
 
         assert_eq!(keys, [test_key(1, "a")]);
-        assert!(only_ed25519(vec![rsa_key()]).is_err());
+        assert!(only_ed25519(vec![rsa_key()], "x").is_err());
+    }
+
+    fn sk_key(byte: u8) -> PublicKey {
+        PublicKey::new(
+            KeyData::SkEd25519(SkEd25519::new(Ed25519PublicKey([byte; 32]), "ssh:")),
+            "",
+        )
+    }
+
+    #[test]
+    fn ensure_ed25519_accepts_an_sk_ed25519_key() {
+        assert_eq!(ensure_ed25519(sk_key(1)).unwrap(), sk_key(1));
+    }
+
+    #[test]
+    fn only_ed25519_keeps_sk_ed25519_keys() {
+        let keys = only_ed25519(vec![rsa_key(), test_key(1, "a"), sk_key(2)], "x").unwrap();
+
+        assert_eq!(keys, [test_key(1, "a"), sk_key(2)]);
     }
 }

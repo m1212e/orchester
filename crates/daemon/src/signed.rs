@@ -7,6 +7,7 @@ use data_encoding::BASE64URL_NOPAD;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use ssh_key::{HashAlg, PublicKey, SshSig};
+use std::collections::BTreeSet;
 use std::marker::PhantomData;
 
 /// The hash `sshsig` signs. SHA-512 because ssh-agent clients sign RSA keys
@@ -55,6 +56,17 @@ impl<C: Claims> Signed<C> {
         postcard::from_bytes(&self.claims).context("The signed claims are not valid")
     }
 
+    /// The claims without checking the signature: only to file the
+    /// statement, never to trust it.
+    pub fn unverified_claims(&self) -> anyhow::Result<C> {
+        postcard::from_bytes(&self.claims).context("The signed claims are not valid")
+    }
+
+    /// The signed bytes, not yet checked.
+    pub(crate) fn claim_bytes(&self) -> &[u8] {
+        &self.claims
+    }
+
     /// The key that made the signature, whether or not it is valid.
     pub fn signer(&self) -> anyhow::Result<PublicKey> {
         Ok(self.signature()?.public_key().clone().into())
@@ -98,6 +110,126 @@ impl<C: Claims> Signed<C> {
         )
         .unwrap();
         Self::new(claims, &signature).unwrap()
+    }
+}
+
+/// Claims a delegated key may sign too (D4.8): their own time field is the
+/// `time` the delegation token is judged by.
+pub trait Endorsable: Claims {
+    /// Seconds since the Unix epoch.
+    fn time(&self) -> u64;
+}
+
+/// Claims signed by a delegated key, in the same namespace as the root key
+/// signs them, with the delegation token that lets it (D4.8).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(bound = "")]
+pub struct Endorsed<C> {
+    /// The `sshsig` by the delegated key.
+    pub statement: Signed<C>,
+    /// The Biscuit token minted by the root key for that key.
+    pub token: Vec<u8>,
+}
+
+impl<C: Endorsable> Endorsed<C> {
+    /// Checks the signature with the key inside it, then the token: rooted
+    /// in one of `roots`, held by the signer, granting `right` for all
+    /// spaces at the claims' own time, and none of its revocation ids in
+    /// `revoked`. Returns the claims.
+    pub fn verify(
+        &self,
+        roots: &[PublicKey],
+        right: &str,
+        revoked: &BTreeSet<Vec<u8>>,
+    ) -> anyhow::Result<C> {
+        let signer = self.statement.signer()?;
+        let claims = self
+            .statement
+            .verify(&signer)
+            .map_err(|_| anyhow::anyhow!("The signature does not match the statement"))?;
+        let ids =
+            state::auth::check_statement_token(&self.token, roots, &signer, right, claims.time())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if ids.iter().any(|id| revoked.contains(id)) {
+            anyhow::bail!("It was signed with a revoked key");
+        }
+        Ok(claims)
+    }
+
+    pub fn to_bytes(&self) -> anyhow::Result<Vec<u8>> {
+        Ok(postcard::to_stdvec(self)?)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        postcard::from_bytes(bytes).context("Not a valid endorsed statement")
+    }
+
+    /// Signs claims with private keys at hand. Outside tests the delegated
+    /// key signs through the SSH agent.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn sign(key: &ssh_key::PrivateKey, token: Vec<u8>, claims: &C) -> Self {
+        Self {
+            statement: Signed::sign(key, claims),
+            token,
+        }
+    }
+}
+
+/// A statement of the root key, or of a delegated key with its token.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(bound = "")]
+pub enum Statement<C> {
+    Root(Signed<C>),
+    Endorsed(Endorsed<C>),
+}
+
+impl<C: Endorsable> Statement<C> {
+    /// A root statement verifies with one of `roots`; an endorsed one as
+    /// [`Endorsed::verify`] says. Callers pick `roots` and `revoked` by what
+    /// the statement does (D4.8).
+    pub fn verify(
+        &self,
+        roots: &[PublicKey],
+        right: &str,
+        revoked: &BTreeSet<Vec<u8>>,
+    ) -> anyhow::Result<C> {
+        match self {
+            Self::Root(signed) => {
+                let mut error = None;
+                for root in roots {
+                    match signed.verify(root) {
+                        Ok(claims) => return Ok(claims),
+                        Err(e) => error = error.or(Some(e)),
+                    }
+                }
+                Err(error.unwrap_or_else(|| {
+                    anyhow::anyhow!("It was not signed by the cluster's root key")
+                }))
+            }
+            Self::Endorsed(endorsed) => endorsed.verify(roots, right, revoked),
+        }
+    }
+}
+
+/// An admin's request that a node sleeps (D14.5): `orchester node sleep`.
+/// Root-signed, or endorsed by a key with the `nodes` right for all spaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SleepClaims {
+    pub cluster_id: crate::cluster_id::ClusterId,
+    pub node: [u8; 32],
+    /// Sleep even while containers hold the node (never its own work).
+    pub force: bool,
+    /// Seconds since the Unix epoch; the request is dropped after it.
+    pub expires_at: u64,
+}
+
+impl Claims for SleepClaims {
+    const NAMESPACE: &'static str = "orchester-sleep";
+}
+
+impl Endorsable for SleepClaims {
+    fn time(&self) -> u64 {
+        self.expires_at
     }
 }
 
@@ -179,6 +311,121 @@ pub(crate) mod tests {
         let signed = Signed::sign(&root_key(), &Hello(1));
 
         assert_eq!(Signed::decode(&signed.encode().unwrap()).unwrap(), signed);
+    }
+
+    #[test]
+    fn verify_accepts_an_sk_ed25519_signature() {
+        use ed25519_dalek::Signer;
+        use sha2::{Digest, Sha256};
+        use ssh_key::public::{Ed25519PublicKey, KeyData, SkEd25519};
+        use ssh_key::{Algorithm, Signature};
+
+        // A FIDO authenticator holding this key, registered for "ssh:".
+        let authenticator = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let application = "ssh:";
+        let key = KeyData::SkEd25519(SkEd25519::new(
+            Ed25519PublicKey(authenticator.verifying_key().to_bytes()),
+            application,
+        ));
+
+        // What sshsig hands the authenticator, and what the authenticator
+        // signs: sha256(application) || flags || counter || sha256(data).
+        let claims = Hello(1).to_bytes().unwrap();
+        let data = SshSig::signed_data(Hello::NAMESPACE, SIGNATURE_HASH, &claims).unwrap();
+        let flags_and_counter = [0x01, 0, 0, 0, 1];
+        let mut signed = Sha256::digest(application).to_vec();
+        signed.extend(flags_and_counter);
+        signed.extend(Sha256::digest(&data));
+        let mut bytes = authenticator.sign(&signed).to_bytes().to_vec();
+        bytes.extend(flags_and_counter);
+
+        let signature = Signature::new(Algorithm::SkEd25519, bytes).unwrap();
+        let sshsig = SshSig::new(key.clone(), Hello::NAMESPACE, SIGNATURE_HASH, signature).unwrap();
+        let signed = Signed::new(&Hello(1), &sshsig).unwrap();
+
+        assert_eq!(signed.verify(&PublicKey::from(key)).unwrap(), Hello(1));
+    }
+
+    impl Endorsable for Hello {
+        fn time(&self) -> u64 {
+            2_000_000_000
+        }
+    }
+
+    /// A delegated key and its token from `root` with `block`.
+    pub(crate) fn delegated(root: &PrivateKey, block: &str) -> (PrivateKey, Vec<u8>) {
+        let key = test_root_key();
+        let token = state::auth::mint_for_tests(root, key.public_key(), block);
+        (key, token)
+    }
+
+    #[test]
+    fn an_endorsed_statement_verifies_with_its_token() {
+        let root = root_key();
+        let (key, token) = delegated(
+            &root,
+            "right(\"join\");\nall_spaces(true);\ncheck if time($t), $t <= 2100-01-01T00:00:00Z;",
+        );
+        let endorsed = Endorsed::sign(&key, token.clone(), &Hello(1));
+        let roots = [root.public_key().clone()];
+
+        assert_eq!(
+            endorsed.verify(&roots, "join", &BTreeSet::new()).unwrap(),
+            Hello(1)
+        );
+        let statement = Statement::Endorsed(endorsed.clone());
+        assert_eq!(
+            statement.verify(&roots, "join", &BTreeSet::new()).unwrap(),
+            Hello(1)
+        );
+        assert_eq!(
+            Statement::Root(Signed::sign(&root, &Hello(2)))
+                .verify(&roots, "join", &BTreeSet::new())
+                .unwrap(),
+            Hello(2)
+        );
+        // Another root key, a revoked token, or a token held by another key
+        // do not verify.
+        assert!(
+            endorsed
+                .verify(&[root_key().public_key().clone()], "join", &BTreeSet::new())
+                .is_err()
+        );
+        let ids = state::auth::check_statement_token(&token, &roots, key.public_key(), "join", 1)
+            .unwrap();
+        let revoked = ids.into_iter().collect();
+        assert!(endorsed.verify(&roots, "join", &revoked).is_err());
+        let thief = Endorsed::sign(&root_key(), token, &Hello(1));
+        assert!(thief.verify(&roots, "join", &BTreeSet::new()).is_err());
+        assert_eq!(
+            Endorsed::<Hello>::from_bytes(&endorsed.to_bytes().unwrap()).unwrap(),
+            endorsed
+        );
+    }
+
+    #[test]
+    fn an_endorsed_statement_without_the_right_is_refused() {
+        let root = root_key();
+        let roots = [root.public_key().clone()];
+        let (key, token) = delegated(&root, "right(\"deploy\");\nall_spaces(true);");
+        let endorsed = Endorsed::sign(&key, token, &Hello(1));
+        let error = endorsed
+            .verify(&roots, "join", &BTreeSet::new())
+            .unwrap_err();
+        assert!(error.to_string().contains("does not allow"), "{error}");
+
+        // The right, but not for the whole cluster.
+        let (key, token) = delegated(&root, "right(\"join\");\nspace_prefix(\"my-app\");");
+        let endorsed = Endorsed::sign(&key, token, &Hello(1));
+        assert!(endorsed.verify(&roots, "join", &BTreeSet::new()).is_err());
+
+        // Expired by the claims' own time.
+        let (key, token) = delegated(
+            &root,
+            "right(\"join\");\nall_spaces(true);\ncheck if time($t), $t <= 2030-01-01T00:00:00Z;",
+        );
+        let endorsed = Endorsed::sign(&key, token, &Hello(1));
+        assert!(endorsed.verify(&roots, "join", &BTreeSet::new()).is_err());
     }
 
     #[test]

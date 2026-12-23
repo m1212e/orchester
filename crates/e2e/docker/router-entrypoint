@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# A home router of nat.yaml (after spike S4): forwards its LAN to the public
+# network and masquerades it, and lets nothing in that does not answer what
+# the LAN sent.
+set -euo pipefail
+public_if=$(ip -o -4 addr show | awk -v net="$PUBLIC_NET" 'index($4, net) == 1 {print $2}')
+lan_if=$(ip -o -4 addr show | awk -v net="$LAN_NET" 'index($4, net) == 1 {print $2}')
+# The way out is the public network.
+ip route replace default via "${PUBLIC_NET}1" dev "$public_if"
+iptables -t nat -A POSTROUTING -o "$public_if" -j MASQUERADE
+# Out to the public network only: Docker's host would route on to the other
+# LANs, which the internet would not.
+iptables -A FORWARD -o "$public_if" ! -d "${PUBLIC_NET}0/24" -j DROP
+iptables -A FORWARD -i "$lan_if" ! -o "$public_if" -j DROP
+iptables -A FORWARD -i "$public_if" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A FORWARD -i "$public_if" -j DROP
+# Nor does the router itself take anything unsolicited (accepting it would
+# confirm a conntrack entry that keeps hole punching from working).
+iptables -A INPUT -i "$public_if" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A INPUT -i "$public_if" -j DROP
+echo "router: masquerading $lan_if via $public_if"
+touch /run/router-ready
+trap 'exit 0' INT TERM
+sleep infinity &
+wait

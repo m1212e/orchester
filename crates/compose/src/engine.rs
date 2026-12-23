@@ -2,17 +2,23 @@
 //! checking of the values; nothing is validated by hand per field.
 
 use rhai::serde::{from_dynamic, to_dynamic};
-use rhai::{Dynamic, Engine, EvalAltResult, Map, Module, module_resolvers::DummyModuleResolver};
-use serde::Serialize;
+use rhai::{
+    Array, Dynamic, Engine, EvalAltResult, Map, Module, module_resolvers::DummyModuleResolver,
+};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::rc::Rc;
 use types::{
-    ContainerSpec, HealthCheck, LoadBalance, Pin, Port, ProxyBackend, ProxyConfig, ResourceHints,
-    VolumeMode, VolumeSpec,
+    AwakeWhen, ContainerSpec, Egress, HealthCheck, LoadBalance, NodeSection, NodeSelector, Pin,
+    Port, PowerMode, PowerPolicy, ProxyBackend, ProxyConfig, ResourceHints, VolumeMode, VolumeSpec,
 };
 
 type Result<T> = std::result::Result<T, Box<EvalAltResult>>;
 
-pub(crate) fn engine() -> Engine {
+/// An engine with the limits every file runs under and nothing
+/// registered.
+fn sandbox() -> Engine {
     let mut engine = Engine::new();
 
     // A compose file only describes containers. It must not run forever,
@@ -29,10 +35,16 @@ pub(crate) fn engine() -> Engine {
         .set_allow_shadowing(false);
     engine.on_print(|text| tracing::info!("{text}"));
     engine.on_debug(|text, _, _| tracing::info!("{text}"));
+    engine
+}
 
+pub(crate) fn engine() -> Engine {
+    let mut engine = sandbox();
     engine.register_type_with_name::<ContainerSpec>("Container");
     engine.register_fn("container", |map: Map| -> Result<ContainerSpec> {
-        from_dynamic(&map.into())
+        let spec: ContainerSpec = from_dynamic(&map.into())?;
+        spec.validate()?;
+        Ok(spec)
     });
 
     // Nested values stay maps; their constructors only report a mistake at
@@ -63,12 +75,114 @@ pub(crate) fn engine() -> Engine {
         module.set_native_fn("NodeId", |id: &str| to_dynamic(Pin::NodeId(id.to_owned())));
         Ok(())
     });
+    register_enum(&mut engine, "Egress", |module| {
+        unit(module, "All", Egress::All)?;
+        unit(module, "Overlay", Egress::Overlay)?;
+        unit(module, "None", Egress::None)?;
+        module.set_native_fn("Domains", |domains: Array| {
+            to_dynamic(Egress::Domains(from_dynamic(&domains.into())?))
+        });
+        Ok(())
+    });
+    register_enum(&mut engine, "AwakeWhen", |module| {
+        unit(module, "Running", AwakeWhen::Running)?;
+        module.set_native_fn("Busy", |map: Map| {
+            let busy: Busy = from_dynamic(&map.into())?;
+            to_dynamic(AwakeWhen::Busy {
+                busy_check: busy.busy_check,
+            })
+        });
+        Ok(())
+    });
 
     // Nothing is resolved here: the node replaces the placeholder when it
     // starts the container.
     engine.register_fn("secret", |name: &str| format!("${{secret:{name}}}"));
 
     engine
+}
+
+/// The engine `cluster.rhai` runs in (D14.3): `node(..)` and `power(..)`.
+/// Every node section made is pushed to `sections`.
+pub(crate) fn cluster_engine(sections: Rc<RefCell<Vec<NodeSection>>>) -> Engine {
+    let mut engine = sandbox();
+    engine.register_type_with_name::<NodeSection>("Node");
+    engine.register_type_with_name::<PowerPolicy>("Power");
+    engine.register_fn("power", power_policy);
+    engine.register_fn("node", move |mut map: Map| -> Result<NodeSection> {
+        let power = match map.remove("power") {
+            None => PowerPolicy::default(),
+            Some(value) if value.is::<PowerPolicy>() => value.cast::<PowerPolicy>(),
+            Some(value) => match value.try_cast::<Map>() {
+                Some(map) => power_policy(map)?,
+                None => return Err("power: expected power(#{ .. })".into()),
+            },
+        };
+        let selector: Selector = from_dynamic(&map.into())?;
+        let selector = match (selector.name, selector.id) {
+            (Some(name), None) => NodeSelector::Name(name),
+            (None, Some(id)) => NodeSelector::Id(id),
+            (Some(_), Some(_)) => {
+                return Err("a node section takes `name` or `id`, not both".into());
+            }
+            (None, None) => return Err("a node section needs `name` or `id`".into()),
+        };
+        let section = NodeSection { selector, power };
+        sections.borrow_mut().push(section.clone());
+        Ok(section)
+    });
+    register_enum(&mut engine, "PowerMode", |module| {
+        unit(module, "Suspend", PowerMode::Suspend)?;
+        unit(module, "Hibernate", PowerMode::Hibernate)
+    });
+    engine
+}
+
+/// The map `node(..)` takes besides `power`. `wake_hook` is not a field:
+/// it runs a command, so only the node's own `config.toml` sets it (§19).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selector {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+/// The map `power(..)` takes; see [`Selector`] for `wake_hook`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PowerMap {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    idle_timeout: Option<String>,
+    #[serde(default)]
+    mode: Option<PowerMode>,
+}
+
+fn power_policy(map: Map) -> Result<PowerPolicy> {
+    let map: PowerMap = from_dynamic(&map.into())?;
+    let defaults = PowerPolicy::default();
+    let idle_timeout_secs = match map.idle_timeout {
+        None => defaults.idle_timeout_secs,
+        Some(text) => humantime::parse_duration(&text)
+            .map_err(|e| format!("idle_timeout `{text}`: {e}"))?
+            .as_secs(),
+    };
+    Ok(PowerPolicy {
+        enabled: map.enabled.unwrap_or(defaults.enabled),
+        idle_timeout_secs,
+        mode: map.mode.unwrap_or(defaults.mode),
+    })
+}
+
+/// The map `AwakeWhen::Busy` takes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Busy {
+    #[serde(default)]
+    busy_check: Option<Vec<String>>,
 }
 
 /// Reads a map as a `T` and gives it back as a map.

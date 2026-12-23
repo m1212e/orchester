@@ -17,8 +17,8 @@ pub fn load_or_create(db: &Db) -> anyhow::Result<SecretKey> {
 #[cfg(test)]
 mod tests {
     use super::load_or_create;
-    use config::AppConfig;
     use db::Db;
+    use orchester_config::AppConfig;
 
     fn temp_db() -> (tempfile::TempDir, Db) {
         let dir = tempfile::tempdir().unwrap();

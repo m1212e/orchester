@@ -1,17 +1,19 @@
 //! Types and trait definitions shared by the crates. No logic.
 
-mod cluster;
 mod control;
 mod error;
-mod operation;
+mod power;
 mod runtime;
+mod secret_path;
 mod space_path;
 mod spec;
+mod state;
 
-pub use cluster::*;
 pub use control::*;
 pub use error::*;
-pub use operation::*;
+pub use power::*;
 pub use runtime::*;
+pub use secret_path::*;
 pub use space_path::*;
 pub use spec::*;
+pub use state::*;

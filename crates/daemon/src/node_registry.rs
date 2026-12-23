@@ -7,16 +7,18 @@ use iroh_docs::engine::LiveEvent;
 use iroh_docs::store::Query;
 use iroh_docs::{AuthorId, ContentStatus, DocTicket, NamespaceId};
 use n0_future::{Stream, StreamExt};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use crate::cluster_id::ClusterId;
 use crate::gate::Members;
-use crate::join::JoinToken;
-use crate::removal::NodeRemoval;
+use crate::join::{EndorsedJoinToken, JoinToken};
+use crate::relay::RelayReport;
+use crate::removal::{AnyRemoval, EndorsedRemoval, NodeRemoval};
+use crate::rotation::{RootChain, RootRotation, current_root, current_root_after};
 use types::NodeRegistryEntry;
 
 /// The addresses each node reports for itself, written under the node's own
@@ -26,8 +28,36 @@ const NODES_PREFIX: &[u8] = b"nodes/";
 const MEMBERS_PREFIX: &[u8] = b"members/";
 /// The signed removal of each node that is out of the cluster for good.
 const REMOVED_PREFIX: &[u8] = b"removed-nodes/";
+/// Join tokens and removals signed by delegated keys (D4.8): postcard
+/// `Endorsed<C>`, never read as `Signed<C>`.
+const MEMBERS_ENDORSED_PREFIX: &[u8] = b"members-endorsed/";
+const REMOVED_ENDORSED_PREFIX: &[u8] = b"removed-nodes-endorsed/";
+
+/// Root key rotations, under `root-rotations/<sequence>` (D4.5). Any member
+/// writes them; each counts on its two signatures.
+const ROTATIONS_PREFIX: &[u8] = b"root-rotations/";
+
+/// The hostname each node reports for itself (D9.3, Q10).
+const NAMES_PREFIX: &[u8] = b"names/";
+
+/// The member relay each node runs, written by the node itself (D2.5).
+const RELAY_PREFIX: &[u8] = b"relay/";
+/// The containers each node runs (D8.5), as `NodeContainers`.
+const STATUS_PREFIX: &[u8] = b"status/";
+/// Each node's network report: its overlay subnet and WireGuard key (D6.1).
+const NET_PREFIX: &[u8] = b"net/";
+/// The version each node runs and where it stands in an upgrade (D12.3).
+const VERSION_PREFIX: &[u8] = b"version/";
+/// Each node's power report (D14.2), as `types::PowerReport`.
+const POWER_PREFIX: &[u8] = b"power/";
+
+/// The ticket of the state document, written by the founder (D3.3).
+const STATE_DOC_KEY: &[u8] = b"state-doc";
 
 const FIRST_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+/// How many rounds in a row may fetch nothing before a joining node stops
+/// waiting for the content its first sync left out.
+const FIRST_CONTENT_TRIES: u32 = 5;
 
 /// The iroh-docs document holding the cluster's node registry, shared by all
 /// nodes of the cluster.
@@ -43,14 +73,29 @@ pub struct NodeRegistry {
     blobs: BlobsStore,
     doc: Doc,
     author: AuthorId,
-    root_key: ssh_key::PublicKey,
+    /// The root key the node was set up with, kept in `redb`.
+    original_root: ssh_key::PublicKey,
+    /// The root keys after the stored rotations (D4.6), refreshed when a
+    /// rotation arrives.
+    chain: Arc<RwLock<RootChain>>,
+    /// Remembers the rotations this node followed.
+    db: Db,
+    /// The revocation ids of the current snapshot, set by `ClusterState`.
+    revoked: Arc<RwLock<BTreeSet<Vec<u8>>>>,
     cluster_id: ClusterId,
     /// The nodes that let this node join. They count as members until the
     /// first sync brought the registry, which then lists them.
     bootstrap: Arc<Mutex<HashSet<PublicKey>>>,
+    /// The nodes this node joined through. Unlike `bootstrap` they stay:
+    /// not as members, but as peers to fetch content from that a sync left
+    /// out, when the registry lists no other member yet.
+    joined_through: Arc<Vec<PublicKey>>,
+    /// Told whenever content a sync left out was fetched, since iroh-docs
+    /// raises no event for it.
+    fetched: tokio::sync::broadcast::Sender<()>,
 }
 
-type LiveEvents = Pin<Box<dyn Stream<Item = anyhow::Result<LiveEvent>> + Send>>;
+pub(crate) type LiveEvents = Pin<Box<dyn Stream<Item = anyhow::Result<LiveEvent>> + Send>>;
 
 /// The first sync of a node that just joined, see [`NodeRegistry::open`].
 pub struct FirstSync {
@@ -80,6 +125,15 @@ impl NodeRegistry {
         let store = db.registry();
         let mut bootstrap = HashSet::new();
         let mut first_sync = None;
+        let joined_through = match store.ticket()? {
+            Some(ticket) => ticket
+                .parse::<DocTicket>()?
+                .nodes
+                .iter()
+                .map(|node| node.id)
+                .collect(),
+            None => Vec::new(),
+        };
 
         let doc = if let Some(id) = store.id()? {
             docs.open(NamespaceId::from(id))
@@ -109,20 +163,51 @@ impl NodeRegistry {
             blobs: blobs.clone(),
             doc,
             author: author.id(),
-            root_key,
+            chain: Arc::new(RwLock::new(current_root(&root_key, cluster_id, &[]))),
+            original_root: root_key,
+            db: db.clone(),
+            revoked: Arc::default(),
             cluster_id,
             bootstrap: Arc::new(Mutex::new(bootstrap)),
+            joined_through: Arc::new(joined_through),
+            fetched: tokio::sync::broadcast::channel(16).0,
         };
+        registry.refresh_chain().await?;
         Ok((registry, first_sync))
     }
 
     /// Waits for the first sync after joining. Fails if it does not finish
     /// in time; the next start then tries again.
-    pub async fn finish_first_sync(&self, db: &Db, first_sync: FirstSync) -> anyhow::Result<()> {
+    ///
+    /// The node trusts the peer it joined through only until then: once
+    /// synced, the registry must show that the peer is a member of the
+    /// cluster in its own right (founder, or admitted with a join token).
+    /// If not, the node keeps neither the registry nor its trust in the
+    /// peer.
+    ///
+    /// Content the sync could not download (iroh-docs gives a provider 1 s
+    /// to connect) is fetched from the peer again before that.
+    pub async fn finish_first_sync(
+        &self,
+        db: &Db,
+        first_sync: FirstSync,
+        endpoint: &iroh::Endpoint,
+    ) -> anyhow::Result<()> {
+        let peers: Vec<PublicKey> = first_sync.peers.iter().map(|peer| peer.id).collect();
         self.doc.start_sync(first_sync.peers).await?;
         tokio::time::timeout(FIRST_SYNC_TIMEOUT, wait_for_sync(first_sync.events))
             .await
             .map_err(|_| anyhow::anyhow!("Timed out syncing with the cluster"))??;
+        self.complete_first_sync(&peers, endpoint).await?;
+
+        for peer in peers {
+            if !self.is_recorded_member(peer).await? {
+                anyhow::bail!(
+                    "The node {peer} we joined through is not a member of cluster {}",
+                    self.cluster_id
+                );
+            }
+        }
 
         db.registry().set_id(self.doc.id().as_bytes())?;
         self.bootstrap
@@ -132,9 +217,98 @@ impl NodeRegistry {
         Ok(())
     }
 
+    /// Fetches from `peers` the content the first sync left out, a round a
+    /// second until none is missing, giving up after
+    /// [`FIRST_CONTENT_TRIES`] rounds in a row that fetched nothing; the
+    /// background fetcher (`content::keep_registry_complete`) goes on.
+    async fn complete_first_sync(
+        &self,
+        peers: &[PublicKey],
+        endpoint: &iroh::Endpoint,
+    ) -> anyhow::Result<()> {
+        let downloader = crate::content::downloader(&self.blobs, endpoint);
+        let mut fruitless = 0;
+        loop {
+            let missing = crate::content::missing(&self.doc, &self.blobs).await?;
+            if missing.is_empty() {
+                return Ok(());
+            }
+            let fetched = crate::content::fetch(&downloader, missing.clone(), peers.to_vec()).await;
+            if fetched > 0 {
+                tracing::info!(fetched, "fetched registry content the first sync left out");
+                self.content_fetched();
+                fruitless = 0;
+                continue;
+            }
+            fruitless += 1;
+            if fruitless >= FIRST_CONTENT_TRIES {
+                tracing::warn!(
+                    missing = missing.len(),
+                    "could not fetch all registry content after the first sync; trying again in the background"
+                );
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// The peers to fetch registry content from that a sync left out: the
+    /// listed members, the nodes this node joined through and the peers it
+    /// synced the registry with; not this node.
+    pub(crate) async fn content_providers(
+        &self,
+        own_id: PublicKey,
+    ) -> anyhow::Result<Vec<PublicKey>> {
+        let mut providers: Vec<PublicKey> = self
+            .peers(own_id)
+            .await?
+            .into_iter()
+            .map(|peer| peer.id)
+            .collect();
+        let others = self
+            .joined_through
+            .iter()
+            .copied()
+            .chain(crate::content::sync_peers(&self.doc).await);
+        for peer in others {
+            if peer != own_id && !providers.contains(&peer) {
+                providers.push(peer);
+            }
+        }
+        Ok(providers)
+    }
+
+    /// Tells the watchers of the registry that content a sync left out
+    /// arrived.
+    pub(crate) fn content_fetched(&self) {
+        // Nobody may be listening.
+        let _ = self.fetched.send(());
+    }
+
+    /// Fires whenever content a sync left out was fetched.
+    pub(crate) fn fetched_events(&self) -> impl Stream<Item = ()> + Send + use<> {
+        n0_future::stream::unfold(self.fetched.subscribe(), |mut fetched| async move {
+            match fetched.recv().await {
+                Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    Some(((), fetched))
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+            }
+        })
+    }
+
     /// Starts syncing with the other nodes in the registry.
     pub async fn start_sync(&self, own_id: PublicKey) -> anyhow::Result<()> {
-        let peers: Vec<EndpointAddr> = self
+        let peers = self.peers(own_id).await?;
+        if !peers.is_empty() {
+            self.doc.start_sync(peers).await?;
+        }
+        Ok(())
+    }
+
+    /// The other members, with the addresses they reported.
+    pub(crate) async fn peers(&self, own_id: PublicKey) -> anyhow::Result<Vec<EndpointAddr>> {
+        Ok(self
             .list_nodes()
             .await?
             .into_iter()
@@ -146,12 +320,189 @@ impl NodeRegistry {
                     entry.addrs.into_iter().map(TransportAddr::Ip),
                 ))
             })
-            .collect();
+            .collect())
+    }
 
-        if !peers.is_empty() {
-            self.doc.start_sync(peers).await?;
+    /// The registry document.
+    pub(crate) fn doc(&self) -> &Doc {
+        &self.doc
+    }
+
+    pub(crate) fn blobs(&self) -> &BlobsStore {
+        &self.blobs
+    }
+
+    /// The current root key.
+    pub(crate) fn root_key(&self) -> ssh_key::PublicKey {
+        self.root_chain().current
+    }
+
+    /// The current root key and the retired ones.
+    pub(crate) fn root_chain(&self) -> RootChain {
+        self.chain
+            .read()
+            .expect("chain lock is not poisoned")
+            .clone()
+    }
+
+    /// Follows the stored rotations from the original root key again.
+    /// Returns whether the current root key changed.
+    pub(crate) async fn refresh_chain(&self) -> anyhow::Result<bool> {
+        let followed: Vec<RootRotation> = match self.db.registry().followed_rotations()? {
+            Some(bytes) => postcard::from_bytes(&bytes)?,
+            None => Vec::new(),
+        };
+        let chain = current_root_after(
+            &self.original_root,
+            self.cluster_id,
+            &followed,
+            &self.rotations().await?,
+        );
+        let mut held = self.chain.write().expect("chain lock is not poisoned");
+        // Two refreshes at once: the longer chain stays.
+        if chain.followed.len() < held.followed.len() {
+            return Ok(false);
         }
+        if chain.followed != followed {
+            // Written before it counts, so a restart follows the same.
+            let bytes = postcard::to_stdvec(&chain.followed)?;
+            self.db.registry().set_followed_rotations(&bytes)?;
+        }
+        let changed = held.current != chain.current;
+        if changed {
+            tracing::info!(
+                root_key = %chain.current.fingerprint(ssh_key::HashAlg::Sha256),
+                sequence = chain.sequence,
+                "following a root key rotation"
+            );
+        }
+        *held = chain;
+        Ok(changed)
+    }
+
+    /// This node's id: its docs author is its node key.
+    pub(crate) fn own_id(&self) -> anyhow::Result<PublicKey> {
+        Ok(PublicKey::from_bytes(self.author.as_bytes())?)
+    }
+
+    /// Whether this node founded the cluster.
+    pub(crate) fn is_founder(&self) -> anyhow::Result<bool> {
+        Ok(self.cluster_id.is_founder(self.own_id()?))
+    }
+
+    /// The live events of the registry document.
+    pub(crate) async fn subscribe(&self) -> anyhow::Result<LiveEvents> {
+        Ok(Box::pin(self.doc.subscribe().await?))
+    }
+
+    /// The ticket of the state document, as the founder wrote it. Every
+    /// member can write the key, so only the founder's entry counts.
+    pub(crate) async fn state_ticket(&self) -> anyhow::Result<Option<DocTicket>> {
+        let stream = self.doc.get_many(Query::key_exact(STATE_DOC_KEY)).await?;
+        let mut stream = std::pin::pin!(stream);
+        while let Some(entry) = stream.next().await.transpose()? {
+            let founder = PublicKey::from_bytes(entry.author().as_bytes())
+                .is_ok_and(|author| self.cluster_id.is_founder(author));
+            if !founder {
+                tracing::debug!("ignoring a state-doc entry not written by the founder");
+                continue;
+            }
+            // Content still downloading counts once it is here.
+            let Ok(bytes) = self.blobs.blobs().get_bytes(entry.content_hash()).await else {
+                continue;
+            };
+            match std::str::from_utf8(&bytes)
+                .map_err(anyhow::Error::from)
+                .and_then(|text| Ok(text.parse::<DocTicket>()?))
+            {
+                Ok(ticket) => return Ok(Some(ticket)),
+                Err(e) => tracing::warn!(error = %e, "ignoring an invalid state-doc entry"),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Names the state document for the whole cluster. Only the founder's
+    /// entry counts.
+    pub(crate) async fn set_state_ticket(&self, ticket: &DocTicket) -> anyhow::Result<()> {
+        self.doc
+            .set_bytes(self.author, STATE_DOC_KEY, ticket.to_string().into_bytes())
+            .await?;
         Ok(())
+    }
+
+    /// Every root rotation stored in the registry, by any author, valid or
+    /// not: [`crate::rotation::current_root`] checks them.
+    pub(crate) async fn rotations(&self) -> anyhow::Result<Vec<RootRotation>> {
+        let stream = self
+            .doc
+            .get_many(Query::key_prefix(ROTATIONS_PREFIX).build())
+            .await?;
+        let mut stream = std::pin::pin!(stream);
+        let mut rotations = Vec::new();
+        while let Some(entry) = stream.next().await.transpose()? {
+            // Content still downloading counts once it is here.
+            let Ok(bytes) = self.blobs.blobs().get_bytes(entry.content_hash()).await else {
+                continue;
+            };
+            match RootRotation::from_bytes(&bytes) {
+                Ok(rotation) => rotations.push(rotation),
+                Err(e) => tracing::debug!(error = %e, "ignoring an invalid root rotation entry"),
+            }
+        }
+        Ok(rotations)
+    }
+
+    /// Stores a root rotation for the whole cluster, if the current root key
+    /// signed it and its sequence is new, and follows it. Returns its
+    /// sequence.
+    pub(crate) async fn add_rotation(&self, rotation: &RootRotation) -> anyhow::Result<u64> {
+        let chain = self.root_chain();
+        let claims = rotation.verify(&chain.current, self.cluster_id)?;
+        if claims.sequence <= chain.sequence {
+            anyhow::bail!(
+                "The rotation's sequence {} is not above the last one, {}",
+                claims.sequence,
+                chain.sequence
+            );
+        }
+        let mut key = ROTATIONS_PREFIX.to_vec();
+        key.extend_from_slice(claims.sequence.to_string().as_bytes());
+        self.doc
+            .set_bytes(self.author, key, rotation.to_bytes()?)
+            .await?;
+        self.refresh_chain().await?;
+        Ok(claims.sequence)
+    }
+
+    /// Announces each root rotation that arrives, once its content is here.
+    pub(crate) async fn rotation_events(&self) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
+        let events = self.doc.subscribe().await?;
+        let fetched = self.fetched_events();
+        let mut pending = HashSet::new();
+        Ok(events
+            .filter_map(move |event| {
+                let (entry, ready) = match event.ok()? {
+                    LiveEvent::InsertLocal { entry } => (entry, true),
+                    LiveEvent::InsertRemote {
+                        entry,
+                        content_status,
+                        ..
+                    } => (entry, content_status == ContentStatus::Complete),
+                    LiveEvent::ContentReady { hash } => return pending.remove(&hash).then_some(()),
+                    _ => return None,
+                };
+                if !entry.key().starts_with(ROTATIONS_PREFIX) {
+                    return None;
+                }
+                if ready {
+                    Some(())
+                } else {
+                    pending.insert(entry.content_hash());
+                    None
+                }
+            })
+            .or(fetched))
     }
 
     /// Records the addresses and capabilities a node reports for itself.
@@ -173,9 +524,38 @@ impl NodeRegistry {
         Ok(())
     }
 
+    /// Makes a node a member with a delegated key's join token (D4.8), if
+    /// it lets the node join now: rooted in the current root key, its key
+    /// not revoked in the node's snapshot.
+    pub async fn admit_endorsed(
+        &self,
+        node_id: PublicKey,
+        token: &EndorsedJoinToken,
+    ) -> anyhow::Result<()> {
+        token.verify_join(
+            &[self.root_key()],
+            &self.revoked(),
+            self.cluster_id,
+            node_id,
+        )?;
+        if self.is_removed(node_id).await? {
+            anyhow::bail!(
+                "This node was removed from the cluster. Set it up again so it gets a new node id."
+            );
+        }
+        self.doc
+            .set_bytes(
+                self.author,
+                prefixed_key(MEMBERS_ENDORSED_PREFIX, &node_id),
+                token.to_bytes()?,
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Makes a node a member, if its join token lets it join now.
     pub async fn admit(&self, node_id: PublicKey, token: &JoinToken) -> anyhow::Result<()> {
-        token.verify_join(&self.root_key, self.cluster_id, node_id)?;
+        token.verify_join(&self.root_key(), self.cluster_id, node_id)?;
         if self.is_removed(node_id).await? {
             anyhow::bail!(
                 "This node was removed from the cluster. Set it up again so it gets a new node id."
@@ -192,23 +572,58 @@ impl NodeRegistry {
         Ok(())
     }
 
-    /// Checks that the root key signed a removal for this cluster and returns
-    /// the node it removes.
+    /// Checks that the current root key signed a removal for this cluster
+    /// and returns the node it removes: what a new removal needs.
+    #[cfg(test)]
     pub fn verify_removal(&self, removal: &NodeRemoval) -> anyhow::Result<PublicKey> {
-        removal.verify_for(&self.root_key, self.cluster_id)
+        removal.verify_for(&self.root_key(), self.cluster_id)
     }
 
-    /// Removes a node from the cluster. Returns false if it is not a member.
+    /// Checks a new removal, by the root key or a delegated key (D4.8): the
+    /// current root key only, and an endorsed one must not be revoked.
+    pub fn verify_new_removal(&self, removal: &AnyRemoval) -> anyhow::Result<PublicKey> {
+        removal.verify_for(&[self.root_key()], &self.revoked(), self.cluster_id)
+    }
+
+    /// Checks a removal as stored: by the current root key or a retired
+    /// one, or endorsed by a key whose token any of them minted, revoked or
+    /// not. A removal only takes rights away, so it is forever (D4.8).
+    pub(crate) fn verify_any_stored_removal(
+        &self,
+        removal: &AnyRemoval,
+    ) -> anyhow::Result<PublicKey> {
+        removal.verify_for(
+            &self.root_chain().all_keys(),
+            &BTreeSet::new(),
+            self.cluster_id,
+        )
+    }
+
+    /// Records a node's removal. Returns false if it is not a member.
+    #[cfg(test)]
     pub async fn remove(&self, removal: &NodeRemoval) -> anyhow::Result<bool> {
-        let node_id = self.verify_removal(removal)?;
-        if !self.is_member(node_id).await? {
+        self.remove_any(&AnyRemoval::Root(removal.clone())).await
+    }
+
+    /// Records a node's removal, by the root key under `removed-nodes/` or
+    /// endorsed under `removed-nodes-endorsed/`. Returns false if it is not
+    /// a member.
+    pub async fn remove_any(&self, removal: &AnyRemoval) -> anyhow::Result<bool> {
+        let node_id = self.verify_any_stored_removal(removal)?;
+        // A node told of its own removal records it even while its first
+        // sync has not brought its own join token yet: it must not start
+        // again as a member.
+        if node_id != self.own_id()? && !self.is_member(node_id).await? {
             return Ok(false);
         }
-
+        let prefix = match removal {
+            AnyRemoval::Root(_) => REMOVED_PREFIX,
+            AnyRemoval::Endorsed(_) => REMOVED_ENDORSED_PREFIX,
+        };
         self.doc
             .set_bytes(
                 self.author,
-                prefixed_key(REMOVED_PREFIX, &node_id),
+                prefixed_key(prefix, &node_id),
                 removal.to_bytes()?,
             )
             .await?;
@@ -219,16 +634,41 @@ impl NodeRegistry {
         Ok(self.removal_of(node_id).await?.is_some())
     }
 
-    /// The removal signed by the root key that put the node out of the
-    /// cluster, if it was removed.
-    pub async fn removal_of(&self, node_id: PublicKey) -> anyhow::Result<Option<NodeRemoval>> {
-        self.find_valid(REMOVED_PREFIX, node_id, |bytes| {
-            let removal = NodeRemoval::from_bytes(bytes)?;
-            let removed = self.verify_removal(&removal)?;
+    /// The removal that put the node out of the cluster, if it was removed:
+    /// a root removal under `removed-nodes/` or an endorsed one under
+    /// `removed-nodes-endorsed/`, each read only as its own kind.
+    pub async fn removal_of(&self, node_id: PublicKey) -> anyhow::Result<Option<AnyRemoval>> {
+        let check = |removal: AnyRemoval| {
+            let removed = self.verify_any_stored_removal(&removal)?;
             anyhow::ensure!(removed == node_id, "the removal is for another node");
             Ok(removal)
+        };
+        if let Some(removal) = self
+            .find_valid(REMOVED_PREFIX, node_id, |bytes| {
+                check(AnyRemoval::Root(NodeRemoval::from_bytes(bytes)?))
+            })
+            .await?
+        {
+            return Ok(Some(removal));
+        }
+        self.find_valid(REMOVED_ENDORSED_PREFIX, node_id, |bytes| {
+            check(AnyRemoval::Endorsed(EndorsedRemoval::from_bytes(bytes)?))
         })
         .await
+    }
+
+    /// The token revocation ids of the node's current snapshot (D4.4), for
+    /// new actions of delegated keys.
+    pub(crate) fn revoked(&self) -> BTreeSet<Vec<u8>> {
+        self.revoked
+            .read()
+            .expect("revoked lock is not poisoned")
+            .clone()
+    }
+
+    /// Takes the revocation ids of a new snapshot.
+    pub(crate) fn set_revoked(&self, revoked: BTreeSet<Vec<u8>>) {
+        *self.revoked.write().expect("revoked lock is not poisoned") = revoked;
     }
 
     /// The addresses a node last reported for itself, member or not.
@@ -249,30 +689,493 @@ impl NodeRegistry {
     pub async fn removal_candidates(
         &self,
     ) -> anyhow::Result<impl Stream<Item = PublicKey> + use<>> {
-        let events = self.doc.subscribe().await?;
+        // `None`: content a sync left out was fetched.
+        let events = self
+            .doc
+            .subscribe()
+            .await?
+            .map(Some)
+            .or(self.fetched_events().map(|()| None));
         // Removals synced from other nodes whose content is still
         // downloading, by content hash.
         let mut pending = HashMap::new();
-        Ok(events.filter_map(move |event| {
-            let (entry, ready) = match event.ok()? {
-                LiveEvent::InsertLocal { entry } => (entry, true),
-                LiveEvent::InsertRemote {
-                    entry,
-                    content_status,
-                    ..
-                } => (entry, content_status == ContentStatus::Complete),
-                LiveEvent::ContentReady { hash } => return pending.remove(&hash),
-                _ => return None,
+        Ok(events.flat_map(move |event| {
+            let candidates: Vec<PublicKey> = match event {
+                // Any of them may have arrived; each is checked anyway.
+                None => pending.values().copied().collect(),
+                Some(event) => removal_candidate(event, &mut pending).into_iter().collect(),
             };
-            let id = entry.key().strip_prefix(REMOVED_PREFIX)?;
-            let id: PublicKey = std::str::from_utf8(id).ok()?.parse().ok()?;
-            if ready {
-                Some(id)
-            } else {
-                pending.insert(entry.content_hash(), id);
-                None
-            }
+            n0_future::stream::iter(candidates)
         }))
+    }
+
+    /// Fires whenever a node report (`nodes/`) arrives or is written here,
+    /// once its content is here (D2.1).
+    pub(crate) async fn node_report_events(
+        &self,
+    ) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
+        self.events_under(NODES_PREFIX).await
+    }
+
+    /// Fires whenever a relay report (`relay/`) arrives or is written here,
+    /// once its content is here (D2.5).
+    pub(crate) async fn relay_report_events(
+        &self,
+    ) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
+        self.events_under(RELAY_PREFIX).await
+    }
+
+    /// Records the relay this node runs (D2.5).
+    pub(crate) async fn report_relay(&self, report: &RelayReport) -> anyhow::Result<()> {
+        let node_id = PublicKey::from_bytes(&report.node_id)?;
+        self.doc
+            .set_bytes(
+                self.author,
+                prefixed_key(RELAY_PREFIX, &node_id),
+                report.to_bytes(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Takes this node's relay report back, if there is one.
+    pub(crate) async fn withdraw_relay(&self) -> anyhow::Result<()> {
+        let key = prefixed_key(RELAY_PREFIX, &self.own_id()?);
+        self.doc.del(self.author, key).await?;
+        Ok(())
+    }
+
+    /// Writes a relay report as the node `key` itself would, for tests.
+    #[cfg(test)]
+    pub(crate) async fn report_relay_as(
+        &self,
+        docs: &iroh_docs::protocol::Docs,
+        key: &iroh::SecretKey,
+        report: &RelayReport,
+    ) -> anyhow::Result<()> {
+        let author = iroh_docs::Author::from_bytes(&key.to_bytes());
+        docs.author_import(author.clone()).await?;
+        let node_id = PublicKey::from_bytes(&report.node_id)?;
+        self.doc
+            .set_bytes(
+                author.id(),
+                prefixed_key(RELAY_PREFIX, &node_id),
+                report.to_bytes(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The relays the members run: each report counts only if the node it
+    /// names wrote it and is a member (D2.5).
+    pub(crate) async fn relay_reports(&self) -> anyhow::Result<Vec<RelayReport>> {
+        let query = Query::key_prefix(RELAY_PREFIX).build();
+        let stream = self.doc.get_many(query).await?;
+        let mut stream = std::pin::pin!(stream);
+        let mut reports = Vec::new();
+        while let Some(entry) = stream.next().await.transpose()? {
+            let Some(reporter) = node_of_key(RELAY_PREFIX, entry.key()) else {
+                continue;
+            };
+            if entry.author() != author_of(reporter) {
+                tracing::debug!(node_id = %reporter, "ignoring a relay report written by another node");
+                continue;
+            }
+            let Ok(bytes) = self.blobs.blobs().get_bytes(entry.content_hash()).await else {
+                continue;
+            };
+            match RelayReport::from_bytes(&bytes) {
+                Ok(report) if report.node_id == *reporter.as_bytes() => {
+                    if self.is_member(reporter).await? {
+                        reports.push(report);
+                    }
+                }
+                Ok(_) => {
+                    tracing::debug!(node_id = %reporter, "ignoring a relay report about another node")
+                }
+                Err(e) => tracing::debug!(error = %e, "skipping an invalid relay report"),
+            }
+        }
+        Ok(reports)
+    }
+
+    /// Records the name this node reports for itself (D9.3).
+    pub(crate) async fn report_name(&self, node_id: PublicKey, name: &str) -> anyhow::Result<()> {
+        let value = NodeName {
+            node_id: *node_id.as_bytes(),
+            name: name.to_owned(),
+        };
+        self.doc
+            .set_bytes(
+                self.author,
+                prefixed_key(NAMES_PREFIX, &node_id),
+                postcard::to_stdvec(&value)?,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Writes a name report as the node `key` itself would, for tests.
+    #[cfg(test)]
+    pub(crate) async fn report_name_as(
+        &self,
+        docs: &iroh_docs::protocol::Docs,
+        key: &iroh::SecretKey,
+        about: PublicKey,
+        name: &str,
+    ) -> anyhow::Result<()> {
+        let author = iroh_docs::Author::from_bytes(&key.to_bytes());
+        docs.author_import(author.clone()).await?;
+        let value = NodeName {
+            node_id: *about.as_bytes(),
+            name: name.to_owned(),
+        };
+        self.doc
+            .set_bytes(
+                author.id(),
+                prefixed_key(NAMES_PREFIX, &key.public()),
+                postcard::to_stdvec(&value)?,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The names the nodes report for themselves: each counts only if the
+    /// node it names wrote it, like [`NodeRegistry::list_nodes`].
+    pub(crate) async fn names(&self) -> anyhow::Result<BTreeMap<PublicKey, String>> {
+        let query = Query::key_prefix(NAMES_PREFIX).build();
+        let stream = self.doc.get_many(query).await?;
+        let mut stream = std::pin::pin!(stream);
+        let mut names = BTreeMap::new();
+        while let Some(entry) = stream.next().await.transpose()? {
+            let Some(reporter) = node_of_key(NAMES_PREFIX, entry.key()) else {
+                continue;
+            };
+            if entry.author() != author_of(reporter) {
+                tracing::debug!(node_id = %reporter, "ignoring a name written by another node");
+                continue;
+            }
+            let Ok(bytes) = self.blobs.blobs().get_bytes(entry.content_hash()).await else {
+                continue;
+            };
+            match postcard::from_bytes::<NodeName>(&bytes) {
+                Ok(name) if name.node_id == *reporter.as_bytes() => {
+                    if is_plain_name(&name.name) {
+                        names.insert(reporter, name.name);
+                    } else {
+                        tracing::debug!(node_id = %reporter, "ignoring a name that is no hostname");
+                    }
+                }
+                Ok(_) => tracing::debug!(node_id = %reporter, "ignoring a name about another node"),
+                Err(e) => tracing::debug!(error = %e, "skipping an invalid name"),
+            }
+        }
+        Ok(names)
+    }
+
+    /// Records the containers this node runs (D8.5).
+    pub(crate) async fn report_containers(&self, report: &NodeContainers) -> anyhow::Result<()> {
+        let node_id = PublicKey::from_bytes(&report.node_id)?;
+        self.set_own(
+            prefixed_key(STATUS_PREFIX, &node_id),
+            postcard::to_stdvec(report)?,
+        )
+        .await
+    }
+
+    /// The containers the members report: each report counts only if the
+    /// node it names wrote it and is a member, like
+    /// [`NodeRegistry::names`].
+    pub(crate) async fn container_reports(
+        &self,
+    ) -> anyhow::Result<BTreeMap<PublicKey, NodeContainers>> {
+        let mut reports = BTreeMap::new();
+        for (author, key, bytes) in self.entries_under(STATUS_PREFIX).await? {
+            let Some(reporter) = node_of_key(STATUS_PREFIX, &key) else {
+                continue;
+            };
+            if author != author_of(reporter) {
+                tracing::debug!(node_id = %reporter, "ignoring a status written by another node");
+                continue;
+            }
+            match postcard::from_bytes::<NodeContainers>(&bytes) {
+                Ok(report) if report.node_id == *reporter.as_bytes() => {
+                    if self.is_member(reporter).await? {
+                        reports.insert(reporter, report);
+                    }
+                }
+                Ok(_) => {
+                    tracing::debug!(node_id = %reporter, "ignoring a status about another node")
+                }
+                Err(e) => tracing::debug!(error = %e, "skipping an invalid status"),
+            }
+        }
+        Ok(reports)
+    }
+
+    /// Records the version this node runs (D12.3).
+    pub(crate) async fn report_version(
+        &self,
+        report: &crate::upgrade::VersionReport,
+    ) -> anyhow::Result<()> {
+        let node_id = PublicKey::from_bytes(&report.node_id)?;
+        self.set_own(
+            prefixed_key(VERSION_PREFIX, &node_id),
+            postcard::to_stdvec(report)?,
+        )
+        .await
+    }
+
+    /// The versions the members report: each counts only if the node it
+    /// names wrote it and is a member, like
+    /// [`NodeRegistry::container_reports`].
+    pub(crate) async fn version_reports(
+        &self,
+    ) -> anyhow::Result<BTreeMap<PublicKey, crate::upgrade::VersionReport>> {
+        let mut reports = BTreeMap::new();
+        for (author, key, bytes) in self.entries_under(VERSION_PREFIX).await? {
+            let Some(reporter) = node_of_key(VERSION_PREFIX, &key) else {
+                continue;
+            };
+            if author != author_of(reporter) {
+                tracing::debug!(node_id = %reporter, "ignoring a version written by another node");
+                continue;
+            }
+            match postcard::from_bytes::<crate::upgrade::VersionReport>(&bytes) {
+                Ok(report) if report.node_id == *reporter.as_bytes() => {
+                    if self.is_member(reporter).await? {
+                        reports.insert(reporter, report);
+                    }
+                }
+                Ok(_) => {
+                    tracing::debug!(node_id = %reporter, "ignoring a version about another node")
+                }
+                Err(e) => tracing::debug!(error = %e, "skipping an invalid version report"),
+            }
+        }
+        Ok(reports)
+    }
+
+    /// Fires whenever a version report (`version/`) arrives or is written
+    /// here.
+    pub(crate) async fn version_events(&self) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
+        self.events_under(VERSION_PREFIX).await
+    }
+
+    /// Records this node's power report (D14.2).
+    pub(crate) async fn report_power(&self, report: &types::PowerReport) -> anyhow::Result<()> {
+        let node_id = PublicKey::from_bytes(&report.node_id)?;
+        self.set_own(
+            prefixed_key(POWER_PREFIX, &node_id),
+            postcard::to_stdvec(report)?,
+        )
+        .await
+    }
+
+    /// The power reports of the members: each counts only if the node it
+    /// names wrote it and is a member, like
+    /// [`NodeRegistry::version_reports`].
+    pub(crate) async fn power_reports(
+        &self,
+    ) -> anyhow::Result<BTreeMap<PublicKey, types::PowerReport>> {
+        let mut reports = BTreeMap::new();
+        for (author, key, bytes) in self.entries_under(POWER_PREFIX).await? {
+            let Some(reporter) = node_of_key(POWER_PREFIX, &key) else {
+                continue;
+            };
+            if author != author_of(reporter) {
+                tracing::debug!(node_id = %reporter, "ignoring a power report written by another node");
+                continue;
+            }
+            match postcard::from_bytes::<types::PowerReport>(&bytes) {
+                Ok(report) if report.node_id == *reporter.as_bytes() => {
+                    if self.is_member(reporter).await? {
+                        reports.insert(reporter, report);
+                    }
+                }
+                Ok(_) => {
+                    tracing::debug!(node_id = %reporter, "ignoring a power report about another node")
+                }
+                Err(e) => tracing::debug!(error = %e, "skipping an invalid power report"),
+            }
+        }
+        Ok(reports)
+    }
+
+    /// Fires whenever a power report (`power/`) arrives or is written here.
+    pub(crate) async fn power_events(&self) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
+        self.events_under(POWER_PREFIX).await
+    }
+
+    /// Records this node's network report (D6.1).
+    pub(crate) async fn report_net(&self, report: &crate::net::NetReport) -> anyhow::Result<()> {
+        let node_id = PublicKey::from_bytes(&report.node_id)?;
+        self.set_own(
+            prefixed_key(NET_PREFIX, &node_id),
+            postcard::to_stdvec(report)?,
+        )
+        .await
+    }
+
+    /// The network reports of the nodes: each counts only if the node it
+    /// names wrote it, like [`NodeRegistry::names`]. Membership is left to
+    /// the caller (`net::subnets::assign`).
+    pub(crate) async fn net_reports(&self) -> anyhow::Result<Vec<crate::net::NetReport>> {
+        let mut reports = Vec::new();
+        for (author, key, bytes) in self.entries_under(NET_PREFIX).await? {
+            let Some(reporter) = node_of_key(NET_PREFIX, &key) else {
+                continue;
+            };
+            if author != author_of(reporter) {
+                tracing::debug!(node_id = %reporter, "ignoring a network report written by another node");
+                continue;
+            }
+            match postcard::from_bytes::<crate::net::NetReport>(&bytes) {
+                Ok(report) if report.node_id == *reporter.as_bytes() => reports.push(report),
+                Ok(_) => {
+                    tracing::debug!(node_id = %reporter, "ignoring a network report about another node")
+                }
+                Err(e) => tracing::debug!(error = %e, "skipping an invalid network report"),
+            }
+        }
+        Ok(reports)
+    }
+
+    /// Fires whenever a network report (`net/`) or a node report
+    /// (`nodes/`, which changes who is a member) arrives or is written here.
+    pub(crate) async fn net_report_events(&self) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
+        Ok(self
+            .events_under(NET_PREFIX)
+            .await?
+            .or(self.events_under(NODES_PREFIX).await?))
+    }
+
+    /// Fires whenever a container report (`status/`) arrives or is written
+    /// here (D6.5).
+    pub(crate) async fn status_report_events(
+        &self,
+    ) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
+        self.events_under(STATUS_PREFIX).await
+    }
+
+    /// Every entry under `prefix` whose content is here, by every author:
+    /// `(author, key, content)`. Node-written values (Part III) check the
+    /// author themselves.
+    pub(crate) async fn entries_under(
+        &self,
+        prefix: &[u8],
+    ) -> anyhow::Result<Vec<(AuthorId, Vec<u8>, Vec<u8>)>> {
+        let stream = self.doc.get_many(Query::key_prefix(prefix).build()).await?;
+        self.collect_entries(stream).await
+    }
+
+    /// Every entry under exactly `key` whose content is here, by every
+    /// author: `(author, content)`.
+    pub(crate) async fn entries_at(&self, key: &[u8]) -> anyhow::Result<Vec<(AuthorId, Vec<u8>)>> {
+        let stream = self.doc.get_many(Query::key_exact(key)).await?;
+        Ok(self
+            .collect_entries(stream)
+            .await?
+            .into_iter()
+            .map(|(author, _, content)| (author, content))
+            .collect())
+    }
+
+    async fn collect_entries(
+        &self,
+        stream: impl Stream<Item = anyhow::Result<iroh_docs::Entry>>,
+    ) -> anyhow::Result<Vec<(AuthorId, Vec<u8>, Vec<u8>)>> {
+        let mut stream = std::pin::pin!(stream);
+        let mut entries = Vec::new();
+        while let Some(entry) = stream.next().await.transpose()? {
+            // Content synced from another node may still be downloading.
+            let Ok(bytes) = self.blobs.blobs().get_bytes(entry.content_hash()).await else {
+                continue;
+            };
+            entries.push((entry.author(), entry.key().to_vec(), bytes.to_vec()));
+        }
+        Ok(entries)
+    }
+
+    /// Writes `value` under `key` as this node.
+    pub(crate) async fn set_own(&self, key: Vec<u8>, value: Vec<u8>) -> anyhow::Result<()> {
+        self.doc.set_bytes(self.author, key, value).await?;
+        Ok(())
+    }
+
+    /// Writes `value` under `key` as the node `key` itself would, for tests.
+    #[cfg(test)]
+    pub(crate) async fn set_as(
+        &self,
+        docs: &iroh_docs::protocol::Docs,
+        node_key: &iroh::SecretKey,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        let author = iroh_docs::Author::from_bytes(&node_key.to_bytes());
+        docs.author_import(author.clone()).await?;
+        self.doc.set_bytes(author.id(), key, value).await?;
+        Ok(())
+    }
+
+    /// Fires whenever an entry under `prefix` arrives or is written here,
+    /// once its content is here.
+    pub(crate) async fn events_under(
+        &self,
+        prefix: &'static [u8],
+    ) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
+        let events = self.doc.subscribe().await?;
+        let fetched = self.fetched_events();
+        let mut pending = std::collections::HashSet::new();
+        Ok(events
+            .filter_map(move |event| {
+                let (entry, ready) = match event.ok()? {
+                    LiveEvent::InsertLocal { entry } => (entry, true),
+                    LiveEvent::InsertRemote {
+                        entry,
+                        content_status,
+                        ..
+                    } => (entry, content_status == ContentStatus::Complete),
+                    LiveEvent::ContentReady { hash } => return pending.remove(&hash).then_some(()),
+                    _ => return None,
+                };
+                if !entry.key().starts_with(prefix) {
+                    return None;
+                }
+                if ready {
+                    Some(())
+                } else {
+                    pending.insert(entry.content_hash());
+                    None
+                }
+            })
+            .or(fetched))
+    }
+
+    /// Writes a node report as the node `key` itself would, for tests of
+    /// other modules.
+    #[cfg(test)]
+    pub(crate) async fn register_as(
+        &self,
+        docs: &iroh_docs::protocol::Docs,
+        key: &iroh::SecretKey,
+        addrs: Vec<SocketAddr>,
+    ) -> anyhow::Result<()> {
+        let author = iroh_docs::Author::from_bytes(&key.to_bytes());
+        docs.author_import(author.clone()).await?;
+        let entry = NodeRegistryEntry {
+            node_id: *key.public().as_bytes(),
+            capabilities: Vec::new(),
+            addrs,
+        };
+        self.doc
+            .set_bytes(
+                author.id(),
+                prefixed_key(NODES_PREFIX, &key.public()),
+                postcard::to_stdvec(&entry)?,
+            )
+            .await?;
+        Ok(())
     }
 
     /// The members of the cluster, with what they reported for themselves.
@@ -295,20 +1198,27 @@ impl NodeRegistry {
             // The content of an entry synced from another node may still be
             // downloading.
             let bytes = match self.blobs.blobs().get_bytes(entry.content_hash()).await {
-                Ok(bytes) => bytes,
+                Ok(bytes) => Some(bytes),
                 Err(e) => {
-                    tracing::debug!(error = %e, "skipping registry entry without content");
-                    continue;
+                    tracing::debug!(node_id = %reporter, error = %e, "a report's content is not here yet");
+                    None
                 }
             };
-            // A broken entry must not keep the node from listing the others.
-            match postcard::from_bytes::<NodeRegistryEntry>(&bytes) {
-                Ok(report) if report.node_id == *reporter.as_bytes() => entries.push(report),
-                Ok(_) => {
-                    tracing::debug!(node_id = %reporter, "ignoring a report about another node")
-                }
-                Err(e) => tracing::warn!(error = %e, "skipping invalid registry entry"),
-            }
+            let report = bytes.and_then(|bytes| {
+                postcard::from_bytes::<NodeRegistryEntry>(&bytes)
+                    .ok()
+                    .filter(|report| report.node_id == *reporter.as_bytes())
+            });
+            // A member is one by what the root key signed, so it is listed
+            // and counts towards the majority even while its report cannot
+            // be read; only its addresses are missing then.
+            let mut report = report.unwrap_or(NodeRegistryEntry {
+                node_id: *reporter.as_bytes(),
+                capabilities: Vec::new(),
+                addrs: Vec::new(),
+            });
+            report.capabilities.retain(|text| is_plain_name(text));
+            entries.push(report);
         }
 
         let mut listed = Vec::new();
@@ -362,28 +1272,93 @@ impl NodeRegistry {
 
 impl Members for NodeRegistry {
     async fn is_member(&self, node_id: PublicKey) -> anyhow::Result<bool> {
-        if self.is_removed(node_id).await? {
-            return Ok(false);
-        }
         let bootstrap = self
             .bootstrap
             .lock()
             .expect("bootstrap lock is not poisoned")
             .contains(&node_id);
-        if bootstrap || self.cluster_id.is_founder(node_id) {
+        if bootstrap && !self.is_removed(node_id).await? {
+            return Ok(true);
+        }
+        self.is_recorded_member(node_id).await
+    }
+}
+
+impl NodeRegistry {
+    /// Whether the registry shows the node as a member: it founded the
+    /// cluster, the newest root rotation lists it, or its join token signed
+    /// by the current root key is in the registry; and it was not removed.
+    /// Unlike [`Members::is_member`], the peer a new node joined through
+    /// does not count before the first sync.
+    async fn is_recorded_member(&self, node_id: PublicKey) -> anyhow::Result<bool> {
+        if self.is_removed(node_id).await? {
+            return Ok(false);
+        }
+        if self.cluster_id.is_founder(node_id) {
+            return Ok(true);
+        }
+        let chain = self.root_chain();
+        if chain
+            .members()
+            .is_some_and(|members| members.contains(node_id.as_bytes()))
+        {
             return Ok(true);
         }
 
         let token = self
             .find_valid(MEMBERS_PREFIX, node_id, |bytes| {
                 JoinToken::from_bytes(bytes)?.verify_member(
-                    &self.root_key,
+                    &chain.current,
                     self.cluster_id,
                     node_id,
                 )
             })
             .await?;
-        Ok(token.is_some())
+        if token.is_some() {
+            return Ok(true);
+        }
+        // A node admitted with a delegated token stays a member when that
+        // key is revoked later (D4.8).
+        let endorsed = self
+            .find_valid(MEMBERS_ENDORSED_PREFIX, node_id, |bytes| {
+                EndorsedJoinToken::from_bytes(bytes)?.verify_member(
+                    std::slice::from_ref(&chain.current),
+                    &BTreeSet::new(),
+                    self.cluster_id,
+                    node_id,
+                )
+            })
+            .await?;
+        Ok(endorsed.is_some())
+    }
+}
+
+/// The node a registry event announces as possibly removed, once the
+/// removal's content is here; notes it in `pending` until then.
+fn removal_candidate(
+    event: anyhow::Result<LiveEvent>,
+    pending: &mut HashMap<iroh_blobs::Hash, PublicKey>,
+) -> Option<PublicKey> {
+    let (entry, ready) = match event.ok()? {
+        LiveEvent::InsertLocal { entry } => (entry, true),
+        LiveEvent::InsertRemote {
+            entry,
+            content_status,
+            ..
+        } => (entry, content_status == ContentStatus::Complete),
+        LiveEvent::ContentReady { hash } => return pending.remove(&hash),
+        _ => return None,
+    };
+    let id = entry
+        .key()
+        .strip_prefix(REMOVED_PREFIX)
+        .or_else(|| entry.key().strip_prefix(REMOVED_ENDORSED_PREFIX))?;
+    let id: PublicKey = std::str::from_utf8(id).ok()?.parse().ok()?;
+    if ready {
+        Some(id)
+    } else {
+        pending.insert(entry.content_hash(), id);
+        None
     }
 }
 
@@ -406,6 +1381,54 @@ async fn wait_for_sync(mut events: LiveEvents) -> anyhow::Result<()> {
     anyhow::bail!("Stopped syncing with the cluster before it finished")
 }
 
+/// The name a node reports for itself under `names/<id>` (postcard).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct NodeName {
+    pub(crate) node_id: [u8; 32],
+    pub(crate) name: String,
+}
+
+/// The containers a node runs, under `status/<id>` (postcard, D8.5).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct NodeContainers {
+    pub(crate) node_id: [u8; 32],
+    pub(crate) containers: Vec<ContainerReport>,
+}
+
+/// One replica a node runs, or failed to start.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ContainerReport {
+    pub(crate) container: types::ContainerPath,
+    pub(crate) replica: u32,
+    pub(crate) fencing: u64,
+    pub(crate) status: types::ContainerStatus,
+    pub(crate) message: Option<String>,
+    /// Its overlay address (D6).
+    pub(crate) address: Option<std::net::Ipv4Addr>,
+}
+
+/// The machine's hostname, trimmed, at most 63 bytes (D9.3).
+pub(crate) fn hostname() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    let name = text.trim();
+    let mut end = name.len().min(63);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let name = &name[..end];
+    is_plain_name(name).then(|| name.to_owned())
+}
+
+/// Whether a text a node reports holds only what hostnames are made of, at
+/// most 63 bytes of it. Reports of other nodes end up in tables the CLI
+/// prints and reads back, which a line break or a space would garble.
+fn is_plain_name(text: &str) -> bool {
+    (1..=63).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+}
+
 /// The docs author of a node: its node key.
 fn author_of(node_id: PublicKey) -> AuthorId {
     AuthorId::from(node_id.as_bytes())
@@ -426,89 +1449,16 @@ fn prefixed_key(prefix: &[u8], node_id: &PublicKey) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::join::JoinClaims;
     use crate::removal::RemovalClaims;
     use crate::signed::tests::root_key;
+    use crate::test_support::{TestNode, test_node};
     use iroh_docs::protocol::Docs;
-    use iroh_gossip::net::Gossip;
     use ssh_key::PrivateKey;
 
-    struct TestNode {
-        _dir: tempfile::TempDir,
-        db: Db,
-        key: SecretKey,
-        endpoint: iroh::Endpoint,
-        blobs: iroh_blobs::store::mem::MemStore,
-        docs: Docs,
-        _router: iroh::protocol::Router,
-    }
-
-    impl TestNode {
-        fn id(&self) -> PublicKey {
-            self.endpoint.id()
-        }
-
-        /// Initializes a cluster on this node, as `orchester init` does.
-        fn found(&self, key: &PrivateKey) -> ClusterId {
-            let cluster_id = ClusterId::founded_by(self.id());
-            self.db
-                .enter_cluster(key.public_key(), cluster_id.as_bytes(), None)
-                .unwrap();
-            cluster_id
-        }
-
-        async fn registry(&self) -> NodeRegistry {
-            NodeRegistry::open(&self.db, &self.docs, &self.blobs, &self.key)
-                .await
-                .unwrap()
-                .0
-        }
-    }
-
-    async fn test_node() -> TestNode {
-        let dir = tempfile::tempdir().unwrap();
-        let config = config::AppConfig {
-            data_dir: dir.path().join("data").to_string_lossy().into_owned(),
-            ..Default::default()
-        };
-        let db = Db::open(&config).unwrap();
-        let key = crate::node_identity::load_or_create(&db).unwrap();
-        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0)
-            .secret_key(key.clone())
-            .relay_mode(iroh::RelayMode::Disabled)
-            .bind()
-            .await
-            .expect("endpoint should bind");
-        let blobs = iroh_blobs::store::mem::MemStore::new();
-        let gossip = Gossip::builder().spawn(endpoint.clone());
-        let docs = Docs::memory()
-            .spawn(endpoint.clone(), (*blobs).clone(), gossip.clone())
-            .await
-            .expect("docs engine should spawn");
-        // Serves the document, so another test node can sync with this one.
-        let router = iroh::protocol::Router::builder(endpoint.clone())
-            .accept(
-                iroh_blobs::ALPN,
-                iroh_blobs::BlobsProtocol::new(&blobs, None),
-            )
-            .accept(iroh_gossip::ALPN, gossip)
-            .accept(iroh_docs::ALPN, docs.clone())
-            .spawn();
-
-        TestNode {
-            _dir: dir,
-            db,
-            key,
-            endpoint,
-            blobs,
-            docs,
-            _router: router,
-        }
-    }
-
-    fn token(key: &PrivateKey, cluster_id: ClusterId, node_id: PublicKey) -> JoinToken {
+    pub(crate) fn token(key: &PrivateKey, cluster_id: ClusterId, node_id: PublicKey) -> JoinToken {
         JoinToken::sign(
             key,
             &JoinClaims::new(cluster_id, node_id, Duration::from_secs(60)),
@@ -556,6 +1506,111 @@ mod tests {
         );
     }
 
+    /// A rotation from `old` to `new` listing `members`.
+    fn rotate(
+        old: &PrivateKey,
+        new: &PrivateKey,
+        cluster_id: ClusterId,
+        sequence: u64,
+        members: &[PublicKey],
+    ) -> RootRotation {
+        let claims = crate::rotation::RootRotationClaims {
+            cluster_id,
+            sequence,
+            new_key: new.public_key().to_openssh().unwrap(),
+            members: members.iter().map(|id| *id.as_bytes()).collect(),
+            keep: vec![],
+        };
+        crate::rotation::tests::rotation(old, new, &claims)
+    }
+
+    #[tokio::test]
+    async fn after_a_rotation_listed_nodes_stay_members_and_old_tokens_do_not_count() {
+        let old = root_key();
+        let new = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&old);
+        let registry = node.registry().await;
+        let m = stranger();
+        let s = stranger();
+        registry
+            .admit(m, &token(&old, cluster_id, m))
+            .await
+            .unwrap();
+        registry
+            .admit(s, &token(&old, cluster_id, s))
+            .await
+            .unwrap();
+        assert!(registry.is_member(s).await.unwrap());
+
+        let sequence = registry
+            .add_rotation(&rotate(&old, &new, cluster_id, 1, &[node.id(), m]))
+            .await
+            .unwrap();
+
+        assert_eq!(sequence, 1);
+        assert_eq!(registry.root_key().key_data(), new.public_key().key_data());
+        assert!(registry.is_member(node.id()).await.unwrap());
+        assert!(registry.is_member(m).await.unwrap());
+        assert!(!registry.is_member(s).await.unwrap());
+        // A node that opens the registry again follows the stored rotation.
+        let reopened = node.registry().await;
+        assert!(!reopened.is_member(s).await.unwrap());
+        assert!(reopened.is_member(m).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn admit_refuses_a_token_of_the_retired_key() {
+        let old = root_key();
+        let new = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&old);
+        let registry = node.registry().await;
+        registry
+            .add_rotation(&rotate(&old, &new, cluster_id, 1, &[node.id()]))
+            .await
+            .unwrap();
+        let joining = stranger();
+
+        assert!(
+            registry
+                .admit(joining, &token(&old, cluster_id, joining))
+                .await
+                .is_err()
+        );
+        assert!(!registry.is_member(joining).await.unwrap());
+        registry
+            .admit(joining, &token(&new, cluster_id, joining))
+            .await
+            .unwrap();
+        assert!(registry.is_member(joining).await.unwrap());
+        // A removal signed before the rotation still counts; a new one by
+        // the retired key is refused.
+        let gone = stranger();
+        registry
+            .admit(gone, &token(&new, cluster_id, gone))
+            .await
+            .unwrap();
+        let old_removal = removal(&old, cluster_id, gone);
+        assert!(registry.verify_removal(&old_removal).is_err());
+        assert!(registry.remove(&old_removal).await.unwrap());
+        assert!(registry.is_removed(gone).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn stored_rotations_are_read_back() {
+        let node = test_node().await;
+        let original = root_key();
+        let cluster_id = node.found(&original);
+        let registry = node.registry().await;
+        let k2 = root_key();
+        let rotated = rotate(&original, &k2, cluster_id, 1, &[]);
+
+        assert_eq!(registry.add_rotation(&rotated).await.unwrap(), 1);
+
+        assert_eq!(registry.rotations().await.unwrap(), vec![rotated]);
+    }
+
     #[tokio::test]
     async fn open_reuses_the_stored_document() {
         let node = test_node().await;
@@ -597,7 +1652,11 @@ mod tests {
         assert!(joining.db.registry().id().unwrap().is_none());
 
         imported
-            .finish_first_sync(&joining.db, first_sync.expect("joining node syncs first"))
+            .finish_first_sync(
+                &joining.db,
+                first_sync.expect("joining node syncs first"),
+                &joining.endpoint,
+            )
             .await
             .unwrap();
 
@@ -609,6 +1668,209 @@ mod tests {
         assert!(imported.is_member(existing.id()).await.unwrap());
         assert!(imported.is_member(joining.id()).await.unwrap());
         assert_eq!(imported.list_nodes().await.unwrap().len(), 1);
+    }
+
+    /// Lets `node` join the cluster of `registry` as `orchester join` leaves
+    /// it: in the cluster, with the ticket `registry` shares.
+    pub(crate) async fn join_through(
+        node: &TestNode,
+        registry: &NodeRegistry,
+        key: &PrivateKey,
+        cluster_id: ClusterId,
+    ) -> (NodeRegistry, FirstSync) {
+        let ticket = registry.share().await.unwrap().to_string();
+        node.db
+            .enter_cluster(key.public_key(), cluster_id.as_bytes(), Some(&ticket))
+            .unwrap();
+        let (registry, first_sync) =
+            NodeRegistry::open(&node.db, &node.docs, &node.blobs, &node.key)
+                .await
+                .unwrap();
+        (registry, first_sync.expect("a joining node syncs first"))
+    }
+
+    #[tokio::test]
+    async fn content_the_first_sync_could_not_download_is_fetched_from_the_peer_joined_through() {
+        let key = root_key();
+        let (founder, serving) = crate::test_support::test_node_serving_blobs_later().await;
+        let cluster_id = founder.found(&key);
+        let founder_registry = founder.registry().await;
+        founder_registry
+            .register(founder.id(), Vec::new(), Vec::new())
+            .await
+            .unwrap();
+        let joining = test_node().await;
+        founder_registry
+            .admit(joining.id(), &token(&key, cluster_id, joining.id()))
+            .await
+            .unwrap();
+        let (registry, first_sync) =
+            join_through(&joining, &founder_registry, &key, cluster_id).await;
+        // The downloads of the sync fail; a moment later the founder
+        // serves its content again.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            serving.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        registry
+            .finish_first_sync(&joining.db, first_sync, &joining.endpoint)
+            .await
+            .unwrap();
+
+        let listed: Vec<[u8; 32]> = registry
+            .list_nodes()
+            .await
+            .unwrap()
+            .iter()
+            .map(|entry| entry.node_id)
+            .collect();
+        assert_eq!(listed, vec![*founder.id().as_bytes()]);
+        assert!(registry.is_member(joining.id()).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_peer_joined_through_provides_content_while_no_member_is_listed() {
+        let key = root_key();
+        let founder = test_node().await;
+        let cluster_id = founder.found(&key);
+        let founder_registry = founder.registry().await;
+        let joining = test_node().await;
+        founder_registry
+            .admit(joining.id(), &token(&key, cluster_id, joining.id()))
+            .await
+            .unwrap();
+        let (registry, _first_sync) =
+            join_through(&joining, &founder_registry, &key, cluster_id).await;
+        assert!(registry.list_nodes().await.unwrap().is_empty());
+
+        let providers = registry.content_providers(joining.id()).await.unwrap();
+
+        assert_eq!(providers, vec![founder.id()]);
+    }
+
+    #[tokio::test]
+    async fn fetched_content_wakes_the_registry_watchers() {
+        let key = root_key();
+        let node = test_node().await;
+        node.found(&key);
+        let registry = node.registry().await;
+        let reports = registry.node_report_events().await.unwrap();
+        let mut reports = std::pin::pin!(reports);
+        let removals = registry.removal_candidates().await.unwrap();
+        let mut removals = std::pin::pin!(removals);
+
+        registry.content_fetched();
+
+        let woke = tokio::time::timeout(Duration::from_secs(5), reports.next()).await;
+        assert_eq!(woke, Ok(Some(())));
+        // No removal is pending, so none is announced.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), removals.next())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_node_removed_before_its_first_sync_records_its_removal() {
+        let key = root_key();
+        let founder = test_node().await;
+        let cluster_id = founder.found(&key);
+        let founder_registry = founder.registry().await;
+        let joining = test_node().await;
+        founder_registry
+            .admit(joining.id(), &token(&key, cluster_id, joining.id()))
+            .await
+            .unwrap();
+        let (registry, _first_sync) =
+            join_through(&joining, &founder_registry, &key, cluster_id).await;
+        // Its own join token has not arrived yet.
+        assert!(!registry.is_member(joining.id()).await.unwrap());
+
+        let recorded = registry
+            .remove_any(&AnyRemoval::Root(removal(&key, cluster_id, joining.id())))
+            .await
+            .unwrap();
+
+        assert!(recorded);
+        assert!(registry.is_removed(joining.id()).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn first_sync_fails_if_the_peer_is_no_member() {
+        let key = root_key();
+        // X runs a registry of its own cluster, under the same root key.
+        let x = test_node().await;
+        x.found(&key);
+        let x_registry = x.registry().await;
+        x_registry
+            .register(x.id(), Vec::new(), Vec::new())
+            .await
+            .unwrap();
+
+        let joining = test_node().await;
+        let cluster_id = ClusterId::founded_by(stranger());
+        let (registry, first_sync) = join_through(&joining, &x_registry, &key, cluster_id).await;
+
+        let error = registry
+            .finish_first_sync(&joining.db, first_sync, &joining.endpoint)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("is not a member"), "{error}");
+        assert_eq!(joining.db.registry().id().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn first_sync_succeeds_through_a_joined_member() {
+        let key = root_key();
+        let founder = test_node().await;
+        let cluster_id = founder.found(&key);
+        let founder_registry = founder.registry().await;
+        founder_registry
+            .register(founder.id(), Vec::new(), Vec::new())
+            .await
+            .unwrap();
+
+        let member = test_node().await;
+        founder_registry
+            .admit(member.id(), &token(&key, cluster_id, member.id()))
+            .await
+            .unwrap();
+        let (member_registry, first_sync) =
+            join_through(&member, &founder_registry, &key, cluster_id).await;
+        member_registry
+            .finish_first_sync(&member.db, first_sync, &member.endpoint)
+            .await
+            .unwrap();
+
+        let joining = test_node().await;
+        member_registry
+            .admit(joining.id(), &token(&key, cluster_id, joining.id()))
+            .await
+            .unwrap();
+        let (registry, first_sync) =
+            join_through(&joining, &member_registry, &key, cluster_id).await;
+        assert_eq!(
+            first_sync
+                .peers
+                .iter()
+                .map(|peer| peer.id)
+                .collect::<Vec<_>>(),
+            [member.id()]
+        );
+
+        registry
+            .finish_first_sync(&joining.db, first_sync, &joining.endpoint)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            joining.db.registry().id().unwrap(),
+            Some(*founder_registry.doc.id().as_bytes())
+        );
+        assert!(registry.is_member(member.id()).await.unwrap());
     }
 
     #[tokio::test]
@@ -792,6 +2054,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn names_count_only_when_the_node_wrote_its_own() {
+        let node = test_node().await;
+        node.found(&root_key());
+        let registry = node.registry().await;
+        registry.report_name(node.id(), "node1").await.unwrap();
+        // Another node's own name, and a name it writes about someone else.
+        let other = iroh::SecretKey::generate();
+        let third = iroh::SecretKey::generate();
+        registry
+            .report_name_as(&node.docs, &other, other.public(), "node2")
+            .await
+            .unwrap();
+        registry
+            .report_name_as(&node.docs, &third, node.id(), "forged")
+            .await
+            .unwrap();
+
+        let names = registry.names().await.unwrap();
+
+        assert_eq!(
+            names,
+            BTreeMap::from([
+                (node.id(), "node1".to_owned()),
+                (other.public(), "node2".to_owned())
+            ])
+        );
+    }
+
+    #[test]
+    fn the_hostname_is_short_and_trimmed() {
+        if let Some(name) = hostname() {
+            assert!(!name.is_empty() && name.len() <= 63 && name.trim() == name);
+        }
+    }
+
+    #[tokio::test]
     async fn a_report_written_by_another_member_does_not_count() {
         let node = test_node().await;
         node.found(&root_key());
@@ -864,5 +2162,133 @@ mod tests {
         write_as_other_member(&registry, &node.docs, broken, b"\xff".to_vec()).await;
 
         assert_eq!(registry.list_nodes().await.unwrap().len(), 1);
+    }
+
+    const DELEGATED: &str = "right(\"join\");\nright(\"remove-node\");\nall_spaces(true);";
+
+    fn endorsed_token(
+        key: &PrivateKey,
+        token: &[u8],
+        cluster_id: ClusterId,
+        node_id: PublicKey,
+    ) -> EndorsedJoinToken {
+        EndorsedJoinToken::sign(
+            key,
+            token.to_vec(),
+            &JoinClaims::new(cluster_id, node_id, Duration::from_secs(60)),
+        )
+    }
+
+    /// The revocation ids of a delegated token of `root`.
+    fn revocation_ids(root: &PrivateKey, key: &PrivateKey, token: &[u8]) -> BTreeSet<Vec<u8>> {
+        state::auth::check_statement_token(
+            token,
+            &[root.public_key().clone()],
+            key.public_key(),
+            "join",
+            0,
+        )
+        .unwrap()
+        .into_iter()
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn an_endorsed_value_under_the_plain_prefix_is_ignored() {
+        let root = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&root);
+        let registry = node.registry().await;
+        let (key, token) = crate::signed::tests::delegated(&root, DELEGATED);
+        let joining = stranger();
+
+        let endorsed = endorsed_token(&key, &token, cluster_id, joining);
+        write_as_other_member(
+            &registry,
+            &node.docs,
+            prefixed_key(MEMBERS_PREFIX, &joining),
+            endorsed.to_bytes().unwrap(),
+        )
+        .await;
+
+        assert!(!registry.is_member(joining).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_node_admitted_with_a_delegated_token_is_a_member() {
+        let root = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&root);
+        let registry = node.registry().await;
+        let (key, token) = crate::signed::tests::delegated(&root, DELEGATED);
+        let joining = stranger();
+
+        registry
+            .admit_endorsed(joining, &endorsed_token(&key, &token, cluster_id, joining))
+            .await
+            .unwrap();
+        assert!(registry.is_member(joining).await.unwrap());
+
+        // Revoking the key later keeps the node a member.
+        registry.set_revoked(revocation_ids(&root, &key, &token));
+        assert!(registry.is_member(joining).await.unwrap());
+
+        // A token without the right admits nobody.
+        let (other, weak) =
+            crate::signed::tests::delegated(&root, "right(\"deploy\");\nall_spaces(true);");
+        let refused = stranger();
+        assert!(
+            registry
+                .admit_endorsed(refused, &endorsed_token(&other, &weak, cluster_id, refused))
+                .await
+                .is_err()
+        );
+        assert!(!registry.is_member(refused).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_endorsed_removal_survives_the_revocation_of_its_key() {
+        let root = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&root);
+        let registry = node.registry().await;
+        let (key, delegation) = crate::signed::tests::delegated(&root, DELEGATED);
+        let x = stranger();
+        registry
+            .admit(x, &token(&root, cluster_id, x))
+            .await
+            .unwrap();
+
+        let removal = AnyRemoval::Endorsed(EndorsedRemoval::sign(
+            &key,
+            delegation.clone(),
+            &crate::removal::RemovalClaimsV2::new(cluster_id, x),
+        ));
+        assert_eq!(registry.verify_new_removal(&removal).unwrap(), x);
+        assert!(registry.remove_any(&removal).await.unwrap());
+        assert!(!registry.is_member(x).await.unwrap());
+
+        registry.set_revoked(revocation_ids(&root, &key, &delegation));
+        assert!(registry.verify_new_removal(&removal).is_err());
+        assert!(registry.is_removed(x).await.unwrap());
+        assert!(!registry.is_member(x).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn admit_refuses_an_endorsed_token_of_a_revoked_key() {
+        let root = root_key();
+        let node = test_node().await;
+        let cluster_id = node.found(&root);
+        let registry = node.registry().await;
+        let (key, token) = crate::signed::tests::delegated(&root, DELEGATED);
+        let joining = stranger();
+
+        registry.set_revoked(revocation_ids(&root, &key, &token));
+        let error = registry
+            .admit_endorsed(joining, &endorsed_token(&key, &token, cluster_id, joining))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("revoked"), "{error:#}");
+        assert!(!registry.is_member(joining).await.unwrap());
     }
 }

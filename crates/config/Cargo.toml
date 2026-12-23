@@ -1,12 +1,7 @@
 [package]
-name = "config"
+name = "orchester-config"
 version = "0.1.0"
 edition = "2024"
-
-[lib]
-# This crate shares its name with the `config` dependency, which makes
-# rustdoc see two `config` rlibs and fail `cargo test`'s doctest step.
-doctest = false
 
 [dependencies]
 config = "0"

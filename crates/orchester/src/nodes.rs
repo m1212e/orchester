@@ -1,21 +1,37 @@
 use clap::Args;
-use config::AppConfig;
-use daemon::control;
-use types::NodeRegistryEntry;
+use orchester_config::AppConfig;
+use types::{Liveness, NodeRegistryEntry, NodeState, NodeStatusEntry, PeerPath};
 
+use crate::iroh_client;
 use crate::known_nodes;
+use crate::node_api::{ControlSocket, NodeApi};
 use crate::remote::{TargetArgs, on_any_node};
+use crate::root_key::RootKeyArgs;
 
 #[derive(Args, Debug)]
 pub struct NodesArgs {
     #[command(flatten)]
     pub target: TargetArgs,
+    /// Signs the session with --iroh.
+    #[command(flatten)]
+    pub root_key: RootKeyArgs,
 }
 
 pub async fn handle(args: &NodesArgs, config: &AppConfig) -> anyhow::Result<()> {
     if args.target.local {
-        let nodes = control::nodes(&config.control_socket_path()).await?;
-        print!("{}", render(&nodes));
+        print!(
+            "{}",
+            table_of(&ControlSocket(config.control_socket_path())).await?
+        );
+        return Ok(());
+    }
+    if args.target.iroh {
+        let (_, known) = known_nodes::load_in_use(config)?;
+        let signer = args.root_key.resolve(config)?;
+        let client = iroh_client::connect_any(config, &known, None, &signer).await?;
+        let table = table_of(&client).await;
+        client.close().await;
+        print!("{}", table?);
         return Ok(());
     }
 
@@ -25,8 +41,177 @@ pub async fn handle(args: &NodesArgs, config: &AppConfig) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// The nodes as a table, sorted by node id.
+/// The members with names and liveness (D9.3); from a node that does not
+/// know `NodeStatus` yet, the members alone.
+async fn table_of(node: &impl NodeApi) -> anyhow::Result<String> {
+    match node.node_status().await {
+        // A node without a network, or one that does not know `NetPaths`
+        // yet, gets no NET column; one that does not know `PowerStates`
+        // yet, or knows no power report, no POWER column (D14.5).
+        Ok(nodes) => {
+            let paths = match node.net_paths().await {
+                Ok(paths) if !paths.0.is_empty() => Some(paths),
+                _ => None,
+            };
+            let power = match node.power_states().await {
+                Ok(reports) if !reports.is_empty() => Some(reports),
+                _ => None,
+            };
+            Ok(match (paths, power) {
+                (paths, Some(reports)) => {
+                    render_with_power(&nodes, paths.as_ref(), &reports, now_ms())
+                }
+                (Some(paths), None) => render_with_paths(&nodes, &paths),
+                (None, None) => render_status(&nodes),
+            })
+        }
+        Err(status_error) => match node.nodes().await {
+            Ok(nodes) => Ok(render(&nodes)),
+            Err(_) => Err(status_error),
+        },
+    }
+}
+
+/// What a row of the table shows.
+trait NodeRow {
+    fn entry(&self) -> &NodeRegistryEntry;
+    fn name(&self) -> Option<&str>;
+    /// `alive`, `suspect`, `dead`, or `-` if not known; then `, cordoned`
+    /// or `, draining` (D8.8).
+    fn status(&self) -> String;
+}
+
+impl NodeRow for NodeRegistryEntry {
+    fn entry(&self) -> &NodeRegistryEntry {
+        self
+    }
+
+    fn name(&self) -> Option<&str> {
+        None
+    }
+
+    fn status(&self) -> String {
+        "-".to_owned()
+    }
+}
+
+impl NodeRow for NodeStatusEntry {
+    fn entry(&self) -> &NodeRegistryEntry {
+        &self.entry
+    }
+
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    fn status(&self) -> String {
+        let liveness = match self.liveness {
+            Liveness::Alive => "alive",
+            Liveness::Suspect => "suspect",
+            Liveness::Dead => "dead",
+        };
+        match self.state {
+            NodeState::Active => liveness.to_owned(),
+            NodeState::Cordoned => format!("{liveness}, cordoned"),
+            NodeState::Draining => format!("{liveness}, draining"),
+        }
+    }
+}
+
+/// The nodes as a table, sorted by node id, without names or liveness.
 fn render(nodes: &[NodeRegistryEntry]) -> String {
+    render_rows(nodes)
+}
+
+/// The nodes with names and liveness as a table, sorted by node id.
+fn render_status(nodes: &[NodeStatusEntry]) -> String {
+    render_rows(nodes)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// A node's POWER column (D14.5): `awake`, `asleep 2h` (how long, in its
+/// largest unit), or `-` without a report.
+pub(crate) fn power_text(report: Option<&types::PowerReport>, now_ms: u64) -> String {
+    let Some(report) = report else {
+        return "-".to_owned();
+    };
+    match report.state {
+        types::PowerState::Awake => "awake".to_owned(),
+        types::PowerState::Asleep => {
+            let secs = now_ms.saturating_sub(report.since_ms) / 1000;
+            let since = match secs {
+                0..60 => format!("{secs}s"),
+                60..3600 => format!("{}m", secs / 60),
+                3600..172_800 => format!("{}h", secs / 3600),
+                _ => format!("{}d", secs / 86_400),
+            };
+            format!("asleep {since}")
+        }
+    }
+}
+
+/// [`render_status`], or [`render_with_paths`], with a POWER column after
+/// STATUS (D14.5).
+fn render_with_power(
+    nodes: &[NodeStatusEntry],
+    paths: Option<&types::NetPaths>,
+    reports: &[types::PowerReport],
+    now_ms: u64,
+) -> String {
+    let power = |id: &[u8; 32]| power_text(reports.iter().find(|r| r.node_id == *id), now_ms);
+    match paths {
+        Some(paths) => render_rows_full(nodes, Some(&net_of(paths)), Some(&power)),
+        None => render_rows_full(nodes, None, Some(&power)),
+    }
+}
+
+/// The NET column's text for each node id (D6.7).
+fn net_of(paths: &types::NetPaths) -> impl Fn(&[u8; 32]) -> String + '_ {
+    let (paths, relayed) = paths;
+    move |id: &[u8; 32]| -> String {
+        match paths
+            .iter()
+            .find(|(peer, _)| peer == id)
+            .map(|(_, path)| path)
+        {
+            None => "-".to_owned(),
+            Some(PeerPath::WireGuard) => "wireguard".to_owned(),
+            Some(PeerPath::Iroh) => match relayed.iter().find(|(peer, _)| peer == id) {
+                None => "iroh".to_owned(),
+                Some((_, false)) => "iroh (relay)".to_owned(),
+                Some((_, true)) => "iroh (relay)!".to_owned(),
+            },
+        }
+    }
+}
+
+/// [`render_status`] with a NET column last (D6.7): the path the asked
+/// node's overlay traffic takes to each node.
+fn render_with_paths(nodes: &[NodeStatusEntry], paths: &types::NetPaths) -> String {
+    render_rows_with(nodes, Some(&net_of(paths)))
+}
+
+fn render_rows(nodes: &[impl NodeRow]) -> String {
+    render_rows_with(nodes, None)
+}
+
+/// The NET column's text for a node id.
+type NetOf<'a> = &'a dyn Fn(&[u8; 32]) -> String;
+
+fn render_rows_with(nodes: &[impl NodeRow], net: Option<NetOf<'_>>) -> String {
+    render_rows_full(nodes, net, None)
+}
+
+fn render_rows_full(
+    nodes: &[impl NodeRow],
+    net: Option<NetOf<'_>>,
+    power: Option<NetOf<'_>>,
+) -> String {
     let list = |items: Vec<String>| {
         if items.is_empty() {
             "-".to_owned()
@@ -34,20 +219,59 @@ fn render(nodes: &[NodeRegistryEntry]) -> String {
             items.join(",")
         }
     };
-    let mut rows: Vec<(String, String, String)> = nodes
+    let mut rows: Vec<(String, String, String, String, String, String)> = nodes
         .iter()
         .map(|node| {
-            let id = iroh::PublicKey::from_bytes(&node.node_id)
+            let entry = node.entry();
+            let path = net.map(|net| net(&entry.node_id)).unwrap_or_default();
+            let status = match power {
+                Some(power) => format!("{:<7}  {:<10}", node.status(), power(&entry.node_id)),
+                None => node.status(),
+            };
+            let id = iroh::PublicKey::from_bytes(&entry.node_id)
                 .map_or_else(|_| "(invalid node id)".to_owned(), |id| id.to_string());
-            let addrs = node.addrs.iter().map(ToString::to_string).collect();
-            (id, list(addrs), list(node.capabilities.clone()))
+            let addrs = entry.addrs.iter().map(ToString::to_string).collect();
+            (
+                id,
+                node.name().unwrap_or("-").to_owned(),
+                status,
+                list(addrs),
+                list(entry.capabilities.clone()),
+                path,
+            )
         })
         .collect();
     rows.sort();
 
-    let mut table = format!("{:<64}  {:<30}  CAPABILITIES\n", "NODE ID", "ADDRESSES");
-    for (id, addrs, capabilities) in rows {
-        table.push_str(&format!("{id:<64}  {addrs:<30}  {capabilities}\n"));
+    let status_header = match power {
+        Some(_) => format!("{:<7}  {:<10}", "STATUS", "POWER"),
+        None => "STATUS".to_owned(),
+    };
+    let mut table = format!(
+        "{:<64}  {:<16}  {:<7}  {:<30}  CAPABILITIES",
+        "NODE ID", "NAME", status_header, "ADDRESSES"
+    );
+    // NET starts after the longest capabilities.
+    let width = rows
+        .iter()
+        .map(|row| row.4.len())
+        .chain([14])
+        .max()
+        .unwrap_or(14);
+    if net.is_some() {
+        table.push_str(&format!("{:<1$}NET", "", width + 2 - "CAPABILITIES".len()));
+    }
+    table.push('\n');
+    for (id, name, status, addrs, capabilities, path) in rows {
+        let line = if net.is_some() {
+            format!(
+                "{id:<64}  {name:<16}  {status:<7}  {addrs:<30}  {capabilities:<width$}  {path}"
+            )
+        } else {
+            format!("{id:<64}  {name:<16}  {status:<7}  {addrs:<30}  {capabilities}")
+        };
+        table.push_str(line.trim_end());
+        table.push('\n');
     }
     table
 }
@@ -84,7 +308,144 @@ mod tests {
     }
 
     #[test]
+    fn the_power_column_shows_awake_or_how_long_asleep() {
+        let report = |state, since_ms| types::PowerReport {
+            node_id: [1; 32],
+            state,
+            since_ms,
+            mac: None,
+            interface: None,
+            wol_armed: false,
+            subnets: Vec::new(),
+        };
+        let now = 10_000_000_000;
+        let asleep = |secs: u64| report(types::PowerState::Asleep, now - secs * 1000);
+        assert_eq!(power_text(None, now), "-");
+        assert_eq!(
+            power_text(Some(&report(types::PowerState::Awake, 0)), now),
+            "awake"
+        );
+        assert_eq!(power_text(Some(&asleep(30)), now), "asleep 30s");
+        assert_eq!(power_text(Some(&asleep(300)), now), "asleep 5m");
+        assert_eq!(power_text(Some(&asleep(2 * 3600 + 59)), now), "asleep 2h");
+        assert_eq!(power_text(Some(&asleep(3 * 86_400)), now), "asleep 3d");
+
+        let node = NodeStatusEntry {
+            entry: entry(1, &[], &[]),
+            name: Some("node1".into()),
+            liveness: Liveness::Alive,
+            state: NodeState::Active,
+        };
+        let mut reports = vec![asleep(7200)];
+        reports[0].node_id = node.entry.node_id;
+        let table = render_with_power(&[node], None, &reports, now);
+        let lines: Vec<&str> = table.lines().collect();
+        let header: Vec<&str> = lines[0].split_whitespace().collect();
+        assert_eq!(
+            header,
+            [
+                "NODE",
+                "ID",
+                "NAME",
+                "STATUS",
+                "POWER",
+                "ADDRESSES",
+                "CAPABILITIES"
+            ]
+        );
+        assert!(lines[1].contains("alive    asleep 2h"), "{}", lines[1]);
+    }
+
+    #[test]
     fn render_without_nodes_is_only_the_header() {
         assert_eq!(render(&[]).lines().count(), 1);
+    }
+
+    #[test]
+    fn render_shows_name_and_status() {
+        let status = |seed: u8, name: Option<&str>, liveness: Liveness| NodeStatusEntry {
+            entry: entry(seed, &["containerd"], &["10.0.0.1:11204"]),
+            name: name.map(str::to_owned),
+            liveness,
+            state: NodeState::Active,
+        };
+        let nodes = [
+            status(1, Some("node1"), Liveness::Alive),
+            status(2, None, Liveness::Dead),
+            status(3, Some("node3"), Liveness::Suspect),
+        ];
+
+        let table = render_status(&nodes);
+        let lines: Vec<&str> = table.lines().collect();
+
+        let header: Vec<&str> = lines[0].split_whitespace().collect();
+        assert_eq!(
+            header,
+            ["NODE", "ID", "NAME", "STATUS", "ADDRESSES", "CAPABILITIES"]
+        );
+        let row = |seed: u8| {
+            let id = iroh::SecretKey::from_bytes(&[seed; 32])
+                .public()
+                .to_string();
+            let line = lines.iter().find(|line| line.starts_with(&id)).unwrap();
+            line.split_whitespace().skip(1).take(2).collect::<Vec<_>>()
+        };
+        assert_eq!(row(1), ["node1", "alive"]);
+        assert_eq!(row(2), ["-", "dead"]);
+        assert_eq!(row(3), ["node3", "suspect"]);
+    }
+
+    #[test]
+    fn the_status_says_whether_a_node_is_cordoned_or_draining() {
+        let status = |seed: u8, state: NodeState| NodeStatusEntry {
+            entry: entry(seed, &[], &[]),
+            name: None,
+            liveness: Liveness::Alive,
+            state,
+        };
+
+        let table = render_status(&[
+            status(1, NodeState::Draining),
+            status(2, NodeState::Cordoned),
+        ]);
+
+        assert!(table.contains("  alive, draining  "), "{table}");
+        assert!(table.contains("  alive, cordoned  "), "{table}");
+    }
+
+    #[test]
+    fn the_net_column_shows_the_path_to_each_peer() {
+        let status = |seed: u8| NodeStatusEntry {
+            entry: entry(seed, &["containerd"], &["10.0.0.1:11204"]),
+            name: Some(format!("node{seed}")),
+            liveness: Liveness::Alive,
+            state: NodeState::Active,
+        };
+        let id = |seed: u8| *iroh::SecretKey::from_bytes(&[seed; 32]).public().as_bytes();
+        let paths = (
+            vec![
+                (id(2), PeerPath::WireGuard),
+                (id(3), PeerPath::Iroh),
+                (id(4), PeerPath::Iroh),
+                (id(5), PeerPath::Iroh),
+            ],
+            vec![(id(4), false), (id(5), true)],
+        );
+
+        let table = render_with_paths(&(1..=5).map(status).collect::<Vec<_>>(), &paths);
+        let lines: Vec<&str> = table.lines().collect();
+
+        let header = lines[0];
+        assert!(header.ends_with("CAPABILITIES    NET"), "{header}");
+        let net = |seed: u8| {
+            let id = iroh::PublicKey::from_bytes(&id(seed)).unwrap().to_string();
+            let line = lines.iter().find(|line| line.starts_with(&id)).unwrap();
+            line[header.find("NET").unwrap()..].trim().to_owned()
+        };
+        assert_eq!(net(1), "-", "the asked node itself");
+        assert_eq!(net(2), "wireguard");
+        assert_eq!(net(3), "iroh");
+        assert_eq!(net(4), "iroh (relay)");
+        assert_eq!(net(5), "iroh (relay)!");
     }
 }

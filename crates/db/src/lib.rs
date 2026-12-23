@@ -3,6 +3,7 @@ use std::fs::{DirBuilder, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::Arc;
 
 mod cluster_id;
 mod node_key;
@@ -10,13 +11,23 @@ mod registry;
 mod root_key;
 mod table;
 mod value;
+mod wg_key;
 pub use cluster_id::ClusterIdStore;
 pub use node_key::NodeKeyStore;
 pub use registry::RegistryStore;
 pub use root_key::RootKeyStore;
+pub use wg_key::WgKeyStore;
 
+/// Clones share the open database.
+#[derive(Clone)]
 pub struct Db {
-    inner: Database,
+    inner: Arc<Database>,
+}
+
+impl std::fmt::Debug for Db {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Db").finish_non_exhaustive()
+    }
 }
 
 type TableInit = fn(&WriteTransaction) -> Result<(), redb::TableError>;
@@ -24,7 +35,7 @@ type TableInit = fn(&WriteTransaction) -> Result<(), redb::TableError>;
 const TABLE_INITS: &[TableInit] = &[value::init_table];
 
 impl Db {
-    pub fn open(config: &config::AppConfig) -> anyhow::Result<Self> {
+    pub fn open(config: &orchester_config::AppConfig) -> anyhow::Result<Self> {
         let path = config.redb_path();
         let dir = path.parent().expect("the database path has a parent");
 
@@ -61,7 +72,26 @@ impl Db {
         }
         txn.commit()?;
 
-        Ok(Self { inner })
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// [`Db::open`], waiting up to `patience` while another process (a
+    /// short CLI command such as `orchester id`) holds the database.
+    pub fn open_waiting(
+        config: &orchester_config::AppConfig,
+        patience: std::time::Duration,
+    ) -> anyhow::Result<Self> {
+        let deadline = std::time::Instant::now() + patience;
+        loop {
+            match Self::open(config) {
+                Err(e) if is_already_open(&e) && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                opened => return opened,
+            }
+        }
     }
 
     pub fn root_key(&self) -> RootKeyStore<'_> {
@@ -70,6 +100,11 @@ impl Db {
 
     pub fn node_key(&self) -> NodeKeyStore<'_> {
         NodeKeyStore::new(&self.inner)
+    }
+
+    /// The node's WireGuard private key (D6).
+    pub fn wg_key(&self) -> WgKeyStore<'_> {
+        WgKeyStore::new(&self.inner)
     }
 
     pub fn cluster_id(&self) -> ClusterIdStore<'_> {
@@ -120,14 +155,23 @@ fn refuse_if_shared(path: &Path, mode: u32, restricted: &str) -> anyhow::Result<
     Ok(())
 }
 
+/// Whether [`Db::open`] failed because another process (normally the
+/// daemon) holds the database.
+pub fn is_already_open(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<redb::DatabaseError>(),
+        Some(redb::DatabaseError::DatabaseAlreadyOpen)
+    )
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::Db;
 
     /// A config whose data dir is a new directory inside `dir`, so `Db::open`
     /// creates it with the right mode.
-    pub fn config_in(dir: &tempfile::TempDir) -> config::AppConfig {
-        config::AppConfig {
+    pub fn config_in(dir: &tempfile::TempDir) -> orchester_config::AppConfig {
+        orchester_config::AppConfig {
             data_dir: dir.path().join("data").to_string_lossy().into_owned(),
             ..Default::default()
         }
@@ -145,6 +189,27 @@ mod tests {
     use super::test_support::{config_in, temp_db};
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn open_waiting_waits_until_the_database_is_closed() {
+        let (dir, db) = temp_db();
+        let config = config_in(&dir);
+        assert!(super::Db::open(&config).is_err());
+
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(db);
+        });
+        super::Db::open_waiting(&config, std::time::Duration::from_secs(5)).unwrap();
+        closer.join().unwrap();
+    }
+
+    #[test]
+    fn open_waiting_gives_up() {
+        let (dir, _db) = temp_db();
+        let config = config_in(&dir);
+        assert!(super::Db::open_waiting(&config, std::time::Duration::from_millis(300)).is_err());
+    }
 
     #[test]
     fn open_creates_all_tables() {
