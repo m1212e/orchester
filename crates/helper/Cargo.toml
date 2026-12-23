@@ -9,7 +9,7 @@ serde    = { workspace = true, features = ["derive"] }
 postcard = { workspace = true, features = ["use-std"] }
 anyhow   = { workspace = true }
 tracing  = { workspace = true }
-nix      = { version = "0.31", features = ["socket", "user", "uio", "net"] }
+nix      = { version = "0.31", features = ["socket", "user", "uio", "net", "fs", "mount", "signal"] }
 toml     = "1"
 types    = { path = "../types" }
 containerd-client = "0.9.0"
@@ -21,6 +21,8 @@ nftables = "0.6.3"
 wireguard-control = "2.0.0"
 ipnet = { version = "2", features = ["serde"] }
 blake3 = "1"
+semver = "1.0.28"
+gpt = "4.1.0"
 ssh-key = { workspace = true, features = ["ed25519"] }
 
 [dev-dependencies]

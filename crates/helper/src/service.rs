@@ -4,9 +4,10 @@ use crate::containerd::{self, Containerd};
 use crate::protocol::{HelperContainerId, HelperRequest, HelperResponse};
 use crate::server::Handler;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 
 /// The longest log line sent in one `LogLine`; longer lines are cut.
 const MAX_LOG_LINE: usize = 64 * 1024;
@@ -18,6 +19,15 @@ pub struct Service {
     pub containerd: PathBuf,
     /// The uid of the daemon's user, which owns the TUN device.
     pub uid: u32,
+    /// Held by what mounts the ESP or writes a slot: one at a time.
+    pub system: Arc<Mutex<()>>,
+}
+
+/// Runs what only waits for disks, away from the other requests.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    tokio::task::spawn_blocking(work).await?
 }
 
 impl Service {
@@ -26,6 +36,7 @@ impl Service {
         Self {
             containerd: PathBuf::from(containerd::SOCKET),
             uid: config.uid,
+            system: Default::default(),
         }
     }
 }
@@ -192,6 +203,20 @@ impl Service {
             HelperRequest::Exec { id, command } => HelperResponse::Exited {
                 code: containerd().await?.exec(&id, &command).await?,
             },
+            HelperRequest::InstallSystem { manifest, dir } => {
+                let _one = self.system.lock().await;
+                blocking(move || crate::system::install(&manifest, dir.as_ref())).await?;
+                HelperResponse::Done
+            }
+            HelperRequest::SystemStatus => {
+                let _one = self.system.lock().await;
+                blocking(crate::system::status).await?
+            }
+            HelperRequest::RestartSystem => {
+                let _one = self.system.lock().await;
+                blocking(crate::system::restart).await?;
+                HelperResponse::Done
+            }
             // The connection answers it itself: the socket travels next to
             // the response (`server::connection`).
             HelperRequest::BindPort { .. } => {

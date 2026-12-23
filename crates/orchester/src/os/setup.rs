@@ -3,14 +3,15 @@
 //! root on every start, before `/var` is mounted.
 
 mod disks;
-mod efi;
 mod machine;
+mod menu;
 mod partitions;
 mod state;
 
 use anyhow::Context;
 use daemon::enroll::Seed;
 use disks::{Disk, StartedDisk};
+use helper::system::{disk, efi};
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
@@ -228,7 +229,7 @@ fn look() -> anyhow::Result<SetupInput> {
 
 /// Opens `state` and applies the seed, or what was kept of it.
 fn open(input: &SetupInput) -> anyhow::Result<()> {
-    let device = disks::partition(&input.started.name, partitions::STATE)?
+    let device = disk::partition(&input.started.name, disk::STATE)?
         .context("The disk has no state partition")?;
     if state::attach(&device)? == state::Protection::None {
         say("This node has no usable TPM: its data is not encrypted");
@@ -247,7 +248,7 @@ fn open(input: &SetupInput) -> anyhow::Result<()> {
 }
 
 fn start_from(disk: &str) -> anyhow::Result<()> {
-    efi::start_next(disk)?;
+    menu::start_next(disk)?;
     say(&format!("Restarting from {disk}"));
     call(Command::new("systemctl").args(["reboot", "--force"]))?;
     // The restart ends this process.

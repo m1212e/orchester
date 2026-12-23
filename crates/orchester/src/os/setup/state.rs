@@ -2,12 +2,12 @@
 
 use anyhow::Context;
 use std::fs::File;
-use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
 
 use super::{SetupInput, call};
+use helper::system::{disk, efi, luks};
 
 /// The opened partition; `/var` is mounted from it.
 const OPENED: &str = "/dev/mapper/state";
@@ -76,9 +76,7 @@ impl Protection {
 /// Opens the partition at `device` as [`OPENED`], by what its header says,
 /// and returns what protects it.
 pub(super) fn attach(device: &Path) -> anyhow::Result<Protection> {
-    let mut header = vec![0; HEADER_BYTES];
-    File::open(device)?.read_exact(&mut header)?;
-    let sealed = sealed_to_a_tpm(&header)?;
+    let sealed = luks::sealed_to_a_tpm(device)?;
     let options = if sealed {
         format!("tpm2-device=auto,tpm2-signature={POLICY_SIGNATURE},headless=1")
     } else {
@@ -87,7 +85,7 @@ pub(super) fn attach(device: &Path) -> anyhow::Result<Protection> {
     if !Path::new(OPENED).exists() {
         call(
             Command::new("systemd-cryptsetup")
-                .args(["attach", STATE_NAME])
+                .args(["attach", disk::STATE])
                 .arg(device)
                 .args(["-", &options]),
         )
@@ -95,30 +93,11 @@ pub(super) fn attach(device: &Path) -> anyhow::Result<Protection> {
     }
     Ok(if sealed {
         Protection::Tpm {
-            secure_boot: super::efi::secure_boot(),
+            secure_boot: efi::secure_boot(),
         }
     } else {
         Protection::None
     })
-}
-
-const STATE_NAME: &str = "state";
-
-/// The first header of LUKS2: 4 KiB binary, then JSON padded with zeros, by
-/// default 16 KiB together.
-const HEADER_BYTES: usize = 16 * 1024;
-const BINARY_HEADER_BYTES: usize = 4096;
-
-/// Whether a TPM holds a key of the LUKS2 partition that starts with
-/// `header`.
-fn sealed_to_a_tpm(header: &[u8]) -> anyhow::Result<bool> {
-    anyhow::ensure!(
-        header.starts_with(b"LUKS\xba\xbe\x00\x02"),
-        "The state partition is not encrypted with LUKS2"
-    );
-    let json = header.get(BINARY_HEADER_BYTES..).unwrap_or_default();
-    let text = json.split(|byte| *byte == 0).next().unwrap_or_default();
-    Ok(String::from_utf8_lossy(text).contains("\"systemd-tpm2\""))
 }
 
 /// `state`, mounted for the setup alone.
@@ -138,24 +117,5 @@ impl Mounted {
     /// Writes everything to the disk and takes it away again.
     pub(super) fn close(self) -> anyhow::Result<()> {
         call(Command::new("umount").arg(MOUNT_POINT))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_header_says_whether_a_tpm_holds_the_key() {
-        let header = |json: &str| {
-            let mut header = vec![0; HEADER_BYTES];
-            header[..8].copy_from_slice(b"LUKS\xba\xbe\x00\x02");
-            header[BINARY_HEADER_BYTES..][..json.len()].copy_from_slice(json.as_bytes());
-            header
-        };
-        let sealed = r#"{"tokens":{"0":{"type":"systemd-tpm2","keyslots":["0"]}}}"#;
-        assert!(sealed_to_a_tpm(&header(sealed)).unwrap());
-        assert!(!sealed_to_a_tpm(&header(r#"{"tokens":{}}"#)).unwrap());
-        assert!(sealed_to_a_tpm(&[0; HEADER_BYTES]).is_err());
     }
 }

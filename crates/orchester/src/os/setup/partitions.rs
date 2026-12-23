@@ -8,13 +8,9 @@ use std::path::Path;
 use std::process::Command;
 
 use super::call;
-use super::disks::{self, StartedDisk};
+use super::disks::StartedDisk;
 use super::state::Protection;
-
-pub(super) const ESP: &str = "esp";
-pub(super) const SEED: &str = "seed";
-pub(super) const STORE: &str = "store";
-pub(super) const STATE: &str = "state";
+use helper::system::disk::{ESP, SEED, STATE, STORE, partition};
 
 /// Where the definitions for this start are written.
 const DEFINITIONS: &str = "/run/orchester-os/repart.d";
@@ -90,8 +86,8 @@ fn on_the_started_disk(protection: Protection) -> Vec<Definition> {
 
 /// Another disk, filled from the started one. Its `state` is made when it
 /// starts for the first time.
-fn on_a_new_disk(esp: &Path, seed: &Path, root_hash: &str) -> anyhow::Result<Vec<Definition>> {
-    let [store_uuid, verity_uuid] = slot_uuids(root_hash)?;
+fn on_a_new_disk(esp: &Path, seed: &Path, root_hash: &[u8; 32]) -> Vec<Definition> {
+    let [store_uuid, verity_uuid] = helper::system::slot_uuids(root_hash);
     let [verity, store] = slot("10-store-verity-a", "20-store-a");
     let mut all = vec![
         Definition::new("00-esp", ESP, Some(ESP_BYTES))
@@ -110,26 +106,17 @@ fn on_a_new_disk(esp: &Path, seed: &Path, root_hash: &str) -> anyhow::Result<Vec
             .with("UUID", store_uuid),
     ];
     all.extend(second_slot());
-    Ok(all)
+    all
 }
 
-/// The partition UUIDs by which the initrd finds a slot: the two halves of
-/// the root hash, first the store's, then that of its hashes.
-fn slot_uuids(root_hash: &str) -> anyhow::Result<[String; 2]> {
-    anyhow::ensure!(
-        root_hash.len() == 64 && root_hash.bytes().all(|b| b.is_ascii_hexdigit()),
-        "The root hash is not valid"
-    );
-    Ok([&root_hash[..32], &root_hash[32..]].map(|half| {
-        let parts = [
-            &half[..8],
-            &half[8..12],
-            &half[12..16],
-            &half[16..20],
-            &half[20..],
-        ];
-        parts.join("-")
-    }))
+/// The root hash of the started system, as on the kernel command line.
+fn root_hash(command_line: &str) -> anyhow::Result<[u8; 32]> {
+    command_line
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("usrhash="))
+        .and_then(|hex| data_encoding::HEXLOWER.decode(hex.as_bytes()).ok())
+        .and_then(|hash| hash.try_into().ok())
+        .context("This system was not started from a verity partition")
 }
 
 /// Adds what the started disk still lacks: the second slot and `state`.
@@ -142,15 +129,11 @@ pub(super) fn complete(disk: &StartedDisk, protection: Protection) -> anyhow::Re
 /// Copies the started system and its seed to `target`.
 pub(super) fn install(started: &StartedDisk, target: &str, overwrite: bool) -> anyhow::Result<()> {
     let source = |label| {
-        disks::partition(&started.name, label)?
+        partition(&started.name, label)?
             .with_context(|| format!("The stick has no {label} partition"))
     };
-    let command_line = std::fs::read_to_string("/proc/cmdline")?;
-    let root_hash = command_line
-        .split_whitespace()
-        .find_map(|word| word.strip_prefix("usrhash="))
-        .context("This system was not started from a verity partition")?;
-    let definitions = on_a_new_disk(&source(ESP)?, &source(SEED)?, root_hash)?;
+    let root_hash = root_hash(&std::fs::read_to_string("/proc/cmdline")?)?;
+    let definitions = on_a_new_disk(&source(ESP)?, &source(SEED)?, &root_hash);
     // `require`: refuses a disk that has a partition table after all.
     let empty = if overwrite { "force" } else { "require" };
     repart(
@@ -188,14 +171,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_slot_is_found_by_the_halves_of_the_root_hash() {
+    fn a_copy_of_the_system_is_found_by_its_root_hash() {
         let hash = "94503edcc419f42a5de5bc6d86e4081ab68ce28c183a5767b94ec71fff1f59d2";
-        let [store, verity] = slot_uuids(hash).unwrap();
-        assert_eq!(store, "94503edc-c419-f42a-5de5-bc6d86e4081a");
-        assert_eq!(verity, "b68ce28c-183a-5767-b94e-c71fff1f59d2");
-        assert!(slot_uuids("abc").is_err());
+        let hash = root_hash(&format!("console=tty0 usrhash={hash} quiet\n")).unwrap();
+        assert!(root_hash("console=tty0 usrhash=abc").is_err());
 
-        let definitions = on_a_new_disk("/dev/sda1".as_ref(), "/dev/sda2".as_ref(), hash).unwrap();
+        let definitions = on_a_new_disk("/dev/sda1".as_ref(), "/dev/sda2".as_ref(), &hash);
         let store = definitions.iter().find(|d| d.name == "20-store-a").unwrap();
         assert_eq!(
             store.render(),
@@ -206,8 +187,7 @@ mod tests {
 
     #[test]
     fn an_installation_leaves_state_to_the_first_start() {
-        let hash = "0".repeat(64);
-        let installed = on_a_new_disk("/dev/a".as_ref(), "/dev/b".as_ref(), &hash).unwrap();
+        let installed = on_a_new_disk("/dev/a".as_ref(), "/dev/b".as_ref(), &[0; 32]);
         assert!(installed.iter().all(|d| d.name != "70-state"));
         let prepared = on_the_started_disk(Protection::Tpm { secure_boot: true });
         let state = prepared.iter().find(|d| d.name == "70-state").unwrap();

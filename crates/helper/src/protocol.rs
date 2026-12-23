@@ -149,6 +149,18 @@ pub enum HelperRequest {
         allowed_v6: BTreeMap<Ipv6Addr, BTreeSet<Ipv6Addr>>,
         egress: BTreeMap<Ipv4Addr, ContainerEgress>,
     },
+    /// Writes a release of orchester-os to the inactive slot (D19.7). The
+    /// next restart starts it.
+    InstallSystem {
+        /// Postcard of [`crate::release::SignedManifest`].
+        manifest: Vec<u8>,
+        /// The directory with the files the manifest names.
+        dir: String,
+    },
+    /// Asks which system runs, answered with `SystemStatus` (D19.7).
+    SystemStatus,
+    /// Restarts the machine (D19.7).
+    RestartSystem,
 }
 
 /// What a local container may reach, by its two addresses.
@@ -212,6 +224,18 @@ pub enum HelperResponse {
     /// The exit status of an `Exec` (D14.4).
     Exited {
         code: u32,
+    },
+    /// What orchester-os says about itself (D19.7).
+    SystemStatus {
+        version: String,
+        /// The version in the other slot.
+        other: Option<String>,
+        /// The starts of this version are still counted.
+        counting: bool,
+        tpm: bool,
+        secure_boot: bool,
+        /// The TPM keeps the key of `/var`.
+        encrypted: bool,
     },
 }
 
