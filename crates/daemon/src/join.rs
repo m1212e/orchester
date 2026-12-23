@@ -256,7 +256,7 @@ impl AnyJoinToken {
 
     /// The root key the token names and the cluster it is for, once the
     /// token verifies with that key.
-    fn root_and_cluster(&self) -> anyhow::Result<(PublicKey, ClusterId)> {
+    pub(crate) fn root_and_cluster(&self) -> anyhow::Result<(PublicKey, ClusterId)> {
         match self {
             Self::Root(token) => {
                 let root_key = token.signer()?;

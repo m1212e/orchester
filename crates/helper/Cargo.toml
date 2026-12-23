@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 tokio    = { workspace = true }
 serde    = { workspace = true, features = ["derive"] }
-postcard = { workspace = true, features = ["alloc"] }
+postcard = { workspace = true, features = ["use-std"] }
 anyhow   = { workspace = true }
 tracing  = { workspace = true }
 nix      = { version = "0.31", features = ["socket", "user", "uio", "net"] }
@@ -20,6 +20,8 @@ sha2 = "0.10"
 nftables = "0.6.3"
 wireguard-control = "2.0.0"
 ipnet = { version = "2", features = ["serde"] }
+blake3 = "1"
+ssh-key = { workspace = true, features = ["ed25519"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

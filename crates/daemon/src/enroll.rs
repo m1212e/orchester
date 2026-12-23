@@ -3,6 +3,10 @@
 //! it becomes a member once an admin signed an ordinary join token for its
 //! node id, which it fetches over the same protocol.
 
+mod seed;
+
+pub use seed::{Seed, StaticNetwork, encode_statement, enroll};
+
 use anyhow::Context;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
@@ -701,5 +705,116 @@ mod tests {
             "{reason}"
         );
         assert_eq!(setup.pending().await.len(), 4);
+    }
+    /// The seed of an image for `setup`'s claims.
+    fn seed(setup: &Setup, peers: Vec<crate::peer::Peer>) -> Seed {
+        let statement = Statement::Root(Signed::sign(&setup.root, &setup.claims()));
+        Seed {
+            cluster_id: setup.cluster_id.to_string(),
+            root_key: setup.root.public_key().to_openssh().unwrap(),
+            name: "web1".into(),
+            peers,
+            enrol_secret: Seed::encode_secret(&setup.enrol),
+            statement: encode_statement(&statement).unwrap(),
+            disk: None,
+            require_tpm: false,
+            require_secure_boot: false,
+            network: Some(StaticNetwork {
+                address: "192.0.2.10/24".parse().unwrap(),
+                gateway: "192.0.2.1".parse().unwrap(),
+                dns: vec!["192.0.2.1".parse().unwrap()],
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_a_token_of_another_root_key() {
+        let setup = setup().await;
+        let seed = seed(&setup, vec![]);
+        let node_id = machine();
+        assert!(seed.accept_token(&setup.join_token(node_id)).is_ok());
+
+        let token = |key: &PrivateKey, cluster_id| {
+            let claims = join::JoinClaims::new(cluster_id, node_id, Duration::from_secs(60));
+            join::JoinToken::sign(key, &claims).encode().unwrap()
+        };
+        let error = seed.accept_token(&token(&root_key(), setup.cluster_id));
+        assert!(error.unwrap_err().to_string().contains("another root key"));
+        let other = ClusterId::from_bytes([4; 16]);
+        let error = seed.accept_token(&token(&setup.root, other));
+        assert!(error.unwrap_err().to_string().contains("another cluster"));
+    }
+
+    #[tokio::test]
+    async fn the_seed_is_deleted_after_joining() {
+        let setup = setup().await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = |name: &str, iroh_port| orchester_config::AppConfig {
+            data_dir: dir.path().join(name).to_string_lossy().into_owned(),
+            iroh_port,
+            n0_services: false,
+            ..Default::default()
+        };
+
+        // A member, running as a daemon.
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .and_then(|socket| socket.local_addr())
+            .unwrap()
+            .port();
+        let member_config = config("member", port);
+        let member_db = db::Db::open(&member_config).unwrap();
+        let member_id = crate::node_identity::load_or_create(&member_db)
+            .unwrap()
+            .public();
+        let cluster_id = ClusterId::founded_by(member_id);
+        member_db
+            .enter_cluster(setup.root.public_key(), cluster_id.as_bytes(), None)
+            .unwrap();
+        let setup = Setup {
+            cluster_id,
+            ..setup
+        };
+
+        // The machine, with the seed of its image.
+        let machine_config = config("machine", 0);
+        let machine_db = db::Db::open(&machine_config).unwrap();
+        let machine_id = crate::node_identity::load_or_create(&machine_db)
+            .unwrap()
+            .public();
+        let peer = format!("{member_id}@127.0.0.1:{port}").parse().unwrap();
+        let path = dir.path().join("seed.toml");
+        let seed = seed(&setup, vec![peer]);
+        std::fs::write(&path, seed.render().unwrap()).unwrap();
+        assert_eq!(Seed::load(&path).unwrap(), seed);
+
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let member = crate::run_until(&member_db, &member_config, async {
+            let _ = stopped.await;
+        });
+        let admin = async {
+            let socket = member_config.control_socket_path();
+            loop {
+                let pending = crate::control::pending_nodes(&socket).await;
+                if pending.is_ok_and(|pending| !pending.is_empty()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(path.exists(), "only an approved machine takes its seed");
+            crate::control::admit_node(&socket, setup.join_token(machine_id))
+                .await
+                .unwrap();
+        };
+        let joining = async {
+            let (joined, ()) = tokio::join!(enroll(&machine_db, &machine_config, &path), admin);
+            stop.send(()).unwrap();
+            joined
+        };
+        let (ran, joined) = tokio::join!(member, joining);
+        ran.unwrap();
+        joined.unwrap();
+
+        assert!(!path.exists());
+        assert_eq!(ClusterId::load(&machine_db).unwrap(), Some(cluster_id));
     }
 }

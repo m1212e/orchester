@@ -39,7 +39,7 @@ pub struct TokenArgs {
     pub expires: Duration,
 }
 
-fn parse_validity(text: &str) -> Result<Duration, String> {
+pub(crate) fn parse_validity(text: &str) -> Result<Duration, String> {
     let validity = humantime::parse_duration(text).map_err(|e| e.to_string())?;
     if validity > MAX_TOKEN_VALIDITY {
         return Err("a join token may be valid for at most 7 days".to_owned());

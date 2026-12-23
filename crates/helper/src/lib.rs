@@ -12,6 +12,7 @@ pub mod net;
 pub mod oci;
 pub mod programs;
 pub mod protocol;
+pub mod release;
 pub mod seccomp;
 pub mod server;
 pub mod service;

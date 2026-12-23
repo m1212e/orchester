@@ -1288,7 +1288,7 @@ done_when = [
     "cargo test -p daemon enroll::tests::the_seed_is_deleted_after_joining",
     "just check",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D19.6"
