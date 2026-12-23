@@ -34,6 +34,6 @@ in
     lib.mapAttrs' (name: _: {
       name = lib.removeSuffix ".nix" name;
       value = test (./tests + "/${name}");
-    }) (builtins.readDir ./tests)
+    }) (lib.filterAttrs (name: _: lib.hasSuffix ".nix" name) (builtins.readDir ./tests))
   );
 }
