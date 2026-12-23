@@ -18,7 +18,7 @@ use crate::gate::Members;
 use crate::join::{EndorsedJoinToken, JoinToken};
 use crate::relay::RelayReport;
 use crate::removal::{AnyRemoval, EndorsedRemoval, NodeRemoval};
-use crate::rotation::{RootChain, RootRotation, current_root};
+use crate::rotation::{RootChain, RootRotation, current_root, current_root_after};
 use types::NodeRegistryEntry;
 
 /// The addresses each node reports for itself, written under the node's own
@@ -78,6 +78,8 @@ pub struct NodeRegistry {
     /// The root keys after the stored rotations (D4.6), refreshed when a
     /// rotation arrives.
     chain: Arc<RwLock<RootChain>>,
+    /// Remembers the rotations this node followed.
+    db: Db,
     /// The revocation ids of the current snapshot, set by `ClusterState`.
     revoked: Arc<RwLock<BTreeSet<Vec<u8>>>>,
     cluster_id: ClusterId,
@@ -163,6 +165,7 @@ impl NodeRegistry {
             author: author.id(),
             chain: Arc::new(RwLock::new(current_root(&root_key, cluster_id, &[]))),
             original_root: root_key,
+            db: db.clone(),
             revoked: Arc::default(),
             cluster_id,
             bootstrap: Arc::new(Mutex::new(bootstrap)),
@@ -345,12 +348,26 @@ impl NodeRegistry {
     /// Follows the stored rotations from the original root key again.
     /// Returns whether the current root key changed.
     pub(crate) async fn refresh_chain(&self) -> anyhow::Result<bool> {
-        let chain = current_root(
+        let followed: Vec<RootRotation> = match self.db.registry().followed_rotations()? {
+            Some(bytes) => postcard::from_bytes(&bytes)?,
+            None => Vec::new(),
+        };
+        let chain = current_root_after(
             &self.original_root,
             self.cluster_id,
+            &followed,
             &self.rotations().await?,
         );
         let mut held = self.chain.write().expect("chain lock is not poisoned");
+        // Two refreshes at once: the longer chain stays.
+        if chain.followed.len() < held.followed.len() {
+            return Ok(false);
+        }
+        if chain.followed != followed {
+            // Written before it counts, so a restart follows the same.
+            let bytes = postcard::to_stdvec(&chain.followed)?;
+            self.db.registry().set_followed_rotations(&bytes)?;
+        }
         let changed = held.current != chain.current;
         if changed {
             tracing::info!(
@@ -721,6 +738,13 @@ impl NodeRegistry {
         Ok(())
     }
 
+    /// Takes this node's relay report back, if there is one.
+    pub(crate) async fn withdraw_relay(&self) -> anyhow::Result<()> {
+        let key = prefixed_key(RELAY_PREFIX, &self.own_id()?);
+        self.doc.del(self.author, key).await?;
+        Ok(())
+    }
+
     /// Writes a relay report as the node `key` itself would, for tests.
     #[cfg(test)]
     pub(crate) async fn report_relay_as(
@@ -836,7 +860,11 @@ impl NodeRegistry {
             };
             match postcard::from_bytes::<NodeName>(&bytes) {
                 Ok(name) if name.node_id == *reporter.as_bytes() => {
-                    names.insert(reporter, name.name);
+                    if is_plain_name(&name.name) {
+                        names.insert(reporter, name.name);
+                    } else {
+                        tracing::debug!(node_id = %reporter, "ignoring a name that is no hostname");
+                    }
                 }
                 Ok(_) => tracing::debug!(node_id = %reporter, "ignoring a name about another node"),
                 Err(e) => tracing::debug!(error = %e, "skipping an invalid name"),
@@ -1170,20 +1198,27 @@ impl NodeRegistry {
             // The content of an entry synced from another node may still be
             // downloading.
             let bytes = match self.blobs.blobs().get_bytes(entry.content_hash()).await {
-                Ok(bytes) => bytes,
+                Ok(bytes) => Some(bytes),
                 Err(e) => {
-                    tracing::debug!(error = %e, "skipping registry entry without content");
-                    continue;
+                    tracing::debug!(node_id = %reporter, error = %e, "a report's content is not here yet");
+                    None
                 }
             };
-            // A broken entry must not keep the node from listing the others.
-            match postcard::from_bytes::<NodeRegistryEntry>(&bytes) {
-                Ok(report) if report.node_id == *reporter.as_bytes() => entries.push(report),
-                Ok(_) => {
-                    tracing::debug!(node_id = %reporter, "ignoring a report about another node")
-                }
-                Err(e) => tracing::warn!(error = %e, "skipping invalid registry entry"),
-            }
+            let report = bytes.and_then(|bytes| {
+                postcard::from_bytes::<NodeRegistryEntry>(&bytes)
+                    .ok()
+                    .filter(|report| report.node_id == *reporter.as_bytes())
+            });
+            // A member is one by what the root key signed, so it is listed
+            // and counts towards the majority even while its report cannot
+            // be read; only its addresses are missing then.
+            let mut report = report.unwrap_or(NodeRegistryEntry {
+                node_id: *reporter.as_bytes(),
+                capabilities: Vec::new(),
+                addrs: Vec::new(),
+            });
+            report.capabilities.retain(|text| is_plain_name(text));
+            entries.push(report);
         }
 
         let mut listed = Vec::new();
@@ -1381,7 +1416,17 @@ pub(crate) fn hostname() -> Option<String> {
         end -= 1;
     }
     let name = &name[..end];
-    (!name.is_empty()).then(|| name.to_owned())
+    is_plain_name(name).then(|| name.to_owned())
+}
+
+/// Whether a text a node reports holds only what hostnames are made of, at
+/// most 63 bytes of it. Reports of other nodes end up in tables the CLI
+/// prints and reads back, which a line break or a space would garble.
+fn is_plain_name(text: &str) -> bool {
+    (1..=63).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
 }
 
 /// The docs author of a node: its node key.

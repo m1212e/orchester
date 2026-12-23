@@ -29,9 +29,10 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+use types::Liveness;
 
 use crate::gate::Members;
 use crate::gossip::messages::TopologyMessage;
@@ -104,6 +105,8 @@ pub(crate) type Pin = (IpAddr, [u8; 32]);
 pub(crate) struct MemberRelays {
     pub(crate) configs: BTreeMap<String, RelayConfig>,
     pub(crate) pins: BTreeSet<Pin>,
+    /// The members that run them.
+    pub(crate) nodes: BTreeSet<PublicKey>,
 }
 
 impl MemberRelays {
@@ -118,6 +121,9 @@ impl MemberRelays {
                 continue;
             };
             relays.pins.insert((ip, report.cert_fingerprint));
+            relays
+                .nodes
+                .extend(PublicKey::from_bytes(&report.node_id).ok());
             relays.configs.insert(config.url.to_string(), config);
         }
         relays
@@ -306,6 +312,7 @@ pub(crate) async fn keep_map(
     lookup: MemoryLookup,
     relay_lookup: RelayLookup,
     n0: N0Policy,
+    health: crate::health::SharedTracker,
 ) {
     let events = match registry.relay_report_events().await {
         Ok(events) => events,
@@ -331,7 +338,15 @@ pub(crate) async fn keep_map(
                         .map(|config| config.url.clone())
                         .collect(),
                 );
-                let use_n0 = n0.uses_n0(!relays.configs.is_empty());
+                // Every member's relay stays in the map, but only one that
+                // may serve now makes n0's unnecessary.
+                let serving = {
+                    let tracker = health.lock().expect("tracker lock is not poisoned");
+                    relays.nodes.iter().any(|node| {
+                        tracker.liveness(*node) != Liveness::Dead && !tracker.is_asleep(*node)
+                    })
+                };
+                let use_n0 = n0.uses_n0(serving);
                 let mut desired = relays.configs.clone();
                 if use_n0 {
                     for config in iroh::endpoint::default_relay_mode()
@@ -488,11 +503,16 @@ pub(crate) fn is_public(ip: IpAddr) -> bool {
 }
 
 /// The address the relay is announced at: the first public one the node
-/// reports; when forced, else its first IPv4 address that is not loopback
-/// or link-local.
+/// reports, an IPv4 one if there is any, as more members reach it; when
+/// forced, else its first IPv4 address that is not loopback or link-local.
 pub(crate) fn relay_address(addrs: &[SocketAddr], forced: bool) -> Option<IpAddr> {
     let ips: Vec<IpAddr> = addrs.iter().map(|addr| addr.ip()).collect();
-    if let Some(ip) = ips.iter().copied().find(|ip| is_public(*ip)) {
+    let public = |v4: bool| {
+        ips.iter()
+            .copied()
+            .find(|ip| ip.is_ipv4() == v4 && is_public(*ip))
+    };
+    if let Some(ip) = public(true).or_else(|| public(false)) {
         return Some(ip);
     }
     if !forced {
@@ -531,7 +551,10 @@ pub(crate) async fn spawn<M: Members>(
     let quic_port = port
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("no port above {port} for QUIC address discovery"))?;
-    let any: IpAddr = Ipv4Addr::UNSPECIFIED.into();
+    let any: IpAddr = match ip {
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
     let (server_config, cert_fingerprint) = self_signed(ip)?;
     let mut relay = ServerRelay::new(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0));
     relay.key_cache_capacity = Some(1024);
@@ -555,6 +578,79 @@ pub(crate) async fn spawn<M: Members>(
             cert_fingerprint,
         },
     })
+}
+
+/// How often [`keep`] looks at the node's addresses.
+const ADDRESS_CHECK: Duration = Duration::from_secs(15);
+
+/// Runs the member relay while this node reports a public address or
+/// `forced` is set (D2.5), and reports it once it may serve. When the
+/// address changes, the relay starts again at the new one; without an
+/// address the node takes its report back. An address counts as changed
+/// once two checks in a row see the change. Runs until `stop` resolves.
+pub(crate) async fn keep(
+    forced: bool,
+    addresses: impl Fn() -> Vec<SocketAddr>,
+    port: u16,
+    registry: NodeRegistry,
+    topics: Topics,
+    stop: impl Future<Output = ()>,
+) {
+    let mut stop = std::pin::pin!(stop);
+    let mut running: Option<(IpAddr, MemberRelay)> = None;
+    // Dropping it stops the announcement.
+    let mut announcing = tokio::task::JoinSet::new();
+    let mut seen: Option<Option<IpAddr>> = None;
+    let mut checks = tokio::time::interval(ADDRESS_CHECK);
+    loop {
+        tokio::select! {
+            _ = checks.tick() => {}
+            () = &mut stop => break,
+        }
+        let wanted = relay_address(&addresses(), forced);
+        let settled = seen.is_none_or(|seen| seen == wanted);
+        let first = seen.replace(wanted).is_none();
+        if !settled || (!first && running.as_ref().map(|(ip, _)| *ip) == wanted) {
+            continue;
+        }
+        announcing.shutdown().await;
+        if let Some((ip, relay)) = running.take() {
+            tracing::info!(%ip, "this node's address changed; stopping its relay");
+            relay.shutdown().await;
+        }
+        let Some(ip) = wanted else {
+            if first && forced {
+                tracing::warn!("relay = true, but this node reports no address to run a relay at");
+            }
+            if let Err(e) = registry.withdraw_relay().await {
+                tracing::warn!(error = %e, "could not take back this node's relay report");
+            }
+            continue;
+        };
+        let own = match registry.own_id() {
+            Ok(own) => own,
+            Err(e) => {
+                tracing::error!(error = %e, "this node has no id to run a relay with");
+                return;
+            }
+        };
+        match spawn(own, ip, port, registry.clone()).await {
+            Ok(relay) => {
+                announcing.spawn(announce(
+                    relay.report.clone(),
+                    forced,
+                    registry.clone(),
+                    topics.clone(),
+                ));
+                running = Some((ip, relay));
+            }
+            // The next check tries again.
+            Err(e) => tracing::warn!(error = %e, "could not start the member relay"),
+        }
+    }
+    if let Some((_, relay)) = running {
+        relay.shutdown().await;
+    }
 }
 
 /// Reports the relay once it may serve: at once when forced, else when

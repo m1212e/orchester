@@ -74,15 +74,20 @@ pub fn netns_path(id: &HelperContainerId) -> PathBuf {
     PathBuf::from(format!("/run/netns/orchester-{}", id.hash()))
 }
 
-/// Where the helper writes a container's `resolv.conf`.
+/// Where the helper writes a container's `resolv.conf`: on disk, as a
+/// container that is started again after a reboot still mounts it.
 pub fn resolv_conf_path(id: &HelperContainerId) -> PathBuf {
-    PathBuf::from(format!("/run/orchester/resolv/{}.conf", id.hash()))
+    PathBuf::from(format!(
+        "/var/lib/orchester-helper/resolv/{}.conf",
+        id.hash()
+    ))
 }
 
 /// The runtime spec of the container `id`: `oci-spec`'s defaults (the
 /// mounts `/proc`, `/dev`, `/dev/pts`, `/dev/shm`, `/dev/mqueue` and a
 /// read-only `/sys`, masked and read-only paths), containerd's default
-/// capabilities, every device denied but runc's defaults, the image's
+/// capabilities, every device denied but runc's defaults, Docker's
+/// default seccomp profile, the image's
 /// command, env, working dir and user, and the request's limits.
 pub fn runtime_spec(
     id: &HelperContainerId,
@@ -172,6 +177,15 @@ pub fn runtime_spec(
         .collect::<Result<_, _>>()?;
     linux.set_namespaces(Some(namespaces));
     linux.set_devices(None);
+    let capabilities: Vec<String> = DEFAULT_CAPABILITIES
+        .iter()
+        .map(serde_json::to_value)
+        .map(|name| Ok(name?.as_str().unwrap_or_default().to_owned()))
+        .collect::<anyhow::Result<_>>()?;
+    linux.set_seccomp(Some(crate::seccomp::profile(
+        crate::containerd::architecture(),
+        &capabilities,
+    )?));
     let mut resources = LinuxResourcesBuilder::default().devices(vec![
         // Deny every device; runc adds its defaults (null, zero, full,
         // random, urandom, tty, ptmx).
@@ -438,6 +452,17 @@ mod tests {
         let bounding = capabilities(&plain).unwrap().bounding().clone().unwrap();
         assert!(!bounding.contains(&oci_spec::runtime::Capability::SysAdmin));
         assert!(!bounding.contains(&oci_spec::runtime::Capability::NetAdmin));
+        // Docker's seccomp profile, with what the capabilities allow.
+        let seccomp = plain.linux().clone().unwrap().seccomp().clone().unwrap();
+        let named = |name: &str| {
+            seccomp
+                .syscalls()
+                .iter()
+                .flatten()
+                .any(|rule| rule.names().iter().any(|n| n == name))
+        };
+        assert!(named("chroot") && named("read"));
+        assert!(!named("mount") && !named("bpf"));
     }
 
     #[test]

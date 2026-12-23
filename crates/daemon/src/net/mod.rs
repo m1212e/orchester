@@ -1,6 +1,7 @@
 //! The container network (D6, §17): subnet claims, the helper's devices,
 //! the iroh path and space isolation.
 
+pub(crate) mod firewall;
 pub(crate) mod forward;
 pub(crate) mod host;
 pub(crate) mod isolation;
@@ -19,6 +20,23 @@ pub(crate) const OVERLAY_PREFIX: (Ipv4Addr, u8) = helper::net::OVERLAY_PREFIX;
 pub(crate) fn node_address(subnet: [u8; 3]) -> Ipv4Addr {
     Ipv4Addr::new(subnet[0], subnet[1], subnet[2], 1)
 }
+
+/// Whether `ip` lies in the overlay itself (`v6_prefix`: the cluster's
+/// /48). A node reports no such address, and no path to a node may lead
+/// through the overlay that path carries.
+pub(crate) fn in_overlay(ip: std::net::IpAddr, v6_prefix: std::net::Ipv6Addr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            crate::power::magic::network(ip, OVERLAY_PREFIX.1)
+                == crate::power::magic::network(OVERLAY_PREFIX.0, OVERLAY_PREFIX.1)
+        }
+        std::net::IpAddr::V6(ip) => ip.segments()[..3] == v6_prefix.segments()[..3],
+    }
+}
+
+/// How often `orch0` is checked and set up again if something else on the
+/// host changed it.
+const TUN_CHECK: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long `keep_tun` waits before it asks an unreachable helper again.
 const TUN_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -43,8 +61,15 @@ pub(crate) async fn keep_tun(
                 .expect("48 is a valid prefix length");
             match host.create_tun(address, OVERLAY_PREFIX.1, address_v6).await {
                 Ok(()) => {
-                    tracing::info!(%address, "the overlay device orch0 is up");
-                    tun.send_replace(Some(address));
+                    warned = false;
+                    tun.send_if_modified(|current| {
+                        let changed = *current != Some(address);
+                        if changed {
+                            tracing::info!(%address, "the overlay device orch0 is up");
+                        }
+                        *current = Some(address);
+                        changed
+                    });
                 }
                 Err(e) => {
                     if warned {
@@ -61,8 +86,9 @@ pub(crate) async fn keep_tun(
                 }
             }
         }
-        if subnet.changed().await.is_err() {
-            return;
+        tokio::select! {
+            changed = subnet.changed() => if changed.is_err() { return },
+            () = tokio::time::sleep(TUN_CHECK), if owned.is_some() => {}
         }
     }
 }
@@ -209,8 +235,9 @@ async fn check_claim(
 }
 
 /// Starts the iroh path once `orch0` is up (D6.3): attaches to the device
-/// and forwards packets between it and the other members. Without `orch0`
-/// the forwarder does not start.
+/// and forwards packets between it and the other members, and attaches
+/// again when the device was made anew. Without `orch0` the forwarder does
+/// not start.
 pub(crate) async fn start_forwarder(
     endpoint: iroh::Endpoint,
     mut tun: tokio::sync::watch::Receiver<Option<Ipv4Addr>>,
@@ -219,21 +246,44 @@ pub(crate) async fn start_forwarder(
     reachable: tokio::sync::watch::Receiver<forward::Reachable>,
     protocol: forward::NetProtocol,
 ) {
-    if tun.wait_for(Option::is_some).await.is_err() {
-        return;
-    }
-    let device = match forward::TunDevice::open() {
-        Ok(device) => device,
-        Err(e) => {
-            tracing::warn!(error = %e, "could not open orch0; the iroh path does not run");
+    let mut warned = false;
+    loop {
+        if tun.wait_for(Option::is_some).await.is_err() {
             return;
         }
-    };
-    let forwarder =
-        forward::Forwarder::new(endpoint, Arc::new(device), subnets, v6_prefix, reachable);
-    let _ = protocol.forwarder.set(forwarder.clone());
-    tracing::info!("forwarding overlay packets over iroh");
-    forwarder.run().await;
+        match forward::TunDevice::open() {
+            Ok(device) => {
+                warned = false;
+                let device = Arc::new(device);
+                let forwarder = match protocol.forwarder.get() {
+                    Some(forwarder) => {
+                        forwarder.use_device(device);
+                        forwarder.clone()
+                    }
+                    None => protocol
+                        .forwarder
+                        .get_or_init(|| {
+                            forward::Forwarder::new(
+                                endpoint.clone(),
+                                device,
+                                subnets.clone(),
+                                v6_prefix,
+                                reachable.clone(),
+                            )
+                        })
+                        .clone(),
+                };
+                tracing::info!("forwarding overlay packets over iroh");
+                forwarder.run().await;
+            }
+            Err(e) if warned => tracing::debug!(error = %e, "still cannot open orch0"),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not open orch0; the iroh path does not run until it can");
+                warned = true;
+            }
+        }
+        tokio::time::sleep(TUN_RETRY).await;
+    }
 }
 
 /// How often a node measures and gossips which members it reaches (D6.8).
@@ -308,70 +358,4 @@ pub(crate) async fn keep_reachable(
             changed
         });
     }
-}
-
-/// How often the isolation rules are recomputed without a report change.
-const FIREWALL_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Keeps the isolation rules (D6.5) in step with the containers' addresses
-/// in the `status/` reports: recomputes them on every change of a report
-/// and applies them when they differ from the last applied ones.
-pub(crate) async fn keep_firewall(node: crate::node::Node) {
-    use n0_future::StreamExt;
-    let Some(host) = node.net_host.clone() else {
-        return;
-    };
-    let mut tun = node.tun.clone();
-    if tun.wait_for(Option::is_some).await.is_err() {
-        return;
-    }
-    let events = match node.registry.status_report_events().await {
-        Ok(events) => events,
-        Err(e) => {
-            tracing::error!(error = %e, "cannot watch the container reports");
-            return;
-        }
-    };
-    let mut events = std::pin::pin!(events);
-    let mut applied: Option<host::Allowed> = None;
-    loop {
-        match firewall_rules(&node.registry).await {
-            Ok(allowed) if applied.as_ref() != Some(&allowed) => {
-                let allowed_v6 = isolation::allowed_sources_v6(node.v6_prefix, &allowed);
-                match host.apply_firewall(allowed.clone(), allowed_v6).await {
-                    Ok(()) => {
-                        tracing::debug!(containers = allowed.len(), "applied the isolation rules");
-                        applied = Some(allowed);
-                    }
-                    Err(e) => tracing::warn!(error = %e, "could not apply the isolation rules"),
-                }
-            }
-            Ok(_) => {}
-            Err(e) => tracing::warn!(error = %e, "could not compute the isolation rules"),
-        }
-        tokio::select! {
-            event = events.next() => if event.is_none() { return },
-            () = tokio::time::sleep(FIREWALL_EVERY) => {}
-        }
-    }
-}
-
-/// The isolation rules for this node's containers, from every member's
-/// `status/` report.
-async fn firewall_rules(
-    registry: &crate::node_registry::NodeRegistry,
-) -> anyhow::Result<host::Allowed> {
-    let own = registry.own_id()?;
-    let reports = registry.container_reports().await?;
-    let addressed =
-        |report: &crate::node_registry::NodeContainers| -> Vec<(Ipv4Addr, types::SpacePath)> {
-            report
-                .containers
-                .iter()
-                .filter_map(|c| Some((c.address?, c.container.space.clone())))
-                .collect()
-        };
-    let local = reports.get(&own).map(addressed).unwrap_or_default();
-    let all: Vec<_> = reports.values().flat_map(addressed).collect();
-    Ok(isolation::allowed_sources(&local, &all))
 }

@@ -763,3 +763,19 @@ delete earlier entries. Format:
 - Added `just os-image`, `just os-test` and CI's `os` job, which does nothing until D19.1 adds `nix/default.nix`.
 - A probe image (NixOS 26.11) booted in QEMU and ran the daemon and the helper of this branch; polkit works without bash on it.
 - Next: S5, then D19.1.
+
+## 2026-12-22 17:20 UTC — Findings of the code review of the whole project; container egress
+- Containers: `egress` in the compose file (`Egress::All | Domains([..]) | Overlay | None`), enforced by the helper's nftables rules (`HelperRequest::ApplyIsolation`) and the node's resolver, which opens the addresses of the domains it answers (`daemon::net::firewall`). Masquerading, so containers reach outside at all; the forward chain also works beside Docker. Unknown container interfaces are dropped.
+- Reconciler: one task per replica (a hanging pull holds nothing else up), images are pulled before the old container stops, containers that exit start again with a back-off, a removed node stops everything it ran. A returning node waits until it sees a majority before it starts what it ran before (`a_returning_node_stops_its_moved_container` caught a second copy).
+- State log: a refused operation no longer blocks its object, the published upgrades that a rollback needs are kept, a key name is not reused while its key lives, a root rotation keeps delegated keys' deployments, followed rotations are stored.
+- Upgrades: the binary has to report the published version and target; the swap never leaves the node without a binary; sleeping nodes do not block the order. The helper runs from `/usr/local/libexec/orchester-helper`.
+- Network: `orch0` and `orchwg0` are set up again without losing addresses and routes, and every minute; large packets travel in fragments; the endpoint's own packets are kept out of the overlay (without that, iroh chose the overlay as a path to the other nodes as soon as fragments let its packets through, and every connection broke: found by `an_idle_node_suspends_and_the_keeper_stays_awake`); address changes are reported; the member relay follows them.
+- Membership: only host name characters in reported names; members count although their report's content is missing; session checks per request; limits on client responses and time.
+- Operation: seccomp, log rotation, images behind moved tags, time limits for helper requests, SIGTERM, `block` locks only, LAN interfaces only, CI's guard uses the base's scripts.
+- New tests: e2e `egress.rs` (two), testkit `scheduler.rs` (two), unit tests beside each change.
+- Verified: clippy, fmt, the whole workspace's tests; e2e all but the three that need WireGuard or IPv6 in this host's kernel (CI runs them). The last full e2e run was before the wait of a returning node; after it `healing.rs` (three times), `dns.rs`, `scheduler.rs`, `egress.rs`, `upgrade.rs`, `secrets.rs` and `power.rs` ran again.
+- Rulings: docs/questions.md Q83 to Q92. `orchester.md` is unchanged; its §17 and §19 do not describe `egress`, the restarts and the fragments yet.
+
+## 2026-12-22 17:55 UTC — A starting node answers only once it read its state
+- CI on 333356d: `redeploy_counts_a_restart` deployed while node1 was still starting on the slow runner, and `op submit` failed with "has not received the cluster's state document yet": the control socket opens before the state is folded. Requests that need the state (also those over iroh, whose session check needs the revoked keys) now wait up to 30 s for it. This also fixes "No upgrade published" from a node that just restarted (noted as not fixed on 2026-12-22 03:58).
+- Test: `cluster_state::tests::requests_wait_until_a_starting_node_opened_its_state`.

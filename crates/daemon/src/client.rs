@@ -35,6 +35,9 @@ const CLOCK_SKEW: Duration = Duration::from_secs(5 * 60);
 const MAX_SESSION_BYTES: usize = 64 * 1024;
 /// Requests may carry a deploy, as on the control socket.
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+/// The largest answer a client reads: lists of deployments, containers and
+/// logs grow with the cluster.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// How long a client may take to present its session.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a client may take to send a request once it opened its stream.
@@ -78,6 +81,27 @@ pub struct SessionHolder {
 impl SessionHolder {
     fn is_root(&self) -> bool {
         self.token.is_empty()
+    }
+
+    /// Whether the key may still speak for the cluster: its token may have
+    /// been revoked, or the root key rotated, since the session opened.
+    fn still_valid(
+        &self,
+        root: &PublicKey,
+        revoked: &BTreeSet<Vec<u8>>,
+        now: u64,
+    ) -> Result<(), String> {
+        let valid = if self.is_root() {
+            self.signer.key_data() == root.key_data()
+        } else {
+            state::auth::check_session_token(&self.token, root, &self.signer, now)
+                .is_ok_and(|ids| !ids.iter().any(|id| revoked.contains(id)))
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err("The key of this session is not valid any more".to_owned())
+        }
     }
 }
 
@@ -331,7 +355,11 @@ async fn write_response(send: &mut SendStream, response: &ControlResponse) -> an
 impl<C: SessionAuthority> ClientProtocol<C> {
     /// Reads and verifies the session on the first stream; answers it.
     async fn open_session(&self, connection: &Connection) -> anyhow::Result<SessionHolder> {
-        let (mut send, mut recv) = connection.accept_bi().await?;
+        let deadline = tokio::time::Instant::now() + SESSION_TIMEOUT;
+        const LATE: &str = "the client did not present a session in time";
+        let (mut send, mut recv) = tokio::time::timeout_at(deadline, connection.accept_bi())
+            .await
+            .map_err(|_| anyhow::anyhow!(LATE))??;
         let checked = async {
             let bytes = recv.read_to_end(MAX_SESSION_BYTES).await?;
             let session = Session::from_bytes(&bytes)?;
@@ -347,7 +375,7 @@ impl<C: SessionAuthority> ClientProtocol<C> {
                 now_secs(),
             )
         };
-        match tokio::time::timeout(SESSION_TIMEOUT, checked).await {
+        match tokio::time::timeout_at(deadline, checked).await {
             Ok(Ok(holder)) => {
                 write_response(&mut send, &self.node_info()).await?;
                 Ok(holder)
@@ -363,7 +391,7 @@ impl<C: SessionAuthority> ClientProtocol<C> {
                 .await;
                 Err(anyhow::anyhow!(message))
             }
-            Err(_) => anyhow::bail!("the client did not present a session in time"),
+            Err(_) => anyhow::bail!(LATE),
         }
     }
 
@@ -386,8 +414,14 @@ impl<C: SessionAuthority> ClientProtocol<C> {
             .await
             .map_err(|_| anyhow::anyhow!("the request timed out"))??;
         let request: ControlRequest = postcard::from_bytes(&bytes)?;
+        // The revoked keys are part of the state.
+        self.cluster.ready().await;
         let root = self.cluster.root_chain().current;
-        let response = match check_access(&access(&request), holder, &root, now_secs()) {
+        let now = now_secs();
+        let allowed = holder
+            .still_valid(&root, &self.cluster.revoked(), now)
+            .and_then(|()| check_access(&access(&request), holder, &root, now));
+        let response = match allowed {
             Ok(()) => respond(request, &self.info, &self.cluster).await,
             Err(message) => ControlResponse::Error { message },
         };
@@ -551,7 +585,7 @@ async fn exchange(connection: &Connection, bytes: &[u8]) -> anyhow::Result<Contr
     send.write_all(bytes).await?;
     send.finish()?;
     Ok(postcard::from_bytes(
-        &recv.read_to_end(MAX_REQUEST_BYTES).await?,
+        &recv.read_to_end(MAX_RESPONSE_BYTES).await?,
     )?)
 }
 
@@ -575,6 +609,7 @@ mod tests {
             current: ROOT_KEY.public_key().clone(),
             retired: Vec::new(),
             sequence: 0,
+            followed: Vec::new(),
         }
     }
 

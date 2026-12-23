@@ -7,8 +7,9 @@ use super::host::{NetHost, WgPeerStatus};
 use helper::protocol::{PeerPath, WgPeerDual};
 use iroh::PublicKey;
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// The path each peer's subnet is routed over, as this node last set it.
 pub(crate) type NetPaths = Arc<Mutex<BTreeMap<PublicKey, PeerPath>>>;
@@ -22,6 +23,10 @@ const ENDPOINT_TRIAL_SECS: u64 = 30;
 /// A handshake older than this means the endpoint does not work.
 const STALE_SECS: u64 = 180;
 
+/// How often the configuration is applied again although it is the same,
+/// in case something else on the host changed it.
+const REAPPLY: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// A peer as this node wants it on `orchwg0`, every endpoint listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Candidate {
@@ -31,18 +36,28 @@ pub(crate) struct Candidate {
 }
 
 /// The members other than `own` that own a subnet and report a WireGuard
-/// key, with their reported addresses at their WireGuard port.
+/// key, with their reported addresses at their WireGuard port. A key that
+/// more than one member reports counts for none of them: WireGuard knows a
+/// peer by its key alone.
 pub(crate) fn candidates(
     own: PublicKey,
     subnets: &BTreeMap<PublicKey, [u8; 3]>,
     reports: &[super::NetReport],
     entries: &[types::NodeRegistryEntry],
+    v6_prefix: Ipv6Addr,
 ) -> BTreeMap<PublicKey, Candidate> {
     subnets
         .iter()
         .filter(|(id, _)| **id != own)
         .filter_map(|(id, subnet)| {
             let report = reports.iter().find(|r| r.node_id == *id.as_bytes())?;
+            if reports
+                .iter()
+                .any(|r| r.wg_public == report.wg_public && r.node_id != report.node_id)
+            {
+                tracing::debug!(peer = %id, "ignoring a WireGuard key that another member reports too");
+                return None;
+            }
             let addrs = entries
                 .iter()
                 .find(|entry| entry.node_id == *id.as_bytes())
@@ -51,7 +66,7 @@ pub(crate) fn candidates(
             let mut endpoints: Vec<SocketAddr> = Vec::new();
             for addr in addrs {
                 let endpoint = SocketAddr::new(addr.ip(), report.wg_port);
-                if usable(addr.ip()) && !endpoints.contains(&endpoint) {
+                if usable(addr.ip(), v6_prefix) && !endpoints.contains(&endpoint) {
                     endpoints.push(endpoint);
                 }
             }
@@ -67,8 +82,17 @@ pub(crate) fn candidates(
         .collect()
 }
 
+/// Whether a handshake `at` (s since the epoch) shows that the endpoint
+/// works.
+fn is_fresh(at: Option<u64>, now: u64) -> bool {
+    at.is_some_and(|at| now.saturating_sub(at) < STALE_SECS)
+}
+
 /// Whether another node can send to `ip`.
-fn usable(ip: IpAddr) -> bool {
+fn usable(ip: IpAddr, v6_prefix: Ipv6Addr) -> bool {
+    if super::in_overlay(ip, v6_prefix) {
+        return false;
+    }
     match ip {
         IpAddr::V4(ip) => !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local(),
         IpAddr::V6(ip) => !ip.is_loopback() && !ip.is_unspecified() && !ip.is_unicast_link_local(),
@@ -112,7 +136,7 @@ pub(crate) async fn keep_wireguard(node: crate::node::Node, private_key: [u8; 32
     };
     let mut events = std::pin::pin!(events);
     let mut peers: BTreeMap<PublicKey, PeerState> = BTreeMap::new();
-    let mut applied: Option<(Ipv4Addr, Vec<WgPeerDual>)> = None;
+    let mut applied: Option<Applied> = None;
     let mut warned = false;
     loop {
         let address = *tun.borrow_and_update();
@@ -143,6 +167,13 @@ pub(crate) async fn keep_wireguard(node: crate::node::Node, private_key: [u8; 32
     }
 }
 
+/// The configuration `orchwg0` got last, and when.
+struct Applied {
+    address: Ipv4Addr,
+    peers: Vec<WgPeerDual>,
+    at: Instant,
+}
+
 /// One round of [`keep_wireguard`].
 async fn round(
     node: &crate::node::Node,
@@ -150,13 +181,13 @@ async fn round(
     private_key: [u8; 32],
     address: Ipv4Addr,
     peers: &mut BTreeMap<PublicKey, PeerState>,
-    applied: &mut Option<(Ipv4Addr, Vec<WgPeerDual>)>,
+    applied: &mut Option<Applied>,
 ) -> anyhow::Result<()> {
     let own = node.registry.own_id()?;
     let subnets = node.subnets.borrow().clone();
     let reports = node.registry.net_reports().await?;
     let entries = node.registry.list_nodes().await?;
-    let wanted = candidates(own, &subnets, &reports, &entries);
+    let wanted = candidates(own, &subnets, &reports, &entries, node.v6_prefix);
     let now = now_secs();
     let subnet_v6 = |subnet| super::v6::node_subnet(node.v6_prefix, subnet);
 
@@ -208,33 +239,42 @@ async fn round(
             }
         })
         .collect();
-    if applied.as_ref() != Some(&(address, config.clone())) {
-        let address_v6 = super::v6::mirror(node.v6_prefix, address);
-        host.configure_wireguard(
-            private_key,
-            super::WG_PORT,
-            address,
-            address_v6,
-            config.clone(),
-        )
-        .await?;
-        *applied = Some((address, config));
-        // A new peer starts on the iroh path until WireGuard proves itself.
-        for (id, candidate) in &wanted {
-            let known = node.net_paths.lock().expect("paths lock").contains_key(id);
-            if !known {
-                host.set_peer_route(
-                    candidate.subnet,
-                    subnet_v6(candidate.subnet),
-                    PeerPath::Iroh,
-                )
-                .await?;
-                node.net_paths
-                    .lock()
-                    .expect("paths lock")
-                    .insert(*id, PeerPath::Iroh);
+    let current = applied.as_ref().is_some_and(|applied| {
+        applied.address == address && applied.peers == config && applied.at.elapsed() < REAPPLY
+    });
+    if !current {
+        // A peer with a working connection keeps the endpoint WireGuard
+        // uses: it may have roamed from the one it reported.
+        let connected: Vec<[u8; 32]> = match host.wireguard_status().await {
+            Ok(status) => status
+                .iter()
+                .filter(|(_, handshake, ..)| is_fresh(*handshake, now))
+                .map(|(key, ..)| *key)
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        let mut sent = config.clone();
+        for peer in &mut sent {
+            if connected.contains(&peer.public_key) {
+                peer.endpoints.clear();
             }
         }
+        let address_v6 = super::v6::mirror(node.v6_prefix, address);
+        host.configure_wireguard(private_key, super::WG_PORT, address, address_v6, sent)
+            .await?;
+        // A new peer starts on the iroh path until WireGuard proves
+        // itself; the others keep theirs.
+        for (id, candidate) in &wanted {
+            let path = peers.get(id).map_or(PeerPath::Iroh, |state| state.path);
+            host.set_peer_route(candidate.subnet, subnet_v6(candidate.subnet), path)
+                .await?;
+            node.net_paths.lock().expect("paths lock").insert(*id, path);
+        }
+        *applied = Some(Applied {
+            address,
+            peers: config,
+            at: Instant::now(),
+        });
     }
 
     let status: Vec<WgPeerStatus> = host.wireguard_status().await?;
@@ -267,7 +307,7 @@ async fn round(
             .expect("paths lock")
             .insert(*id, state.path);
         // An endpoint without a fresh handshake is replaced by the next.
-        let fresh = handshake.is_some_and(|at| now.saturating_sub(at) < STALE_SECS);
+        let fresh = is_fresh(handshake, now);
         if !fresh
             && candidate.endpoints.len() > 1
             && now.saturating_sub(state.endpoint_since) >= ENDPOINT_TRIAL_SECS
@@ -283,6 +323,8 @@ async fn round(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PREFIX: Ipv6Addr = Ipv6Addr::new(0xfd12, 0x3456, 0x789a, 0, 0, 0, 0, 0);
 
     fn key(seed: u8) -> PublicKey {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
@@ -319,8 +361,12 @@ mod tests {
                     "172.20.0.3:11204",
                     "[fe80::1]:11204",
                     "172.20.0.3:11205",
+                    // Its own overlay addresses lead back into the overlay.
+                    "10.213.2.1:11204",
+                    "[fd12:3456:789a:2::1]:11204",
                 ],
             )],
+            PREFIX,
         );
         assert_eq!(
             found,
@@ -333,5 +379,27 @@ mod tests {
                 }
             )])
         );
+    }
+
+    #[test]
+    fn a_key_two_members_report_counts_for_none_of_them() {
+        let (own, honest, copy, other) = (key(1), key(2), key(3), key(4));
+        let ids = [own, honest, copy, other];
+        let subnets: BTreeMap<_, _> = ids.into_iter().zip((1..).map(|i| [10, 213, i])).collect();
+        let report = |id: PublicKey, wg_public| super::super::NetReport {
+            node_id: *id.as_bytes(),
+            subnet: subnets[&id],
+            claimed_at_ms: 0,
+            wg_public,
+            wg_port: 51820,
+        };
+        let reports = [
+            report(own, [1; 32]),
+            report(honest, [2; 32]),
+            report(copy, [2; 32]),
+            report(other, [4; 32]),
+        ];
+        let found = candidates(own, &subnets, &reports, &[], PREFIX);
+        assert_eq!(found.keys().copied().collect::<Vec<_>>(), [other]);
     }
 }

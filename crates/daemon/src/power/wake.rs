@@ -149,7 +149,7 @@ fn now_secs() -> u64 {
 /// Wakes `target` (D14.5): notes the wake in the tracker, asks the members
 /// on `Topic::Health`, and sends the magic packet (or runs the hook)
 /// itself when it can. At most once per 30 s per target.
-pub(crate) async fn wake(node: &Node, host: &Host, target: PublicKey, reason: &str) {
+pub(crate) async fn wake(node: &Node, target: PublicKey, reason: &str) {
     if target == node.endpoint.id() || !node.wakes.take(target, Instant::now()) {
         return;
     }
@@ -168,11 +168,11 @@ pub(crate) async fn wake(node: &Node, host: &Host, target: PublicKey, reason: &s
     {
         tracing::debug!(error = %e, "could not pass the wake on");
     }
-    act_on_wake(node, host, target).await;
+    act_on_wake(node, target).await;
 }
 
 /// Sends the magic packet (or runs the hook) for `target` if this node can.
-async fn act_on_wake(node: &Node, host: &Host, target: PublicKey) {
+async fn act_on_wake(node: &Node, target: PublicKey) {
     let report = match node.registry.power_reports().await {
         Ok(mut reports) => reports.remove(&target),
         Err(_) => None,
@@ -182,7 +182,7 @@ async fn act_on_wake(node: &Node, host: &Host, target: PublicKey) {
         return;
     };
     match send_wake(
-        &host.subnets,
+        &Host::read().subnets,
         &report,
         &*node.waker,
         node.wake_hook.as_deref(),
@@ -197,12 +197,7 @@ async fn act_on_wake(node: &Node, host: &Host, target: PublicKey) {
 
 /// Passes a sleep request on to the members and acts on it if it names
 /// this node.
-pub(crate) async fn request_sleep(
-    node: &Node,
-    host: &Host,
-    cluster_id: ClusterId,
-    statement: Vec<u8>,
-) {
+pub(crate) async fn request_sleep(node: &Node, cluster_id: ClusterId, statement: Vec<u8>) {
     let message = HealthMessage::Sleep {
         statement: statement.clone(),
     };
@@ -215,8 +210,8 @@ pub(crate) async fn request_sleep(
     }
     // Gathering what `decide` needs may run busy checks: not while the
     // admin waits.
-    let (node, host) = (node.clone(), host.clone());
-    tokio::spawn(async move { on_sleep_request(&node, &host, cluster_id, &statement).await });
+    let node = node.clone();
+    tokio::spawn(async move { on_sleep_request(&node, cluster_id, &statement).await });
 }
 
 /// What a sleep request is checked against (D4.8, new action).
@@ -266,7 +261,7 @@ pub(crate) async fn obey_sleep(
     super::idle::act(power, reason, &input, "an admin asked it to").await
 }
 
-async fn on_sleep_request(node: &Node, host: &Host, cluster_id: ClusterId, statement: &[u8]) {
+async fn on_sleep_request(node: &Node, cluster_id: ClusterId, statement: &[u8]) {
     let snapshot = node.state.snapshot();
     let root = node.registry.root_key();
     let check = SleepCheck {
@@ -289,13 +284,13 @@ async fn on_sleep_request(node: &Node, host: &Host, cluster_id: ClusterId, state
     {
         return;
     }
-    let input = super::idle::gather(node, host, &snapshot).await;
+    let input = super::idle::gather(node, &Host::read(), &snapshot).await;
     obey_sleep(statement, &check, input, &*node.power, &node.sleep_reason).await;
 }
 
 /// Follows wakes and sleep requests on `Topic::Health`, and sends a check
 /// wake to members asleep longer than a day.
-pub(crate) async fn run(node: Node, host: Host, cluster_id: ClusterId) {
+pub(crate) async fn run(node: Node, cluster_id: ClusterId) {
     let mut received = node.topics.subscribe(Topic::Health);
     let mut checks = tokio::time::interval(Duration::from_secs(60));
     loop {
@@ -311,7 +306,7 @@ pub(crate) async fn run(node: Node, host: Host, cluster_id: ClusterId) {
                             .liveness(target)
                             != types::Liveness::Alive;
                         if !failed {
-                            wake(&node, &host, target, "asleep for more than a day").await;
+                            wake(&node, target, "asleep for more than a day").await;
                         }
                     }
                 }
@@ -326,11 +321,11 @@ pub(crate) async fn run(node: Node, host: Host, cluster_id: ClusterId) {
                             .expect("tracker lock is not poisoned")
                             .wake_sent(target, Instant::now());
                         if target != node.endpoint.id() && node.wakes.take(target, Instant::now()) {
-                            act_on_wake(&node, &host, target).await;
+                            act_on_wake(&node, target).await;
                         }
                     }
                     Ok(HealthMessage::Sleep { statement }) => {
-                        on_sleep_request(&node, &host, cluster_id, &statement).await;
+                        on_sleep_request(&node, cluster_id, &statement).await;
                     }
                     Ok(HealthMessage::Heartbeat { .. }) | Err(_) => {}
                 },

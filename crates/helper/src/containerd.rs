@@ -50,7 +50,7 @@ const PROCESS_TYPE: &str = "types.containerd.io/opencontainers/runtime-spec/1/Pr
 /// How long an `Exec` may run before it is killed (D14.4).
 const EXEC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Where each container's stdout and stderr go.
-const LOG_DIR: &str = "/var/log/orchester/containers";
+pub const LOG_DIR: &str = "/var/log/orchester/containers";
 /// The namespace `PullImage` pulls into. Images (and their snapshots)
 /// belong to a namespace, so creating a container pulls the image into its
 /// space's namespace too, which reuses the blobs pulled here. No space
@@ -167,7 +167,7 @@ fn platform() -> Platform {
     }
 }
 
-fn architecture() -> &'static str {
+pub(crate) fn architecture() -> &'static str {
     match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
@@ -239,6 +239,13 @@ impl Containerd {
             );
         }
         let image = normalize_image(&spec.image);
+        // The space's namespace may hold what a tag such as `latest` named
+        // some time ago; `PullImage` just brought what it names now.
+        let pulled = self.image_target(PULL_NAMESPACE, &image).await?;
+        let known = self.image_target(&namespace, &image).await?;
+        if known.is_some() && pulled.is_some() && known != pulled {
+            self.pull(&namespace, &image).await?;
+        }
         let config = match self.image_config(&namespace, &image).await? {
             Some(config) => config,
             None => {
@@ -435,7 +442,8 @@ impl Containerd {
             Err(e) => return Err(failed("delete", id, &e)),
         }
         self.remove_snapshot(&namespace, &key).await?;
-        for file in [log_path(id), oci::resolv_conf_path(id)] {
+        let log = log_path(id);
+        for file in [crate::logs::rotated(&log), log, oci::resolv_conf_path(id)] {
             match std::fs::remove_file(&file) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
@@ -684,13 +692,9 @@ impl Containerd {
         }
     }
 
-    /// The config of a pulled image: image record → (index →) manifest →
-    /// config blob. `None` if the image is not in the namespace.
-    async fn image_config(
-        &self,
-        namespace: &str,
-        image: &str,
-    ) -> anyhow::Result<Option<ImageConfiguration>> {
+    /// The digest an image reference stands for in `namespace`, `None` if
+    /// the image is not there.
+    async fn image_target(&self, namespace: &str, image: &str) -> anyhow::Result<Option<String>> {
         let got = ImagesClient::new(self.channel.clone())
             .get(with_namespace!(
                 GetImageRequest { name: image.into() },
@@ -706,7 +710,19 @@ impl Containerd {
             Err(e) => bail!("Could not look up {image}: {}", e.message()),
         };
         let target = record.target.context("image without a target")?;
-        let mut manifest_digest = target.digest;
+        Ok(Some(target.digest))
+    }
+
+    /// The config of a pulled image: image record → (index →) manifest →
+    /// config blob. `None` if the image is not in the namespace.
+    async fn image_config(
+        &self,
+        namespace: &str,
+        image: &str,
+    ) -> anyhow::Result<Option<ImageConfiguration>> {
+        let Some(mut manifest_digest) = self.image_target(namespace, image).await? else {
+            return Ok(None);
+        };
         let blob = self.read_blob(namespace, &manifest_digest).await?;
         let value: serde_json::Value = serde_json::from_slice(&blob)?;
         let blob = if value.get("manifests").is_some() {

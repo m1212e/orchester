@@ -35,12 +35,9 @@ pub(crate) trait NetHost: Send + Sync + std::fmt::Debug + 'static {
         id: &'a HelperContainerId,
     ) -> BoxFuture<'a, anyhow::Result<()>>;
 
-    /// Replaces the isolation rules (D6.5).
-    fn apply_firewall(
-        &self,
-        allowed: Allowed,
-        allowed_v6: AllowedV6,
-    ) -> BoxFuture<'_, anyhow::Result<()>>;
+    /// Replaces the isolation rules (D6.5) and what each local container
+    /// may reach outside the overlay.
+    fn apply_isolation(&self, rules: Rules) -> BoxFuture<'_, anyhow::Result<()>>;
 
     /// Creates or updates `orchwg0` with this node's key, port, addresses
     /// and peers (D6.6).
@@ -86,6 +83,18 @@ pub(crate) type Allowed =
 /// [`Allowed`] for the containers' IPv6 addresses (D6.9).
 pub(crate) type AllowedV6 =
     std::collections::BTreeMap<Ipv6Addr, std::collections::BTreeSet<Ipv6Addr>>;
+
+/// What each local container may reach outside the overlay.
+pub(crate) type EgressRules =
+    std::collections::BTreeMap<Ipv4Addr, helper::protocol::ContainerEgress>;
+
+/// The rules for this node's containers.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Rules {
+    pub(crate) allowed: Allowed,
+    pub(crate) allowed_v6: AllowedV6,
+    pub(crate) egress: EgressRules,
+}
 
 /// [`NetHost`] by way of the helper listening on `socket`.
 #[derive(Debug, Clone)]
@@ -167,15 +176,12 @@ impl NetHost for HelperNet {
         })
     }
 
-    fn apply_firewall(
-        &self,
-        allowed: Allowed,
-        allowed_v6: AllowedV6,
-    ) -> BoxFuture<'_, anyhow::Result<()>> {
+    fn apply_isolation(&self, rules: Rules) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async move {
-            self.ask_done(&HelperRequest::ApplyFirewallDual {
-                allowed,
-                allowed_v6,
+            self.ask_done(&HelperRequest::ApplyIsolation {
+                allowed: rules.allowed,
+                allowed_v6: rules.allowed_v6,
+                egress: rules.egress,
             })
             .await
         })

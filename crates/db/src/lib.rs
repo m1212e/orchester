@@ -3,6 +3,7 @@ use std::fs::{DirBuilder, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::Arc;
 
 mod cluster_id;
 mod node_key;
@@ -17,8 +18,16 @@ pub use registry::RegistryStore;
 pub use root_key::RootKeyStore;
 pub use wg_key::WgKeyStore;
 
+/// Clones share the open database.
+#[derive(Clone)]
 pub struct Db {
-    inner: Database,
+    inner: Arc<Database>,
+}
+
+impl std::fmt::Debug for Db {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Db").finish_non_exhaustive()
+    }
 }
 
 type TableInit = fn(&WriteTransaction) -> Result<(), redb::TableError>;
@@ -63,7 +72,9 @@ impl Db {
         }
         txn.commit()?;
 
-        Ok(Self { inner })
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
     }
 
     /// [`Db::open`], waiting up to `patience` while another process (a

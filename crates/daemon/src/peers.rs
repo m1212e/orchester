@@ -39,6 +39,11 @@ pub(crate) async fn refresh(
         if node_id == own_id {
             continue;
         }
+        members.push(node_id);
+        if report.addrs.is_empty() && relays.is_empty() {
+            // Nothing new: what is known of it may still work.
+            continue;
+        }
         let addr = EndpointAddr::from_parts(
             node_id,
             report
@@ -48,8 +53,12 @@ pub(crate) async fn refresh(
                 .map(TransportAddr::Ip)
                 .chain(relays.iter().cloned()),
         );
-        lookup.set_endpoint_info(addr);
-        members.push(node_id);
+        if report.addrs.is_empty() {
+            // Its report is not readable now: keep the known addresses.
+            lookup.add_endpoint_info(addr);
+        } else {
+            lookup.set_endpoint_info(addr);
+        }
     }
     Ok(members)
 }

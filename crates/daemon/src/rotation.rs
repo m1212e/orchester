@@ -100,6 +100,8 @@ pub struct RootChain {
     pub retired: Vec<Retired>,
     /// The sequence of the last rotation followed; 0 without one.
     pub sequence: u64,
+    /// The rotations followed, oldest first.
+    pub followed: Vec<RootRotation>,
 }
 
 impl RootChain {
@@ -130,28 +132,54 @@ pub fn current_root(
     cluster_id: ClusterId,
     rotations: &[RootRotation],
 ) -> RootChain {
+    current_root_after(original, cluster_id, &[], rotations)
+}
+
+/// [`current_root`] for a node that followed the rotations `followed`
+/// before: it takes these first, and goes on from there. Whoever still
+/// holds a key it was led away from could otherwise sign another rotation
+/// with the same or a lower sequence and take the node back.
+pub fn current_root_after(
+    original: &PublicKey,
+    cluster_id: ClusterId,
+    followed: &[RootRotation],
+    rotations: &[RootRotation],
+) -> RootChain {
+    let mut followed = followed.iter();
     let mut chain = RootChain {
         current: original.clone(),
         retired: Vec::new(),
         sequence: 0,
+        followed: Vec::new(),
     };
     loop {
-        let next = rotations
+        let candidates = match followed.next() {
+            Some(rotation) => std::slice::from_ref(rotation),
+            None => rotations,
+        };
+        let next = candidates
             .iter()
             .filter_map(|rotation| {
                 let claims = rotation.verify(&chain.current, cluster_id).ok()?;
                 let bytes = rotation.to_bytes().ok()?;
-                Some((claims.sequence, bytes, claims.new_key().ok()?, claims))
+                Some((
+                    claims.sequence,
+                    bytes,
+                    claims.new_key().ok()?,
+                    claims,
+                    rotation,
+                ))
             })
             .filter(|(sequence, ..)| *sequence > chain.sequence)
             .min_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        let Some((_, _, new_key, claims)) = next else {
+        let Some((_, _, new_key, claims, rotation)) = next else {
             return chain;
         };
         let keep = claims.keep.iter().copied().map(OpHash).collect();
         let old = std::mem::replace(&mut chain.current, new_key);
         chain.retired.push((old, keep, claims.members));
         chain.sequence = claims.sequence;
+        chain.followed.push(rotation.clone());
     }
 }
 
@@ -249,6 +277,39 @@ pub(crate) mod tests {
 
         assert_eq!(chain.current.key_data(), k2.public_key().key_data());
         assert_eq!(chain.retired.len(), 1);
+    }
+
+    #[test]
+    fn a_followed_rotation_beats_one_that_would_have_won() {
+        let original = root_key();
+        let k2 = root_key();
+        let thief = root_key();
+        let good = rotation(&original, &k2, &claims(2, &k2, vec![], vec![]));
+        // The holder of the retired key signs another one that comes first.
+        let bad = rotation(&original, &thief, &claims(1, &thief, vec![], vec![]));
+        let stored = [bad, good.clone()];
+        let fresh = current_root(original.public_key(), cluster(), &stored);
+        assert_eq!(fresh.current.key_data(), thief.public_key().key_data());
+
+        let chain = current_root_after(
+            original.public_key(),
+            cluster(),
+            std::slice::from_ref(&good),
+            &stored,
+        );
+
+        assert_eq!(chain.current.key_data(), k2.public_key().key_data());
+        assert_eq!(chain.followed, *std::slice::from_ref(&good));
+        // It goes on from there.
+        let k3 = root_key();
+        let next = rotation(&k2, &k3, &claims(3, &k3, vec![], vec![]));
+        let chain = current_root_after(
+            original.public_key(),
+            cluster(),
+            std::slice::from_ref(&good),
+            &[stored[0].clone(), next.clone()],
+        );
+        assert_eq!(chain.followed, [good, next]);
     }
 
     #[test]

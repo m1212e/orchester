@@ -145,23 +145,12 @@ pub async fn configure(config: DeviceConfig) -> anyhow::Result<()> {
     .map_err(|e| {
         anyhow::anyhow!("Could not create {WG} (is the wireguard kernel module there?): {e}")
     })?;
-    crate::net::ip(&["-4", "addr", "flush", "dev", WG]).await?;
-    crate::net::ip(&["addr", "add", &format!("{}/32", config.address), "dev", WG]).await?;
+    crate::net::set_address(WG, IpAddr::V4(config.address).into()).await?;
     if let Some(address_v6) = config.address_v6
         && crate::net::ipv6_available()
     {
         crate::net::enable_ipv6_on(WG)?;
-        crate::net::ip(&["-6", "addr", "flush", "dev", WG, "scope", "global"]).await?;
-        crate::net::ip(&[
-            "-6",
-            "addr",
-            "add",
-            &format!("{address_v6}/128"),
-            "dev",
-            WG,
-            "nodad",
-        ])
-        .await?;
+        crate::net::set_address(WG, IpAddr::V6(address_v6).into()).await?;
     }
     crate::net::ip(&["link", "set", WG, "up"]).await?;
     // Packets of a peer arrive here while the reply may go over orch0

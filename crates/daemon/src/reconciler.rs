@@ -3,10 +3,16 @@
 //! stops containers until they match.
 
 use iroh::PublicKey;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use types::{ContainerId, ContainerPath, ContainerSpec, ContainerStatus, RunSpec};
+use tokio::sync::{Notify, Semaphore};
+use tokio::task::JoinSet;
+use types::{
+    ContainerId, ContainerPath, ContainerRuntime, ContainerSpec, ContainerStatus, Egress, RunSpec,
+    RuntimeError,
+};
 
 use crate::health::Usage;
 use crate::node::Node;
@@ -19,6 +25,23 @@ const REPORT_EVERY: Duration = Duration::from_secs(30);
 /// How long the node waits before it tries again to start a replica that
 /// failed to start.
 const RETRY_AFTER: Duration = Duration::from_secs(10);
+/// How often the node looks for replicas that exited.
+const CHECK_EVERY: Duration = Duration::from_secs(5);
+/// The longest the node waits before it starts a replica that keeps
+/// exiting again.
+const MAX_BACKOFF: Duration = Duration::from_secs(300);
+/// A replica that ran this long starts over with no wait when it exits.
+const SETTLED_AFTER: Duration = Duration::from_secs(600);
+/// How long after its start the node waits at most before it starts what it
+/// ran before (see [`Recalled`]).
+const RECALL_AFTER: Duration = Duration::from_secs(30);
+/// How long the node has to see a majority of the members until then: by
+/// that time their placements arrived.
+const RECALL_SETTLES: Duration = Duration::from_secs(5);
+/// How long an image pull may take.
+const PULL_WITHIN: Duration = Duration::from_secs(1800);
+/// How many images the node pulls at once.
+const PULLS_AT_ONCE: usize = 4;
 
 /// The label holding the fencing token a container runs under.
 pub(crate) const FENCING_LABEL: &str = "orchester.fencing";
@@ -168,12 +191,6 @@ fn helper_id(container: &ContainerPath, replica: u32) -> helper::protocol::Helpe
     }
 }
 
-/// The host's network and this node's address in it, while it has one.
-type Network = (
-    std::sync::Arc<dyn crate::net::host::NetHost>,
-    /* the node's address, the containers' gateway */ Ipv4Addr,
-);
-
 type Key = (ContainerPath, u32);
 
 /// The overlay addresses of the replicas this node runs (D6.4): each gets
@@ -221,17 +238,135 @@ impl AddressBook {
     }
 }
 
+/// How long to wait before a replica that exited `before` times in a row
+/// starts again.
+fn backoff(before: u32) -> Duration {
+    match before {
+        0 => Duration::ZERO,
+        n => Duration::from_secs(2u64.saturating_pow(n)).min(MAX_BACKOFF),
+    }
+}
+
+/// A replica's side of the container network (D6.2).
+#[derive(Clone)]
+struct Attachment {
+    host: Arc<dyn crate::net::host::NetHost>,
+    firewall: Arc<crate::net::firewall::Firewall>,
+    /// The node's address, the containers' gateway.
+    gateway: Ipv4Addr,
+    address: Ipv4Addr,
+    v6_prefix: std::net::Ipv6Addr,
+}
+
+impl Attachment {
+    /// Makes the replica's network namespace, or makes it again.
+    async fn connect(&self, key: &Key) -> Result<(), RuntimeError> {
+        let v6 = |v4| crate::net::v6::mirror(self.v6_prefix, v4);
+        self.host
+            .container_network(
+                &helper_id(&key.0, key.1),
+                self.address,
+                self.gateway,
+                v6(self.address),
+                v6(self.gateway),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| RuntimeError::Other(format!("{e:#}")))
+    }
+
+    /// Puts the firewall rules for the replica in place.
+    async fn guard(&self, key: &Key, egress: Egress) -> Result<(), RuntimeError> {
+        let local = crate::net::firewall::Local {
+            space: key.0.space.clone(),
+            egress,
+        };
+        self.firewall
+            .admit(self.address, local)
+            .await
+            .map_err(|e| RuntimeError::Other(format!("could not apply the firewall rules: {e:#}")))
+    }
+}
+
+/// A replica being started, in a task of its own: a slow image pull must
+/// not hold up the others.
+struct Starting {
+    task: tokio::task::Id,
+    /// What it will run as.
+    replica: RunningReplica,
+    /// Ends it while it still pulls the image.
+    cancel: Arc<Notify>,
+}
+
+/// How a task that starts a replica ended.
+struct Started {
+    key: Key,
+    /// Whether what ran before it is gone.
+    replaced: bool,
+    result: Result<(), StartError>,
+}
+
+enum StartError {
+    /// The replica is not wanted (like this) any more.
+    Cancelled,
+    Failed(String),
+}
+
+impl From<RuntimeError> for StartError {
+    fn from(e: RuntimeError) -> Self {
+        Self::Failed(e.to_string())
+    }
+}
+
+/// What the node remembers about a replica that exited.
+#[derive(Debug, Clone)]
+struct Exits {
+    /// How often it exited without settling in between.
+    count: u32,
+    /// When it last started.
+    started: Instant,
+    /// While it is down: when to start it again.
+    again: Option<Instant>,
+}
+
+/// The placements this node knew when it started. While it was down the
+/// others may have moved them, and started them elsewhere: it starts none
+/// of them before it could learn that. New placements do not wait.
+struct Recalled {
+    placements: BTreeSet<(Key, u64)>,
+    since: Instant,
+    /// Since when it sees a majority of the members.
+    majority_since: Option<Instant>,
+}
+
+/// Whether the node may start what it ran before: at once when it is the
+/// only member, else once it saw a majority for a while. A node that sees
+/// none waits only so long: its containers matter more than a second copy.
+fn may_recall(alone: bool, saw_majority_for: Option<Duration>, waited: Duration) -> bool {
+    alone || saw_majority_for.is_some_and(|seen| seen >= RECALL_SETTLES) || waited >= RECALL_AFTER
+}
+
 /// What the reconciling task keeps between rounds.
 struct Reconciler {
+    /// `None` before the first round.
+    recalled: Option<Recalled>,
     node: Node,
     own_id: PublicKey,
     running: BTreeMap<Key, RunningReplica>,
-    /// Replicas that failed to start, why, when to try again, and the
-    /// fencing token they were placed under.
-    failed: BTreeMap<Key, (String, Instant, u64)>,
+    /// Replicas being started, or started again.
+    starting: BTreeMap<Key, Starting>,
+    tasks: JoinSet<Started>,
+    pulls: Arc<Semaphore>,
+    /// Replicas that failed to start, why, when to try again, and as what
+    /// they were to run: a corrected deployment does not wait.
+    failed: BTreeMap<Key, (String, Instant, RunningReplica)>,
+    exits: BTreeMap<Key, Exits>,
+    last_check: Option<Instant>,
     last_report: Option<Instant>,
     /// The running replicas' overlay addresses (D6.4).
     addresses: AddressBook,
+    /// Whether the firewall knows what ran before the daemon started.
+    guarded: bool,
 }
 
 /// Runs what is placed on this node: rebuilds what runs from the runtime's
@@ -246,30 +381,191 @@ pub(crate) async fn run(node: Node) {
         }
     };
     let mut reconciler = Reconciler {
+        recalled: None,
         node,
         own_id,
         running: BTreeMap::new(),
+        starting: BTreeMap::new(),
+        tasks: JoinSet::new(),
+        pulls: Arc::new(Semaphore::new(PULLS_AT_ONCE)),
         failed: BTreeMap::new(),
+        exits: BTreeMap::new(),
+        last_check: None,
         last_report: None,
         addresses: AddressBook::default(),
+        guarded: false,
     };
     reconciler.rebuild().await;
     let mut every = tokio::time::interval(RECONCILE_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        every.tick().await;
-        match reconciler.round().await {
-            Ok(changed) => {
-                let due = reconciler
-                    .last_report
-                    .is_none_or(|last| last.elapsed() >= REPORT_EVERY);
-                if changed || due {
-                    reconciler.report().await;
+        tokio::select! {
+            _ = every.tick() => match reconciler.round().await {
+                Ok(changed) => {
+                    let due = reconciler
+                        .last_report
+                        .is_none_or(|last| last.elapsed() >= REPORT_EVERY);
+                    if changed || due {
+                        reconciler.report().await;
+                    }
                 }
+                Err(e) => tracing::warn!(error = %e, "could not reconcile the containers"),
+            },
+            Some(ended) = reconciler.tasks.join_next_with_id() => {
+                match ended {
+                    Ok((_, started)) => reconciler.finish(started).await,
+                    Err(e) => {
+                        tracing::error!(error = %e, "a task that starts a replica failed");
+                        let id = e.id();
+                        reconciler.starting.retain(|_, starting| starting.task != id);
+                    }
+                }
+                reconciler.report().await;
             }
-            Err(e) => tracing::warn!(error = %e, "could not reconcile the containers"),
         }
     }
+}
+
+/// Stops and deletes every container orchester runs on this machine: it
+/// was removed from the cluster, so nothing is placed on it any more.
+pub(crate) async fn stop_everything(
+    runtime: &dyn ContainerRuntime,
+    net_host: Option<&dyn crate::net::host::NetHost>,
+) {
+    let listed = match runtime.list_containers().await {
+        Ok(listed) => listed,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not list the containers to stop them");
+            return;
+        }
+    };
+    let stops = listed.into_iter().map(|container| async move {
+        let _ = runtime.stop_container(&container.id).await;
+        if let Err(e) = runtime.delete_container(&container.id).await {
+            tracing::warn!(id = %container.id.0, error = %e, "could not delete a container");
+        }
+        if let (Some(host), Some((space, name, replica))) = (net_host, container.id.parts()) {
+            let id = helper_id(&ContainerPath::new(space, name), replica);
+            let _ = host.delete_container_network(&id).await;
+        }
+    });
+    n0_future::join_all(stops).await;
+}
+
+/// Brings `desired` up: pulls its image, stops what it replaces
+/// (`replaces`), and creates and starts it. What it replaces keeps running
+/// until the image is here.
+async fn bring_up(
+    node: Node,
+    desired: DesiredReplica,
+    env: BTreeMap<String, zeroize::Zeroizing<String>>,
+    network: Option<Attachment>,
+    replaces: bool,
+    pulls: Arc<Semaphore>,
+    cancel: Arc<Notify>,
+) -> Started {
+    let key = (desired.container.clone(), desired.replica);
+    let id = container_id(&desired.container, desired.replica);
+    let mut replaced = false;
+    let result = async {
+        {
+            let _pulling = node.own_work.begin();
+            let pull = async {
+                let _turn = pulls
+                    .acquire()
+                    .await
+                    .expect("the semaphore is never closed");
+                tokio::time::timeout(PULL_WITHIN, node.runtime.pull_image(&desired.spec.image))
+                    .await
+                    .map_err(|_| {
+                        RuntimeError::Other(format!(
+                            "pulling {} took longer than {} min",
+                            desired.spec.image,
+                            PULL_WITHIN.as_secs() / 60
+                        ))
+                    })?
+            };
+            tokio::select! {
+                pulled = pull => pulled?,
+                () = cancel.notified() => return Err(StartError::Cancelled),
+            }
+        }
+        if replaces {
+            stop_and_delete(&node, &id).await?;
+            replaced = true;
+        }
+        let mut spec = run_spec(&desired);
+        // The values of secrets go only into the environment the runtime
+        // gets.
+        spec.env = env
+            .iter()
+            .map(|(name, value)| (name.clone(), value.as_str().to_owned()))
+            .collect();
+        if let Some(network) = &network {
+            network.connect(&key).await?;
+            spec.network = true;
+            // The node's resolver answers on its address (D11.2).
+            spec.resolv_conf = Some(crate::dns::zone::resolv_conf(
+                network.gateway,
+                &desired.container.space,
+            ));
+            spec.labels
+                .insert(ADDRESS_LABEL.to_owned(), network.address.to_string());
+        }
+        let made = async {
+            node.runtime.create_container(&id, &spec).await?;
+            // Never a moment without its rules (D6.5).
+            if let Some(network) = &network {
+                network.guard(&key, desired.spec.egress.clone()).await?;
+            }
+            node.runtime.start_container(&id).await
+        }
+        .await;
+        if made.is_err() {
+            // What was made of it goes, so the next try starts afresh.
+            let _ = node.runtime.delete_container(&id).await;
+            replaced = true;
+        }
+        Ok(made?)
+    }
+    .await;
+    Started {
+        key,
+        replaced,
+        result,
+    }
+}
+
+/// Starts a replica that exited again, as it is: with what it wrote and
+/// its log, and without asking the registry for its image.
+async fn bring_back(node: Node, key: Key, network: Option<Attachment>) -> Started {
+    let id = container_id(&key.0, key.1);
+    let result = async {
+        // The namespace does not survive a reboot.
+        if let Some(network) = &network {
+            network.connect(&key).await?;
+        }
+        node.runtime.start_container(&id).await
+    }
+    .await;
+    let failed = result.is_err();
+    if failed {
+        // Made anew on the next try.
+        let _ = node.runtime.delete_container(&id).await;
+    }
+    Started {
+        key,
+        replaced: failed,
+        result: result.map_err(StartError::from),
+    }
+}
+
+async fn stop_and_delete(node: &Node, id: &ContainerId) -> Result<(), RuntimeError> {
+    tracing::info!(id = %id.0, "stopping a replica");
+    if let Err(e) = node.runtime.stop_container(id).await {
+        tracing::debug!(id = %id.0, error = %e, "could not stop a replica; deleting it");
+    }
+    node.runtime.delete_container(id).await
 }
 
 impl Reconciler {
@@ -300,8 +596,7 @@ impl Reconciler {
                 }
                 None => {
                     tracing::info!(id = %container.id.0, "removing a container without orchester's labels");
-                    let _ = self.node.runtime.stop_container(&container.id).await;
-                    if let Err(e) = self.node.runtime.delete_container(&container.id).await {
+                    if let Err(e) = stop_and_delete(&self.node, &container.id).await {
                         tracing::warn!(id = %container.id.0, error = %e, "could not delete a container");
                     }
                 }
@@ -343,24 +638,37 @@ impl Reconciler {
             .collect())
     }
 
-    /// The host's network, once `orch0` is up (D6.2).
-    fn network(&self) -> Option<Network> {
-        let host = self.node.net_host.clone()?;
-        let gateway = (*self.node.tun.borrow())?;
-        Some((host, gateway))
+    /// The node's overlay address, once `orch0` is up (D6.2).
+    fn gateway(&self) -> Option<Ipv4Addr> {
+        self.node.net_host.as_ref()?;
+        *self.node.tun.borrow()
+    }
+
+    /// The replica's side of the network at `address`, while there is one.
+    fn attachment(&self, address: Ipv4Addr) -> Option<Attachment> {
+        Some(Attachment {
+            host: self.node.net_host.clone()?,
+            firewall: self.node.firewall.clone()?,
+            gateway: self.gateway()?,
+            address,
+            v6_prefix: self.node.v6_prefix,
+        })
     }
 
     /// One round; returns whether anything changed.
     async fn round(&mut self) -> anyhow::Result<bool> {
         let desired = self.desired().await?;
-        let network = self.network();
-        let mut changed = false;
+        self.begin_guarding(&desired);
+        self.check_recalled(&desired).await?;
+        let mut changed = self.check_exits().await;
+
         // Replicas started before the network was up, or in a subnet this
         // node lost (D6.1), start again with an address in its subnet.
-        if let Some((_, gateway)) = &network {
+        if let Some(gateway) = self.gateway() {
             let misfits: Vec<Key> = self
                 .running
                 .keys()
+                .filter(|key| !self.starting.contains_key(key))
                 .filter(|key| {
                     self.addresses
                         .get(key)
@@ -368,134 +676,341 @@ impl Reconciler {
                 })
                 .cloned()
                 .collect();
-            for (container, replica) in misfits {
+            for (container, replica) in &misfits {
                 tracing::info!(%container, replica, "restarting a replica to give it an overlay address");
-                self.stop(&container, replica).await;
-                changed = true;
+            }
+            changed |= !misfits.is_empty();
+            self.stop(misfits).await;
+        }
+
+        // What is being started but is not wanted any more, or not so.
+        for (key, starting) in &self.starting {
+            let wanted = desired
+                .iter()
+                .find(|d| d.container == key.0 && d.replica == key.1)
+                .is_some_and(|d| running_as(d) == starting.replica);
+            if !wanted {
+                starting.cancel.notify_one();
             }
         }
+
         let running: Vec<RunningReplica> = self.running.values().cloned().collect();
-        let now = Instant::now();
+        let mut stops = Vec::new();
+        let mut starts = Vec::new();
         for action in actions(&desired, &running) {
             match action {
-                Action::Stop(container, replica) => {
-                    self.stop(&container, replica).await;
-                    changed = true;
-                }
-                Action::Start(desired) | Action::Restart(desired) => {
-                    let key = (desired.container.clone(), desired.replica);
-                    if self
-                        .failed
-                        .get(&key)
-                        .is_some_and(|(_, retry, _)| *retry > now)
-                    {
-                        continue;
-                    }
-                    if self.running.contains_key(&key) {
-                        self.stop(&desired.container, desired.replica).await;
-                    }
-                    self.start(&desired, network.as_ref()).await;
-                    changed = true;
-                }
+                Action::Stop(container, replica) => stops.push((container, replica)),
+                Action::Start(desired) | Action::Restart(desired) => starts.push(desired),
             }
         }
-        // Forget failures of replicas no longer placed here.
+        // A replica is left alone until the task that starts it ends.
+        stops.retain(|key| !self.starting.contains_key(key));
+        changed |= !stops.is_empty();
+        self.stop(stops).await;
+        let now = Instant::now();
+        for desired in &starts {
+            let key = (desired.container.clone(), desired.replica);
+            let waits = self.is_recalled(&key, desired.fencing)
+                || self.starting.contains_key(&key)
+                || self
+                    .failed
+                    .get(&key)
+                    .is_some_and(|(_, retry, tried)| *retry > now && *tried == running_as(desired));
+            if !waits {
+                changed |= self.start(desired);
+            }
+        }
+        self.start_exited_again(now);
+
+        // Forget what is not placed here any more.
         let before = self.failed.len();
-        self.failed.retain(|(container, replica), _| {
+        let placed = |(container, replica): &Key| {
             desired
                 .iter()
                 .any(|d| d.container == *container && d.replica == *replica)
-        });
+        };
+        self.failed.retain(|key, _| placed(key));
+        self.exits
+            .retain(|key, _| placed(key) && self.running.contains_key(key));
         changed |= self.failed.len() != before;
         self.count_usage(&desired);
         Ok(changed)
     }
 
-    async fn start(&mut self, desired: &DesiredReplica, network: Option<&Network>) {
+    /// Remembers in the first round what is placed here, and forgets it
+    /// once [`may_recall`] allows it.
+    async fn check_recalled(&mut self, desired: &[DesiredReplica]) -> anyhow::Result<()> {
+        let recalled = self.recalled.get_or_insert_with(|| Recalled {
+            placements: desired
+                .iter()
+                .map(|d| ((d.container.clone(), d.replica), d.fencing))
+                .chain(
+                    self.running
+                        .iter()
+                        .map(|(key, running)| (key.clone(), running.fencing)),
+                )
+                .collect(),
+            since: Instant::now(),
+            majority_since: None,
+        });
+        if recalled.placements.is_empty() {
+            return Ok(());
+        }
+        if !self.node.sees_majority().await? {
+            recalled.majority_since = None;
+        } else if recalled.majority_since.is_none() {
+            recalled.majority_since = Some(Instant::now());
+        }
+        let members = crate::health::member_ids(&self.node.registry).await?;
+        if may_recall(
+            members.iter().all(|member| *member == self.own_id),
+            recalled.majority_since.map(|since| since.elapsed()),
+            recalled.since.elapsed(),
+        ) {
+            recalled.placements.clear();
+        }
+        Ok(())
+    }
+
+    /// Whether the replica was placed here under `fencing` when the node
+    /// started, and the node cannot tell yet whether it still is.
+    fn is_recalled(&self, key: &Key, fencing: u64) -> bool {
+        self.recalled.as_ref().is_some_and(|recalled| {
+            recalled
+                .placements
+                .iter()
+                .any(|(known, under)| known == key && *under == fencing)
+        })
+    }
+
+    /// Tells the firewall what ran before the daemon started, once. A
+    /// container whose deployment changed meanwhile is restarted soon;
+    /// until then it reaches the overlay only.
+    fn begin_guarding(&mut self, desired: &[DesiredReplica]) {
+        if std::mem::replace(&mut self.guarded, true) {
+            return;
+        }
+        let Some(firewall) = &self.node.firewall else {
+            return;
+        };
+        let local = self
+            .running
+            .iter()
+            .filter_map(|(key, running)| {
+                let egress = desired
+                    .iter()
+                    .find(|d| d.container == key.0 && d.replica == key.1)
+                    .filter(|d| spec_hash(&d.spec) == running.spec_hash)
+                    .map_or(Egress::Overlay, |d| d.spec.egress.clone());
+                let space = key.0.space.clone();
+                Some((
+                    self.addresses.get(key)?,
+                    crate::net::firewall::Local { space, egress },
+                ))
+            })
+            .collect();
+        firewall.begin(local);
+    }
+
+    /// Looks every 5 s which replicas exited and plans when they start
+    /// again; returns whether one did.
+    async fn check_exits(&mut self) -> bool {
+        if self.running.is_empty()
+            || self
+                .last_check
+                .is_some_and(|last| last.elapsed() < CHECK_EVERY)
+        {
+            return false;
+        }
+        self.last_check = Some(Instant::now());
+        let listed = match self.node.runtime.list_containers().await {
+            Ok(listed) => listed,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not list the containers");
+                return false;
+            }
+        };
+        let statuses: BTreeMap<String, ContainerStatus> =
+            listed.into_iter().map(|c| (c.id.0, c.status)).collect();
+        let mut changed = false;
+        let mut lost = Vec::new();
+        for key in self.running.keys() {
+            if self.starting.contains_key(key) {
+                continue;
+            }
+            let id = container_id(&key.0, key.1);
+            match statuses.get(&id.0) {
+                Some(ContainerStatus::Running | ContainerStatus::Unknown) => {}
+                Some(status) => {
+                    let now = Instant::now();
+                    let exits = self.exits.entry(key.clone()).or_insert(Exits {
+                        count: 0,
+                        started: now,
+                        again: None,
+                    });
+                    if exits.again.is_some() {
+                        continue;
+                    }
+                    if exits.started.elapsed() >= SETTLED_AFTER {
+                        exits.count = 0;
+                    }
+                    let wait = backoff(exits.count);
+                    tracing::warn!(id = %id.0, ?status, again_in_secs = wait.as_secs(), "a replica exited");
+                    exits.count = exits.count.saturating_add(1);
+                    exits.again = Some(now + wait);
+                    changed = true;
+                }
+                None => {
+                    tracing::warn!(id = %id.0, "a replica is gone from the runtime");
+                    lost.push(key.clone());
+                }
+            }
+        }
+        for key in lost {
+            self.running.remove(&key);
+            self.release_network(&key).await;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Starts the exited replicas whose wait is over.
+    fn start_exited_again(&mut self, now: Instant) {
+        let due: Vec<Key> = self
+            .exits
+            .iter()
+            .filter(|(key, exits)| {
+                exits.again.is_some_and(|again| again <= now)
+                    && self
+                        .running
+                        .get(*key)
+                        .is_some_and(|running| !self.is_recalled(key, running.fencing))
+                    && !self.starting.contains_key(*key)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in due {
+            let network = match self.addresses.get(&key) {
+                Some(address) => match self.attachment(address) {
+                    Some(network) => Some(network),
+                    // It needs the network, which is not up yet.
+                    None => continue,
+                },
+                None => None,
+            };
+            tracing::info!(container = %key.0, replica = key.1, "starting an exited replica again");
+            let replica = self.running[&key].clone();
+            let work = bring_back(self.node.clone(), key.clone(), network);
+            let task = self.tasks.spawn(work).id();
+            self.starting.insert(
+                key,
+                Starting {
+                    task,
+                    replica,
+                    cancel: Arc::default(),
+                },
+            );
+        }
+    }
+
+    /// Starts `desired` in a task of its own, in place of what runs under
+    /// its key; returns whether that changed what the node reports.
+    fn start(&mut self, desired: &DesiredReplica) -> bool {
         let key = (desired.container.clone(), desired.replica);
         let id = container_id(&desired.container, desired.replica);
-        let mut spec = run_spec(desired);
-        // Secret placeholders resolve against the replica's space (D13.1);
-        // the values go only into the environment the runtime gets.
-        match self.environment(desired) {
-            Ok(env) => {
-                spec.env = env
-                    .iter()
-                    .map(|(name, value)| (name.clone(), value.as_str().to_owned()))
-                    .collect();
-            }
-            Err(message) => {
-                tracing::warn!(id = %id.0, error = %message, "could not start a replica");
-                self.failed.insert(
-                    key,
-                    (message, Instant::now() + RETRY_AFTER, desired.fencing),
-                );
-                return;
-            }
-        }
-        tracing::info!(id = %id.0, fencing = desired.fencing, "starting a replica");
-        let runtime = &self.node.runtime;
-        let v6_prefix = self.node.v6_prefix;
-        let addresses = &mut self.addresses;
-        let own_work = self.node.own_work.clone();
-        let started = async {
-            let _pulling = own_work.begin();
-            runtime.pull_image(&spec.image).await?;
-            if let Some((host, gateway)) = network {
+        // Secret placeholders resolve against the replica's space (D13.1).
+        let env = match self.environment(desired) {
+            Ok(env) => env,
+            Err(message) => return self.failed_to_start(key, message, running_as(desired)),
+        };
+        let network = match self.gateway() {
+            Some(gateway) => {
                 let subnet = gateway.octets();
-                let address = addresses
+                match self
+                    .addresses
                     .assign(&key, [subnet[0], subnet[1], subnet[2]])
-                    .ok_or_else(|| {
-                        types::RuntimeError::Other(
-                            "every address of this node's subnet is taken".to_owned(),
-                        )
-                    })?;
-                let v6 = |v4| crate::net::v6::mirror(v6_prefix, v4);
-                host.container_network(
-                    &helper_id(&key.0, key.1),
-                    address,
-                    *gateway,
-                    v6(address),
-                    v6(*gateway),
-                )
-                .await
-                .map_err(|e| types::RuntimeError::Other(format!("{e:#}")))?;
-                spec.network = true;
-                // The node's resolver answers on its address (D11.2).
-                spec.resolv_conf = Some(crate::dns::zone::resolv_conf(
-                    *gateway,
-                    &desired.container.space,
-                ));
-                spec.labels
-                    .insert(ADDRESS_LABEL.to_owned(), address.to_string());
+                {
+                    Some(address) => self.attachment(address),
+                    None => {
+                        let message = "every address of this node's subnet is taken".to_owned();
+                        return self.failed_to_start(key, message, running_as(desired));
+                    }
+                }
             }
-            runtime.create_container(&id, &spec).await?;
-            runtime.start_container(&id).await
-        }
-        .await;
-        match started {
+            None => None,
+        };
+        tracing::info!(id = %id.0, fencing = desired.fencing, "starting a replica");
+        let cancel = Arc::new(Notify::new());
+        let work = bring_up(
+            self.node.clone(),
+            desired.clone(),
+            env,
+            network,
+            self.running.contains_key(&key),
+            self.pulls.clone(),
+            cancel.clone(),
+        );
+        let task = self.tasks.spawn(work).id();
+        self.starting.insert(
+            key,
+            Starting {
+                task,
+                replica: running_as(desired),
+                cancel,
+            },
+        );
+        false
+    }
+
+    fn failed_to_start(&mut self, key: Key, message: String, tried: RunningReplica) -> bool {
+        tracing::warn!(container = %key.0, replica = key.1, error = %message, "could not start a replica");
+        self.failed
+            .insert(key, (message, Instant::now() + RETRY_AFTER, tried));
+        true
+    }
+
+    /// Records how starting a replica ended.
+    async fn finish(&mut self, started: Started) {
+        let Started {
+            key,
+            replaced,
+            result,
+        } = started;
+        let Some(starting) = self.starting.remove(&key) else {
+            return;
+        };
+        match result {
             Ok(()) => {
                 self.failed.remove(&key);
-                self.running.insert(
-                    key,
-                    RunningReplica {
-                        container: desired.container.clone(),
-                        replica: desired.replica,
-                        fencing: desired.fencing,
-                        spec_hash: spec_hash(&desired.spec),
-                        restarts: desired.restarts,
-                    },
-                );
+                let now = Instant::now();
+                match self.exits.get_mut(&key) {
+                    // Started again as it was: the count goes on.
+                    Some(exits) if self.running.get(&key) == Some(&starting.replica) => {
+                        exits.started = now;
+                        exits.again = None;
+                    }
+                    _ => {
+                        let fresh = Exits {
+                            count: 0,
+                            started: now,
+                            again: None,
+                        };
+                        self.exits.insert(key.clone(), fresh);
+                    }
+                }
+                self.running.insert(key, starting.replica);
             }
-            Err(e) => {
-                tracing::warn!(id = %id.0, error = %e, "could not start a replica");
-                // What was made of it goes, so the next try starts afresh.
-                let _ = runtime.delete_container(&id).await;
-                self.release_network(&key).await;
-                self.failed.insert(
-                    key,
-                    (e.to_string(), Instant::now() + RETRY_AFTER, desired.fencing),
-                );
+            Err(error) => {
+                if replaced {
+                    self.running.remove(&key);
+                    self.exits.remove(&key);
+                }
+                if !self.running.contains_key(&key) {
+                    self.release_network(&key).await;
+                }
+                if let StartError::Failed(message) = error {
+                    self.failed_to_start(key, message, starting.replica);
+                }
             }
         }
     }
@@ -523,27 +1038,33 @@ impl Reconciler {
         })
     }
 
-    async fn stop(&mut self, container: &ContainerPath, replica: u32) {
-        let id = container_id(container, replica);
-        tracing::info!(id = %id.0, "stopping a replica");
-        if let Err(e) = self.node.runtime.stop_container(&id).await {
-            tracing::debug!(id = %id.0, error = %e, "could not stop a replica; deleting it");
-        }
-        match self.node.runtime.delete_container(&id).await {
-            Ok(()) => {
-                let key = (container.clone(), replica);
-                self.running.remove(&key);
-                self.release_network(&key).await;
+    /// Stops and deletes replicas, all at once: each may take a while.
+    async fn stop(&mut self, keys: Vec<Key>) {
+        let node = &self.node;
+        let stops = keys.into_iter().map(|key| async move {
+            let id = container_id(&key.0, key.1);
+            let stopped = stop_and_delete(node, &id).await;
+            (key, stopped)
+        });
+        for (key, stopped) in n0_future::join_all(stops).await {
+            match stopped {
+                Ok(()) => {
+                    self.running.remove(&key);
+                    self.exits.remove(&key);
+                    self.release_network(&key).await;
+                }
+                Err(e) => {
+                    tracing::warn!(container = %key.0, replica = key.1, error = %e, "could not delete a replica");
+                }
             }
-            Err(e) => tracing::warn!(id = %id.0, error = %e, "could not delete a replica"),
         }
     }
 
     /// Removes a replica's network and frees its address (D6.4).
     async fn release_network(&mut self, key: &Key) {
-        if self.addresses.get(key).is_none() {
+        let Some(address) = self.addresses.get(key) else {
             return;
-        }
+        };
         if let Some(host) = &self.node.net_host
             && let Err(e) = host
                 .delete_container_network(&helper_id(&key.0, key.1))
@@ -551,14 +1072,19 @@ impl Reconciler {
         {
             tracing::warn!(container = %key.0, replica = key.1, error = %e, "could not remove a replica's network");
         }
+        if let Some(firewall) = &self.node.firewall {
+            firewall.forget(address);
+        }
         self.addresses.release(key);
     }
 
-    /// What the running replicas take, for the heartbeats (D9.1).
+    /// What the replicas take that run or are about to, for the heartbeats
+    /// (D9.1).
     fn count_usage(&self, desired: &[DesiredReplica]) {
-        let cpu_millicores = self
-            .running
-            .keys()
+        let taking: std::collections::BTreeSet<&Key> =
+            self.running.keys().chain(self.starting.keys()).collect();
+        let cpu_millicores = taking
+            .iter()
             .filter_map(|(container, replica)| {
                 desired
                     .iter()
@@ -568,8 +1094,18 @@ impl Reconciler {
             .fold(0u32, u32::saturating_add);
         *self.node.usage.lock().expect("usage lock is not poisoned") = Usage {
             cpu_millicores,
-            containers: self.running.len() as u32,
+            containers: taking.len() as u32,
         };
+    }
+
+    /// Why a replica in the runtime is not as it should be, if so.
+    fn trouble(&self, key: &Key) -> Option<String> {
+        if let Some((message, _, _)) = self.failed.get(key) {
+            return Some(format!("could not update it: {message}"));
+        }
+        let again = self.exits.get(key)?.again?;
+        let wait = again.saturating_duration_since(Instant::now()).as_secs();
+        Some(format!("exited; starting it again in {wait} s"))
     }
 
     /// Writes `status/<id>`: the running replicas with their runtime
@@ -579,7 +1115,7 @@ impl Reconciler {
         for ((container, replica), running) in &self.running {
             let id = container_id(container, *replica);
             let (status, message) = match self.node.runtime.container_status(&id).await {
-                Ok(status) => (status, None),
+                Ok(status) => (status, self.trouble(&(container.clone(), *replica))),
                 Err(e) => (ContainerStatus::Unknown, Some(e.to_string())),
             };
             containers.push(ContainerReport {
@@ -591,14 +1127,14 @@ impl Reconciler {
                 address: self.addresses.get(&(container.clone(), *replica)),
             });
         }
-        for ((container, replica), (message, _, fencing)) in &self.failed {
+        for ((container, replica), (message, _, tried)) in &self.failed {
             if self.running.contains_key(&(container.clone(), *replica)) {
                 continue;
             }
             containers.push(ContainerReport {
                 container: container.clone(),
                 replica: *replica,
-                fencing: *fencing,
+                fencing: tried.fencing,
                 status: ContainerStatus::Failed,
                 message: Some(message.clone()),
                 address: None,
@@ -627,6 +1163,17 @@ impl Reconciler {
     }
 }
 
+/// `desired` as a running replica.
+fn running_as(desired: &DesiredReplica) -> RunningReplica {
+    RunningReplica {
+        container: desired.container.clone(),
+        replica: desired.replica,
+        fencing: desired.fencing,
+        spec_hash: spec_hash(&desired.spec),
+        restarts: desired.restarts,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,7 +1195,18 @@ mod tests {
             backend: None,
             command: None,
             power: None,
+            egress: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_returning_node_waits_for_the_others_before_it_starts_what_it_ran() {
+        let secs = Duration::from_secs;
+        assert!(may_recall(true, None, secs(0)));
+        assert!(!may_recall(false, None, secs(29)));
+        assert!(!may_recall(false, Some(secs(1)), secs(6)));
+        assert!(may_recall(false, Some(secs(5)), secs(7)));
+        assert!(may_recall(false, None, secs(30)));
     }
 
     fn desired(name: &str, replica: u32, fencing: u64) -> DesiredReplica {
@@ -767,6 +1325,15 @@ mod tests {
             assert!(full.assign(&key("web", replica), subnet).is_some());
         }
         assert_eq!(full.assign(&key("web", 253), subnet), None, ".2–.254 only");
+    }
+
+    #[test]
+    fn a_replica_that_keeps_exiting_waits_longer_each_time() {
+        let waits: Vec<u64> = (0..12).map(|n| backoff(n).as_secs()).collect();
+        assert_eq!(waits[..5], [0, 2, 4, 8, 16]);
+        assert!(waits.is_sorted());
+        assert_eq!(waits[11], MAX_BACKOFF.as_secs());
+        assert_eq!(backoff(u32::MAX), MAX_BACKOFF);
     }
 
     #[test]

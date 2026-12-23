@@ -118,13 +118,7 @@ async fn plan_once(
             &asleep,
             &node_states,
         ) {
-            crate::power::wake::wake(
-                node,
-                &node.host,
-                target,
-                "a replica has nowhere else to run",
-            )
-            .await;
+            crate::power::wake::wake(node, target, "a replica has nowhere else to run").await;
         }
     }
     let now = Instant::now();

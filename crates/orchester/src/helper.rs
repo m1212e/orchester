@@ -9,6 +9,10 @@ use std::path::Path;
 use std::process::Command;
 
 const UNIT_PATH: &str = "/etc/systemd/system/orchester-helper.service";
+/// Where the helper's own copy of the binary goes. The binary the daemon
+/// runs from belongs to the daemon's user (an upgrade replaces it), so root
+/// must never run that one.
+const BINARY_PATH: &str = "/usr/local/libexec/orchester-helper";
 const SERVICE_NAME: &str = "orchester-helper";
 
 const UNIT_TEMPLATE: &str = "[Unit]
@@ -83,6 +87,7 @@ async fn run() -> anyhow::Result<()> {
     let config = HelperConfig::load(Path::new(helper::config::CONFIG_PATH))?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let service = helper::service::Service::new(&config);
+    tokio::spawn(helper::logs::keep_small(helper::containerd::LOG_DIR.into()));
     tokio::select! {
         served = helper::serve(Path::new(helper::SOCKET), config, service) => served,
         _ = tokio::signal::ctrl_c() => Ok(()),
@@ -104,14 +109,36 @@ pub(crate) fn install(user: &str, root_key: String) -> anyhow::Result<()> {
     std::fs::write(config_path, config.render()?)
         .with_context(|| format!("Failed to write {}", config_path.display()))?;
 
-    let exe = std::env::current_exe()?;
-    std::fs::write(UNIT_PATH, render_unit(&exe.display().to_string()))
+    copy_binary(&std::env::current_exe()?, Path::new(BINARY_PATH))?;
+    std::fs::write(UNIT_PATH, render_unit(BINARY_PATH))
         .with_context(|| format!("Failed to write {UNIT_PATH}"))?;
     run_systemctl(&["daemon-reload"])?;
     run_systemctl(&["enable", "--now", SERVICE_NAME])?;
     // `enable --now` leaves a running helper as it is; a reinstall
     // (an upgrade, §16) must run the new binary.
     run_systemctl(&["restart", SERVICE_NAME])
+}
+
+/// Puts a copy of `source` at `target`, owned by the caller (root) and
+/// writable by nobody else, replacing an older one that may be running.
+fn copy_binary(source: &Path, target: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if source == target {
+        return Ok(());
+    }
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let new = target.with_extension("new");
+    // A new file: writing to an existing one would keep its owner.
+    match std::fs::remove_file(&new) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    std::fs::copy(source, &new)
+        .and_then(|_| std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)))
+        .and_then(|()| std::fs::rename(&new, target))
+        .with_context(|| format!("Failed to write {}", target.display()))
 }
 
 /// Asks the helper for its version, as the daemon's user, and runs an
@@ -283,6 +310,26 @@ mod tests {
         let unit = render_unit("/usr/local/bin/orchester");
         assert!(unit.contains("ExecStart=/usr/local/bin/orchester helper\n"));
         assert!(unit.contains("Restart=always\n"));
+    }
+
+    #[test]
+    fn the_helper_gets_its_own_copy_of_the_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("orchester");
+        let target = dir.path().join("libexec/orchester-helper");
+        std::fs::write(&source, "one").unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        copy_binary(&source, &target).unwrap();
+        std::fs::write(&source, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "one");
+        copy_binary(&source, &target).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "two");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+        assert!(!target.with_extension("new").exists());
     }
 
     #[test]

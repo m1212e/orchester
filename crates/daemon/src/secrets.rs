@@ -22,6 +22,8 @@ pub(crate) const SECRETS_KEY_PREFIX: &[u8] = b"secrets-key/";
 /// The longest a node waits before it wraps the key for a member, so not
 /// every node writes at once.
 const MAX_WRAP_DELAY: Duration = Duration::from_secs(10);
+/// How many members wrap a generation for a member that misses it.
+const WRITERS: usize = 2;
 /// How often the node looks again without a change.
 const CHECK_EVERY: Duration = Duration::from_secs(30);
 
@@ -146,7 +148,10 @@ impl SecretsKeys {
 
     /// The wraps of this node's held generations that members miss: for
     /// each member but this node, each held generation whose signed
-    /// `wrapped` has no entry for it and for which no member wrote one.
+    /// `wrapped` has no entry for it, for which this node wrote none and
+    /// fewer than [`WRITERS`] members did. Only the member itself can tell
+    /// whether a wrap unwraps, so one writer is not enough: a broken wrap
+    /// would keep the member without the key.
     pub(crate) async fn missing_wraps(
         &self,
         registry: &NodeRegistry,
@@ -163,17 +168,21 @@ impl SecretsKeys {
                 if info.wrapped.iter().any(|(id, _)| id == member.as_bytes()) {
                     continue;
                 }
-                let mut written = false;
-                for (author, _) in registry.entries_at(&wrap_key(member, generation)).await? {
+                let mut writers = 0;
+                for (author, bytes) in registry.entries_at(&wrap_key(member, generation)).await? {
                     let Ok(writer) = PublicKey::from_bytes(author.as_bytes()) else {
                         continue;
                     };
-                    if registry.is_member(writer).await? {
-                        written = true;
-                        break;
+                    let fits = postcard::from_bytes::<WrappedKey>(&bytes).is_ok_and(|wrap| {
+                        wrap.node_id == *member.as_bytes() && wrap.generation == generation
+                    });
+                    if writer == own_id && fits {
+                        writers = WRITERS;
+                    } else if fits && registry.is_member(writer).await? {
+                        writers += 1;
                     }
                 }
-                if !written {
+                if writers < WRITERS {
                     missing.push((*member, generation));
                 }
             }
@@ -277,7 +286,7 @@ pub(crate) async fn run(
         }
         tokio::select! {
             changed = snapshots.changed() => if changed.is_err() { return },
-            _ = wraps.next() => {}
+            event = wraps.next() => if event.is_none() { return },
             _ = every.tick() => {}
         }
     }

@@ -101,13 +101,7 @@ async fn wake_for(node: &Node, container: &types::ContainerPath) {
         }
         on[0]
     };
-    crate::power::wake::wake(
-        node,
-        &node.host,
-        target,
-        "a name of its replicas was looked up",
-    )
-    .await;
+    crate::power::wake::wake(node, target, "a name of its replicas was looked up").await;
 }
 
 /// Runs the resolver on UDP and TCP port 53 of the node's address (D11.2)
@@ -118,13 +112,10 @@ pub(crate) async fn serve(node: Node) {
     let Some(host) = node.net_host.clone() else {
         return;
     };
-    let upstream: Arc<dyn Upstream> = match HostUpstream::from_system() {
-        Ok(upstream) => Arc::new(upstream),
-        Err(e) => {
-            tracing::warn!(error = %e, "cannot read the host's resolvers; only names under internal. resolve");
-            Arc::new(NoUpstream)
-        }
+    let Some(outside) = node.firewall.clone() else {
+        return;
     };
+    let upstream: Arc<dyn Upstream> = Arc::new(HostUpstream::from_system());
     let zone = node.zone.clone();
     let sources: server::Sources = Arc::new(move |source| {
         let std::net::IpAddr::V4(source) = source else {
@@ -144,6 +135,7 @@ pub(crate) async fn serve(node: Node) {
         zone: node.zone.clone(),
         sources,
         upstream,
+        outside,
         v6_prefix: node.v6_prefix,
         asked: Some(asked),
     };
@@ -188,18 +180,5 @@ pub(crate) async fn serve(node: Node) {
                 tokio::time::sleep(BIND_AGAIN_AFTER).await;
             }
         }
-    }
-}
-
-/// Answers every forwarded name with `SERVFAIL`.
-struct NoUpstream;
-
-impl server::Upstream for NoUpstream {
-    fn lookup(
-        &self,
-        _: hickory_server::proto::rr::Name,
-        _: hickory_server::proto::rr::RecordType,
-    ) -> types::BoxFuture<'_, server::Answer> {
-        Box::pin(async { server::Answer::Code(hickory_server::proto::op::ResponseCode::ServFail) })
     }
 }

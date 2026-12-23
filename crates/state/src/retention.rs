@@ -128,7 +128,8 @@ fn anchor_of(winners: &[&Candidate]) -> Option<OpHash> {
     None
 }
 
-/// Operations kept whatever their age: every `RegisterKey` and `RevokeKey`.
+/// Operations kept whatever their age: every `RegisterKey`, `RevokeKey`,
+/// `SetSecretsKey` and `Upgrade`.
 fn always_kept(operation: &Operation) -> bool {
     match operation {
         Operation::Deploy { .. }
@@ -139,8 +140,11 @@ fn always_kept(operation: &Operation) -> bool {
         | Operation::SetNodeState { .. }
         | Operation::SetSecret { .. }
         | Operation::DeleteSecret { .. }
-        | Operation::Upgrade { .. }
         | Operation::ApplyClusterConfig { .. } => false,
+        // Whether one is valid depends on the ones before it (a hotfix after
+        // a rollback on the rollback, that on the upgrade it goes back to),
+        // so dropping an old one could bring a broken version back.
+        Operation::Upgrade { .. } => true,
         Operation::RegisterKey { .. } | Operation::RevokeKey { .. } => true,
         // Every generation stays readable (D10.1): secrets set long ago
         // are still encrypted to it.

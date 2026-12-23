@@ -59,6 +59,10 @@ services:
   # The registry the nodes pull test images from, over plain HTTP.
   registry:
     image: registry:2
+    # A domain outside the cluster, for what containers may reach (egress).
+    networks:
+      default:
+        aliases: [registry.example]
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5000/v2/"]
       interval: 500ms

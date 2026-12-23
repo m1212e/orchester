@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 pub use types::PeerPath;
 use types::{ContainerStatus, SpacePath};
@@ -140,6 +140,35 @@ pub enum HelperRequest {
         id: HelperContainerId,
         command: Vec<String>,
     },
+    /// Replaces the `inet orchester` nftables table: who may reach each
+    /// local container, as in `ApplyFirewallDual`, and what each may reach
+    /// outside the overlay. Packets of a container that `egress` does not
+    /// name are dropped.
+    ApplyIsolation {
+        allowed: BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>,
+        allowed_v6: BTreeMap<Ipv6Addr, BTreeSet<Ipv6Addr>>,
+        egress: BTreeMap<Ipv4Addr, ContainerEgress>,
+    },
+}
+
+/// What a local container may reach, by its two addresses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerEgress {
+    pub address_v6: Ipv6Addr,
+    pub reach: Reach,
+}
+
+/// Where a container may open connections to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reach {
+    /// Anywhere.
+    All,
+    /// The overlay, and these addresses outside it.
+    Addresses(BTreeSet<IpAddr>),
+    /// The overlay.
+    Overlay,
+    /// Nowhere; it may only answer.
+    None,
 }
 
 /// The transport of a socket the helper binds (D11.2).

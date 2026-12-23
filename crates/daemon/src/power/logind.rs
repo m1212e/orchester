@@ -89,7 +89,9 @@ impl PowerControl for LogindPower {
                 .map_err(unavailable)?;
             let inhibited = inhibitors.iter().any(|(what, who, _, mode, _, _)| {
                 who != "orchester"
-                    && (mode == "block" || mode == "delay")
+                    // Programs that only want to know hold a delay lock
+                    // all the time (NetworkManager, desktops).
+                    && mode == "block"
                     && what
                         .split(':')
                         .any(|what| what == "sleep" || what == "idle")
