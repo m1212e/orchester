@@ -418,7 +418,10 @@ async fn run_until_on(
     node_registry.start_sync(endpoint.id()).await?;
     // After the first sync, so the node sees the published upgrade and the
     // others' reports (D12.3).
-    tokio::spawn(upgrade::run(node.clone()));
+    // A managed system is replaced as a whole, with the binary in it (§27).
+    if !config.managed {
+        tokio::spawn(upgrade::run(node.clone()));
+    }
     // After the first sync, so a joining node claims against the subnets
     // the others claimed (D6.1).
     tokio::spawn(net::keep_claim(

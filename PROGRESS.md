@@ -797,3 +797,9 @@ delete earlier entries. Format:
 - Checked besides the named tests: an image whose machine already joined and whose copy shows up later is a conflict too.
 - Fixed on the way: a node removed right after it joined was sometimes never told and ran on, because its report's content had not arrived yet (`a_removed_node_stops` failed now and then).
 - Next: D19.2, D19.5, then D19.4.
+
+## 2026-12-23 — D19.2: orchester as a system service
+- `ORCHESTER_MANAGED`: no user service, no helper installation, no follower of `cluster upgrade`. `helper.toml` may name `ip` and `nft`. `nix/os/orchester.nix` has the services.
+- Image test `container` with a registry in a second VM. It found that the image locked kernel modules without `nft_fib_inet`, so the helper's firewall rules never applied. Whatever module the helper needs has to be in `boot.kernelModules`.
+- Seen once in that test: the first start of a container failed with "snapshot web-0 does not exist" and the next one, 10 s later, worked. Probably containerd's garbage collection: `Containerd::create` prepares the snapshot without a lease. Not proven and not changed here.
+- Next: D19.5, then D19.4.

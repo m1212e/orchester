@@ -221,6 +221,8 @@ mod tests {
             user: "test".into(),
             uid,
             root_key: String::new(),
+            ip: None,
+            nft: None,
         }
     }
 

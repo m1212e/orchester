@@ -2,7 +2,7 @@
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Where `orchester helper install` writes the config.
 pub const CONFIG_PATH: &str = "/etc/orchester/helper.toml";
@@ -17,6 +17,12 @@ pub struct HelperConfig {
     /// knew it. Nothing reads it yet.
     #[serde(default)]
     pub root_key: String,
+    /// Where iproute2's `ip` and nftables' `nft` are, on systems that keep
+    /// them elsewhere than in `/usr/sbin` and the like (D19.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nft: Option<PathBuf>,
 }
 
 impl HelperConfig {
@@ -28,6 +34,8 @@ impl HelperConfig {
             user: user.to_string(),
             uid: found.uid.as_raw(),
             root_key,
+            ip: None,
+            nft: None,
         })
     }
 
@@ -62,8 +70,20 @@ mod tests {
             user: "felix".into(),
             uid: 1000,
             root_key: "ssh-ed25519 AAAA".into(),
+            ip: Some("/nix/store/x/bin/ip".into()),
+            nft: None,
         };
         std::fs::write(&path, config.render().unwrap()).unwrap();
         assert_eq!(HelperConfig::load(&path).unwrap(), config);
+    }
+
+    #[test]
+    fn the_ip_path_is_optional() {
+        let without: HelperConfig = toml::from_str("user = \"felix\"\nuid = 1000\n").unwrap();
+        assert_eq!(without.ip, None);
+
+        let with: HelperConfig =
+            toml::from_str("user = \"felix\"\nuid = 1000\nip = \"/opt/ip\"\n").unwrap();
+        assert_eq!(with.ip.as_deref(), Some(Path::new("/opt/ip")));
     }
 }
