@@ -803,3 +803,8 @@ delete earlier entries. Format:
 - Image test `container` with a registry in a second VM. It found that the image locked kernel modules without `nft_fib_inet`, so the helper's firewall rules never applied. Whatever module the helper needs has to be in `boot.kernelModules`.
 - Seen once in that test: the first start of a container failed with "snapshot web-0 does not exist" and the next one, 10 s later, worked. Probably containerd's garbage collection: `Containerd::create` prepares the snapshot without a lease. Not proven and not changed here.
 - Next: D19.5, then D19.4.
+
+## 2026-12-23 — D19 specs after S5 (supervised, Felix's decision)
+- The specs of D19.1, D19.6, D19.7, D19.9 and D19.11 and §27 follow `docs/findings/S5.md`. D19.6, D19.7 and D19.9 are `todo`.
+- Decided in passing for D19.9: Microsoft's UEFI CA certificates go into `db`. They keep servers bootable whose cards bring signed firmware, and PCR 7 still keeps a loader signed by Microsoft away from `state`.
+- D19.11 names the keys to keep: losing the PCR policy key locks every node's `/var` at the next update.
