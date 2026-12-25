@@ -245,7 +245,8 @@ pub fn access(request: &ControlRequest) -> Access {
         | ControlRequest::ClusterConfig
         | ControlRequest::PowerStates
         | ControlRequest::PendingNodes
-        | ControlRequest::Volumes { .. } => Access::AnySession,
+        | ControlRequest::Volumes { .. }
+        | ControlRequest::OsUpdates => Access::AnySession,
         // Costs power on another machine.
         ControlRequest::WakeNode { .. } => Access::Right {
             right: "nodes",

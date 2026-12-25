@@ -231,6 +231,50 @@ pub(crate) fn plan(
     written
 }
 
+/// [`plan`] while the `restarting` nodes update their orchester-os (D19.8):
+/// as if they were draining, except that a sticky replica stays with its
+/// data, since its node comes back in a moment.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_around_restarts(
+    snapshot: &Snapshot,
+    placements: &[Placement],
+    liveness: &dyn Fn(PublicKey) -> Liveness,
+    capacity: &BTreeMap<PublicKey, Capacity>,
+    members: &[PublicKey],
+    own_id: PublicKey,
+    sees_majority: bool,
+    names: &BTreeMap<PublicKey, String>,
+    node_states: &BTreeMap<PublicKey, NodeState>,
+    homes: &Homes,
+    restarting: &BTreeSet<PublicKey>,
+) -> Vec<Placement> {
+    let mut closed = node_states.clone();
+    closed.extend(restarting.iter().map(|node| (*node, NodeState::Draining)));
+    let mut written = plan(
+        snapshot,
+        placements,
+        liveness,
+        capacity,
+        members,
+        own_id,
+        sees_majority,
+        names,
+        &closed,
+        homes,
+    );
+    let only_restarts = |node: PublicKey| {
+        restarting.contains(&node) && node_states.get(&node) != Some(&NodeState::Draining)
+    };
+    written.retain(|new| {
+        let old = placements
+            .iter()
+            .find(|old| old.container == new.container && old.replica == new.replica);
+        let leaves_for_restart = old.and_then(Placement::node_id).is_some_and(only_restarts);
+        !(new.sticky && new.node.is_some() && leaves_for_restart)
+    });
+    written
+}
+
 /// Which containers have which ports of which nodes.
 struct PortsInUse(BTreeMap<(PublicKey, NodePort), BTreeSet<ContainerPath>>);
 
@@ -1151,6 +1195,46 @@ mod tests {
         let mut open = vec![d, e];
         open.sort();
         assert_eq!(chosen, open);
+    }
+
+    #[test]
+    fn a_node_draining_for_an_update_keeps_no_movable_replica() {
+        let members = nodes(3);
+        let own = owner(&path("web"), &members).unwrap();
+        let updating = members[0];
+        let mut existing = vec![placed(0, updating, 1, own)];
+        let moved = |snapshot: &Snapshot, existing: &[Placement]| {
+            plan_around_restarts(
+                snapshot,
+                existing,
+                &all_alive,
+                &capacity(&members),
+                &members,
+                own,
+                true,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &Homes::default(),
+                &BTreeSet::from([updating]),
+            )
+        };
+
+        let written = moved(&snapshot(1), &existing);
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert_ne!(written[0].node_id(), Some(updating));
+
+        // One with its data on the node waits for it.
+        existing[0].sticky = true;
+        let mut with_data = snapshot(1);
+        with_data
+            .deployments
+            .values_mut()
+            .next()
+            .unwrap()
+            .containers[0]
+            .spec
+            .pin = Some(Pin::Auto);
+        assert!(moved(&with_data, &existing).is_empty());
     }
 
     #[test]
