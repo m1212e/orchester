@@ -37,6 +37,8 @@ use registers::{Members, Outcome, Registers};
 pub(crate) const ALPN: &[u8] = b"orchester/volume/0";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an answer about a volume may take over an open connection.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often the node looks at the volumes it knows.
 const LOOK_EVERY: Duration = Duration::from_secs(30);
 /// How often it looks at where the copies of the volumes it serves should
@@ -145,37 +147,80 @@ struct Served {
     _awake: WorkGuard,
 }
 
+/// The connection to another member. Locked while it is made.
+type Link = Arc<tokio::sync::Mutex<Option<Connection>>>;
+
 /// Connections to the other members, one each.
 #[derive(Clone)]
 struct Links {
     endpoint: iroh::Endpoint,
-    open: Arc<tokio::sync::Mutex<HashMap<PublicKey, Connection>>>,
+    links: Arc<Mutex<HashMap<PublicKey, Link>>>,
 }
 
 impl Links {
+    fn link(&self, node: PublicKey) -> Link {
+        lock(&self.links).entry(node).or_default().clone()
+    }
+
+    async fn connection(&self, node: PublicKey) -> anyhow::Result<Connection> {
+        let mut link = self.link(node).lock_owned().await;
+        if let Some(open) = link.as_ref().filter(|c| c.close_reason().is_none()) {
+            return Ok(open.clone());
+        }
+        let endpoint = self.endpoint.clone();
+        // It goes on if whoever asked does not wait that long.
+        let made = tokio::spawn(async move {
+            let made = endpoint.connect(node, ALPN);
+            let made = tokio::time::timeout(CONNECT_TIMEOUT, made)
+                .await
+                .context("The node does not answer")??;
+            *link = Some(made.clone());
+            anyhow::Ok(made)
+        });
+        made.await?
+    }
+
     /// A stream to `node` that begins with `call`.
-    async fn call(&self, node: PublicKey, call: &Call) -> anyhow::Result<(SendStream, RecvStream)> {
-        let known = self.open.lock().await.get(&node).cloned();
-        let connection = match known.filter(|c| c.close_reason().is_none()) {
-            Some(connection) => connection,
-            None => {
-                let made = self.endpoint.connect(node, ALPN);
-                let made = tokio::time::timeout(CONNECT_TIMEOUT, made).await??;
-                self.open.lock().await.insert(node, made.clone());
-                made
-            }
-        };
+    async fn call(
+        connection: &Connection,
+        call: &Call,
+    ) -> anyhow::Result<(SendStream, RecvStream)> {
         let (mut send, receive) = connection.open_bi().await?;
         wire::send(&mut send, call).await?;
         Ok((send, receive))
+    }
+
+    /// Makes a new connection next time. Streams on this one go on.
+    async fn forget(&self, node: PublicKey, silent: &Connection) {
+        let link = self.link(node);
+        let mut link = link.lock().await;
+        if link
+            .as_ref()
+            .is_some_and(|open| open.stable_id() == silent.stable_id())
+        {
+            *link = None;
+        }
     }
 }
 
 impl Members for Links {
     async fn ask(&self, node: NodeId, volume: VolumeId, ask: Ask) -> anyhow::Result<Answer> {
         let node = PublicKey::from_bytes(&node)?;
-        let (_send, mut receive) = self.call(node, &Call::Ask { volume, ask }).await?;
-        wire::receive(&mut receive).await
+        let connection = self.connection(node).await?;
+        let answered = async {
+            let call = Call::Ask { volume, ask };
+            let (_send, mut receive) = Self::call(&connection, &call).await?;
+            wire::receive(&mut receive).await
+        };
+        match tokio::time::timeout(ANSWER_TIMEOUT, answered).await {
+            Ok(answer) => answer,
+            // After a network was cut, a connection can stay open that
+            // nothing goes over any more.
+            Err(_) => {
+                self.forget(node, &connection).await;
+                anyhow::bail!("The node is connected, but does not answer")
+            }
+        }
     }
 }
 
@@ -256,7 +301,7 @@ impl Replication {
         let own = node.registry.own_id()?;
         let links = Links {
             endpoint: node.endpoint.clone(),
-            open: Arc::default(),
+            links: Arc::default(),
         };
         let registers = Registers::open(&paths.dir.join("agreed"), *own.as_bytes(), links.clone())?;
         // Until the node asked the others, what it accepted last is the best
@@ -373,7 +418,8 @@ impl Replication {
                 let call = Call::Copy { volume };
                 let opened = async {
                     let node = PublicKey::from_bytes(&node)?;
-                    self.0.links.call(node, &call).await
+                    let connection = self.0.links.connection(node).await?;
+                    Links::call(&connection, &call).await
                 };
                 match opened.await {
                     Ok((send, receive)) => {

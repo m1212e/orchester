@@ -114,6 +114,10 @@ impl<M: Members> Registers<M> {
     /// Runs rounds until one counts. `decide` gets the state that counts so
     /// far and returns the next one. A refusal counts as well: whatever an
     /// earlier round left behind has no effect any more.
+    ///
+    /// A round that seems to fail can count after all, when another node
+    /// builds on it. `decide` is asked again then, unless what counts is
+    /// just what this change made.
     pub(crate) async fn change(
         &self,
         volume: &VolumeId,
@@ -128,6 +132,8 @@ impl<M: Members> Registers<M> {
         let begin = Instant::now();
         let mut round = 0;
         let mut attempt = 0;
+        let mut missing = String::new();
+        let mut made = None;
         loop {
             // Later than any this node ran, also before it was restarted.
             let now = SystemTime::now()
@@ -138,14 +144,17 @@ impl<M: Members> Registers<M> {
                 round,
                 node: self.0.own,
             };
-            match self.round(volume, members, ballot, &decide).await? {
+            match self
+                .round(volume, members, ballot, &decide, &mut made)
+                .await?
+            {
                 Tried::Done(outcome) => return Ok(outcome),
                 Tried::Later(promised) => round = round.max(promised.round),
-                Tried::Alone => {}
+                Tried::Alone(failures) => missing = failures.join(", "),
             }
             anyhow::ensure!(
                 begin.elapsed() < ROUND,
-                "No majority of the nodes answers, so nothing about the volume can change"
+                "No majority of the nodes answers, so nothing about the volume can change ({missing})"
             );
             // Two that try at the same time must not do so forever.
             attempt += 1;
@@ -160,6 +169,7 @@ impl<M: Members> Registers<M> {
         members: &BTreeSet<NodeId>,
         ballot: Ballot,
         decide: &impl Fn(&VolumeState) -> Result<VolumeState, Refusal>,
+        made: &mut Option<VolumeState>,
     ) -> anyhow::Result<Tried> {
         let mut everyone = members.clone();
         if let Some(accepted) = lock(&self.0.acceptors)
@@ -169,11 +179,18 @@ impl<M: Members> Registers<M> {
             everyone.extend(&accepted.voters);
             everyone.extend(&accepted.voters_before);
         }
+        let mut failures = Vec::new();
+        let mut failed = |node: NodeId, e: anyhow::Error| {
+            failures.push(format!(
+                "{}: {e:#}",
+                data_encoding::HEXLOWER.encode(&node[..5])
+            ));
+        };
         let mut promises = Promises::default();
         let mut answers = self.ask_all(&everyone, volume, &Ask::Prepare { ballot });
         let latest = loop {
             match answers.join_next().await {
-                None => return Ok(Tried::Alone),
+                None => return Ok(Tried::Alone(failures)),
                 Some(Ok((node, Ok(Answer::Promised { accepted })))) => {
                     promises.add(node, accepted);
                     if let Some(latest) = promises.latest(members) {
@@ -183,6 +200,7 @@ impl<M: Members> Registers<M> {
                 Some(Ok((_, Ok(Answer::Refused { promised })))) => {
                     return Ok(Tried::Later(promised));
                 }
+                Some(Ok((node, Err(e)))) => failed(node, e),
                 Some(_) => {}
             }
         };
@@ -191,9 +209,16 @@ impl<M: Members> Registers<M> {
             Some(latest) => postcard::from_bytes(&latest.value)?,
             None => VolumeState::default(),
         };
-        let (state, refused) = match decide(&current) {
-            Ok(state) => (state, None),
-            Err(refusal) => (current, Some(refusal)),
+        let (state, refused) = if made.as_ref() == Some(&current) {
+            (current, None)
+        } else {
+            match decide(&current) {
+                Ok(state) => {
+                    *made = Some(state.clone());
+                    (state, None)
+                }
+                Err(refusal) => (current, Some(refusal)),
+            }
         };
         let proposed = Accepted::after(
             latest.as_ref(),
@@ -224,10 +249,11 @@ impl<M: Members> Registers<M> {
                     }
                 }
                 Ok((_, Ok(Answer::Refused { promised }))) => return Ok(Tried::Later(promised)),
+                Ok((node, Err(e))) => failed(node, e),
                 _ => {}
             }
         }
-        Ok(Tried::Alone)
+        Ok(Tried::Alone(failures))
     }
 
     fn ask_all(
@@ -248,7 +274,10 @@ impl<M: Members> Registers<M> {
                     }
                 };
                 let answer = tokio::time::timeout(MEMBER, answer).await;
-                (node, answer.unwrap_or_else(|e| Err(e.into())))
+                (
+                    node,
+                    answer.unwrap_or_else(|_| Err(anyhow::anyhow!("timed out"))),
+                )
             });
         }
         answers
@@ -259,8 +288,8 @@ enum Tried {
     Done(Outcome),
     /// Another node runs a later round.
     Later(Ballot),
-    /// Too few answered.
-    Alone,
+    /// Too few answered: why the others did not.
+    Alone(Vec<String>),
 }
 
 impl<M> Inner<M> {
@@ -314,13 +343,6 @@ mod tests {
         registers
     }
 
-    fn grow(state: &VolumeState) -> Result<VolumeState, Refusal> {
-        Ok(VolumeState {
-            version: state.version + 1,
-            ..state.clone()
-        })
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn changes_from_several_nodes_at_once_all_count() {
         let dir = tempfile::tempdir().unwrap();
@@ -331,9 +353,18 @@ mod tests {
 
         let mut changes = JoinSet::new();
         for node in &nodes {
-            for _ in 0..5 {
+            for n in 0..5 {
                 let (node, volume, members) = (node.clone(), volume.clone(), members.clone());
-                changes.spawn(async move { node.change(&volume, &members, grow).await.unwrap() });
+                let change = [node.0.own[0], n];
+                changes.spawn(async move {
+                    let count = |state: &VolumeState| {
+                        let mut state = state.clone();
+                        state.in_sync.insert(std::array::from_fn(|i| change[i % 2]));
+                        state.version += 1;
+                        Ok(state)
+                    };
+                    node.change(&volume, &members, count).await.unwrap()
+                });
             }
         }
         changes.join_all().await;
@@ -342,7 +373,7 @@ mod tests {
         let again = add(&cluster, dir.path(), 1);
         let nothing = |_: &VolumeState| Err(Refusal::Nothing);
         let read = again.change(&volume, &members, nothing).await.unwrap();
-        assert_eq!(read.state.version, 15);
+        assert_eq!(read.state.in_sync.len(), 15);
         assert_eq!(read.refused, Some(Refusal::Nothing));
     }
 
