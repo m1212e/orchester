@@ -112,7 +112,13 @@ impl Asker {
         // A resumed session would show no key.
         tls.resumption = rustls::client::Resumption::disabled();
         let quic = QuicClientConfig::try_from(tls)?;
-        Ok(noq::ClientConfig::new(Arc::new(quic)))
+        let mut config = noq::ClientConfig::new(Arc::new(quic));
+        // iroh warns about connections without its extensions.
+        let mut transport = noq::TransportConfig::default();
+        transport.max_concurrent_multipath_paths(2);
+        transport.max_remote_nat_traversal_addresses(1);
+        config.transport_config(Arc::new(transport));
+        Ok(config)
     }
 }
 

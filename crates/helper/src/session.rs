@@ -255,7 +255,8 @@ pub(crate) async fn exec(
     let process = containerd
         .start_exec(id, &exec_id, command, terminal, &stdio)
         .await?;
-    let mut stdin = Some(pipe::OpenOptions::new().open_sender(pipes.path("in"))?);
+    // Nobody reads it if the command ended already.
+    let mut stdin = pipe::OpenOptions::new().open_sender(pipes.path("in")).ok();
 
     // Says that it runs.
     let _ = output.send(FromSession::Output(Vec::new())).await;
@@ -299,9 +300,9 @@ pub(crate) async fn exec(
                 }
                 Some(ToSession::EndOfInput) => {
                     stdin = None;
-                    process.close_input().await?;
+                    process.close_input().await;
                 }
-                Some(ToSession::Resize(size)) => process.resize(size).await?,
+                Some(ToSession::Resize(size)) => process.resize(size).await,
                 None => {
                     process.kill().await;
                     break wait.await;

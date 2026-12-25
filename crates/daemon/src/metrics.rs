@@ -238,27 +238,53 @@ struct Usage {
     oom_kills: u64,
 }
 
-/// `None` once the container has ended, or without cgroup v2.
+/// `None` once the container has ended.
 fn usage(cgroups: &Path, replica: &ContainerEntry) -> Option<Usage> {
     let id = HelperContainerId {
         space: replica.container.space.clone(),
         name: replica.container.name.clone(),
         replica: replica.replica,
     };
-    let dir = cgroups.join(id.cgroup().trim_start_matches('/'));
-    let value = |file: &str, key: &str| -> Option<u64> {
-        let text = std::fs::read_to_string(dir.join(file)).ok()?;
-        text.lines()
-            .find_map(|line| line.strip_prefix(key)?.strip_prefix(' '))
-            .and_then(|value| value.trim().parse().ok())
-    };
-    let memory = std::fs::read_to_string(dir.join("memory.current")).ok()?;
-    let memory: u64 = memory.trim().parse().ok()?;
-    Some(Usage {
-        cpu_seconds: value("cpu.stat", "usage_usec")? as f64 / 1e6,
-        memory_bytes: memory.saturating_sub(value("memory.stat", "inactive_file").unwrap_or(0)),
-        oom_kills: value("memory.events", "oom_kill").unwrap_or(0),
+    let cgroup = id.cgroup();
+    let cgroup = cgroup.trim_start_matches('/');
+    usage_v2(&cgroups.join(cgroup)).or_else(|| {
+        usage_v1(
+            &cgroups.join("cpuacct").join(cgroup),
+            &cgroups.join("memory").join(cgroup),
+        )
     })
+}
+
+fn usage_v2(dir: &Path) -> Option<Usage> {
+    let inactive = value(&dir.join("memory.stat"), "inactive_file").unwrap_or(0);
+    Some(Usage {
+        cpu_seconds: value(&dir.join("cpu.stat"), "usage_usec")? as f64 / 1e6,
+        memory_bytes: number(&dir.join("memory.current"))?.saturating_sub(inactive),
+        oom_kills: value(&dir.join("memory.events"), "oom_kill").unwrap_or(0),
+    })
+}
+
+/// On older distributions.
+fn usage_v1(cpu: &Path, memory: &Path) -> Option<Usage> {
+    let inactive = value(&memory.join("memory.stat"), "total_inactive_file").unwrap_or(0);
+    Some(Usage {
+        cpu_seconds: number(&cpu.join("cpuacct.usage"))? as f64 / 1e9,
+        memory_bytes: number(&memory.join("memory.usage_in_bytes"))?.saturating_sub(inactive),
+        oom_kills: value(&memory.join("memory.oom_control"), "oom_kill").unwrap_or(0),
+    })
+}
+
+fn number(file: &Path) -> Option<u64> {
+    std::fs::read_to_string(file).ok()?.trim().parse().ok()
+}
+
+/// The number after `key` in a file with one of each per line.
+fn value(file: &Path, key: &str) -> Option<u64> {
+    std::fs::read_to_string(file)
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix(' '))
+        .and_then(|value| value.trim().parse().ok())
 }
 
 fn render_usage(text: &mut String, used: &[(&ContainerEntry, Usage)]) {
@@ -369,7 +395,37 @@ mod tests {
             r#"orchester_container_cpu_seconds_total{container="my-app/web",replica="1"} 2.5"#;
         assert!(text.contains(line), "{text}");
 
-        let empty = tempfile::tempdir().unwrap();
-        assert_eq!(usage(empty.path(), &replica), None);
+        let v1 = tempfile::tempdir().unwrap();
+        assert_eq!(usage(v1.path(), &replica), None);
+        for (file, text) in [
+            (
+                "cpuacct/orchester-my-app/web-1/cpuacct.usage",
+                "1500000000\n",
+            ),
+            (
+                "memory/orchester-my-app/web-1/memory.usage_in_bytes",
+                "5000\n",
+            ),
+            (
+                "memory/orchester-my-app/web-1/memory.stat",
+                "inactive_file 1\ntotal_inactive_file 2000\n",
+            ),
+            (
+                "memory/orchester-my-app/web-1/memory.oom_control",
+                "under_oom 0\noom_kill 4\n",
+            ),
+        ] {
+            let file = v1.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        assert_eq!(
+            usage(v1.path(), &replica),
+            Some(Usage {
+                cpu_seconds: 1.5,
+                memory_bytes: 3000,
+                oom_kills: 4
+            })
+        );
     }
 }

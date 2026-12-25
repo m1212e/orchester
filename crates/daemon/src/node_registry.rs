@@ -309,6 +309,8 @@ impl NodeRegistry {
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
             }
         })
+        // It may be asked again after its end, when it is one of two.
+        .fuse()
     }
 
     /// Starts syncing with the other nodes in the registry.

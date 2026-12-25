@@ -143,37 +143,39 @@ impl ExecProcess {
     }
 
     /// Lets it read the end of its input.
-    pub async fn close_input(&self) -> anyhow::Result<()> {
+    /// Closes its input. Fails only if it ended meanwhile, which `wait`
+    /// tells.
+    pub async fn close_input(&self) {
         let request = CloseIoRequest {
             container_id: self.container_id.clone(),
             exec_id: self.exec_id.clone(),
             stdin: true,
         };
-        self.tasks
+        let closed = self
+            .tasks
             .clone()
             .close_io(with_namespace!(request, self.namespace))
-            .await
-            .map_err(|e| failed("close the input of the exec in", &self.id, &e))?;
-        Ok(())
+            .await;
+        if let Err(e) = closed {
+            tracing::debug!(id = %self.id, "could not close the input of the exec: {e}");
+        }
     }
 
-    pub async fn resize(&self, size: types::TerminalSize) -> anyhow::Result<()> {
+    /// Resizes its terminal, like `close_input`.
+    pub async fn resize(&self, size: types::TerminalSize) {
         let request = ResizePtyRequest {
             container_id: self.container_id.clone(),
             exec_id: self.exec_id.clone(),
             width: size.columns.into(),
             height: size.rows.into(),
         };
-        match self
+        let resized = self
             .tasks
             .clone()
             .resize_pty(with_namespace!(request, self.namespace))
-            .await
-        {
-            // It ended meanwhile.
-            Err(e) if e.code() == Code::NotFound => Ok(()),
-            Err(e) => Err(failed("resize the terminal of the exec in", &self.id, &e)),
-            Ok(_) => Ok(()),
+            .await;
+        if let Err(e) = resized {
+            tracing::debug!(id = %self.id, "could not resize the terminal of the exec: {e}");
         }
     }
 
@@ -950,7 +952,7 @@ impl Containerd {
             return Err(failed("start the exec in", id, &e));
         }
         if let Some(terminal) = terminal {
-            running.resize(terminal.size).await?;
+            running.resize(terminal.size).await;
         }
         Ok(running)
     }

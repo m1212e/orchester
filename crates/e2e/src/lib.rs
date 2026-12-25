@@ -26,10 +26,14 @@ pub struct Output {
 }
 
 impl Output {
-    /// The command's stdout. Panics with its stderr if it failed.
+    /// The command's stdout. Panics with what it said if it failed.
     #[track_caller]
     pub fn expect_success(self) -> String {
-        assert!(self.success, "the command failed:\n{}", self.stderr);
+        assert!(
+            self.success,
+            "the command failed:\n{}\n{}",
+            self.stdout, self.stderr
+        );
         self.stdout
     }
 
