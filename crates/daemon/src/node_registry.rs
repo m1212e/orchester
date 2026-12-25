@@ -62,6 +62,8 @@ const PENDING_PREFIX: &[u8] = b"pending/";
 const STATE_DOC_KEY: &[u8] = b"state-doc";
 
 const FIRST_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a joining node waits after a failed first sync before the next.
+const FIRST_SYNC_RETRY: Duration = Duration::from_millis(500);
 /// How many rounds in a row may fetch nothing before a joining node stops
 /// waiting for the content its first sync left out.
 const FIRST_CONTENT_TRIES: u32 = 5;
@@ -208,8 +210,9 @@ impl NodeRegistry {
         endpoint: &iroh::Endpoint,
     ) -> anyhow::Result<()> {
         let peers: Vec<PublicKey> = first_sync.peers.iter().map(|peer| peer.id).collect();
-        self.doc.start_sync(first_sync.peers).await?;
-        tokio::time::timeout(FIRST_SYNC_TIMEOUT, wait_for_sync(first_sync.events))
+        self.doc.start_sync(first_sync.peers.clone()).await?;
+        let synced = self.wait_for_sync(first_sync.events, &first_sync.peers);
+        tokio::time::timeout(FIRST_SYNC_TIMEOUT, synced)
             .await
             .map_err(|_| anyhow::anyhow!("Timed out syncing with the cluster"))??;
         self.complete_first_sync(&peers, endpoint).await?;
@@ -229,6 +232,33 @@ impl NodeRegistry {
             .expect("bootstrap lock is not poisoned")
             .clear();
         Ok(())
+    }
+
+    /// Waits until a sync of the document succeeded, starting another one
+    /// with `peers` after each that failed.
+    async fn wait_for_sync(
+        &self,
+        mut events: LiveEvents,
+        peers: &[EndpointAddr],
+    ) -> anyhow::Result<()> {
+        let mut synced = false;
+        while let Some(event) = events.next().await {
+            match event? {
+                LiveEvent::SyncFinished(sync) => match sync.result {
+                    Ok(_) => synced = true,
+                    Err(e) => {
+                        tracing::warn!(peer = %sync.peer, error = %e, "sync with the cluster failed");
+                        if !synced {
+                            tokio::time::sleep(FIRST_SYNC_RETRY).await;
+                            self.doc.start_sync(peers.to_vec()).await?;
+                        }
+                    }
+                },
+                LiveEvent::PendingContentReady if synced => return Ok(()),
+                _ => {}
+            }
+        }
+        anyhow::bail!("Stopped syncing with the cluster before it finished")
     }
 
     /// Fetches from `peers` the content the first sync left out, a round a
@@ -1607,25 +1637,6 @@ fn removal_candidate(
     }
 }
 
-/// Waits until a sync with another node finished and the content it brought
-/// is downloaded.
-async fn wait_for_sync(mut events: LiveEvents) -> anyhow::Result<()> {
-    let mut synced = false;
-    while let Some(event) = events.next().await {
-        match event? {
-            LiveEvent::SyncFinished(sync) => match sync.result {
-                Ok(_) => synced = true,
-                Err(e) => {
-                    tracing::warn!(peer = %sync.peer, error = %e, "sync with the cluster failed")
-                }
-            },
-            LiveEvent::PendingContentReady if synced => return Ok(()),
-            _ => {}
-        }
-    }
-    anyhow::bail!("Stopped syncing with the cluster before it finished")
-}
-
 /// What a node reports about itself in the registry, in postcard under
 /// `<prefix><node id>`.
 pub(crate) trait NodeReport: serde::Serialize + serde::de::DeserializeOwned {
@@ -2076,6 +2087,39 @@ pub(crate) mod tests {
 
         assert!(error.to_string().contains("is not a member"), "{error}");
         assert_eq!(joining.db.registry().id().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_first_sync_that_fails_is_tried_again() {
+        let key = root_key();
+        let founder = test_node().await;
+        let cluster_id = founder.found(&key);
+        let founder_registry = founder.registry().await;
+        founder_registry
+            .register(founder.id(), Vec::new(), Vec::new())
+            .await
+            .unwrap();
+        let joining = test_node().await;
+        founder_registry
+            .admit(joining.id(), &token(&key, cluster_id, joining.id()))
+            .await
+            .unwrap();
+        let (registry, first_sync) =
+            join_through(&joining, &founder_registry, &key, cluster_id).await;
+
+        // Until it syncs again, the founder refuses.
+        founder_registry.doc.leave().await.unwrap();
+        let later = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            founder_registry.doc.start_sync(Vec::new()).await.unwrap();
+        };
+        let (synced, ()) = tokio::join!(
+            registry.finish_first_sync(&joining.db, first_sync, &joining.endpoint),
+            later
+        );
+
+        synced.unwrap();
+        assert!(registry.is_member(founder.id()).await.unwrap());
     }
 
     #[tokio::test]

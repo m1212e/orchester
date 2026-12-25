@@ -1,0 +1,21 @@
+# Looks for known vulnerabilities in the dependencies. Not part of ci, so a
+# new advisory does not stop pull requests that have nothing to do with it.
+name: audit
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  pull_request:
+    paths: ["**/Cargo.toml", Cargo.lock, .cargo/audit.toml, .github/workflows/audit.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit

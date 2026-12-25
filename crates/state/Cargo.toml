@@ -20,3 +20,6 @@ semver = "1.0.28"
 [features]
 # Signing with a private key at hand, for the tests of other crates.
 test-util = []
+
+[dev-dependencies]
+rand = { workspace = true }

@@ -115,7 +115,7 @@ mod tests {
         std::fs::write(path("roothash"), format!("{}\n", "07".repeat(32))).unwrap();
         let keypair = ssh_key::private::Ed25519Keypair::from_seed(&[5; 32]);
         let key = ssh_key::PrivateKey::from(keypair);
-        key.write_openssh_file(&path("key"), ssh_key::LineEnding::LF)
+        key.write_openssh_file(path("key"), ssh_key::LineEnding::LF)
             .unwrap();
 
         sign(&SignArgs {

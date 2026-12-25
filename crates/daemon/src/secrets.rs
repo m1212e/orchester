@@ -319,9 +319,7 @@ async fn round(
 
 /// 0 to 10 s.
 fn random_delay() -> Duration {
-    use ssh_key::rand_core::RngCore;
-    let millis = ssh_key::rand_core::OsRng.next_u64() % (MAX_WRAP_DELAY.as_millis() as u64 + 1);
-    Duration::from_millis(millis)
+    rand::random_range(Duration::ZERO..=MAX_WRAP_DELAY)
 }
 
 #[cfg(test)]
