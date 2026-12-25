@@ -26,16 +26,43 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - run: just check
 
-  e2e:
+  e2e-part:
     runs-on: ubuntu-latest
     needs: check
-    timeout-minutes: 60
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@just
-      - run: just e2e
+      - run: just e2e-part ${{ matrix.part }} 3
+
+  # One name for all parts, for the branch rules and the release.
+  e2e:
+    runs-on: ubuntu-latest
+    needs: e2e-part
+    if: always()
+    steps:
+      - run: '[ "${{ needs.e2e-part.result }}" = success ]'
+
+  # The CLI also runs on macOS, without what only a node does.
+  macos:
+    runs-on: macos-latest
+    needs: check
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: brew install protobuf
+      - run: cargo clippy -p orchester -- -D warnings
+      - run: cargo build -p orchester && target/debug/orchester validate examples/shop
 
   # The node image (orchester.md §27). Does nothing until D19.1 adds nix/.
   os:

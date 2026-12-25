@@ -1,0 +1,130 @@
+# Releases the orchester binary: push a tag `v<version>` of a commit on main
+# whose checks passed (docs/releasing-orchester.md). `cluster upgrade` and
+# scripts/install.sh download these files.
+#
+# orchester-os has releases of its own, with tags `os-v<version>`. Its nodes
+# look at GitHub's latest release, so this one is never marked as that.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency: release-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          version=${GITHUB_REF_NAME#v}
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] ||
+            fail "$GITHUB_REF_NAME is not v<major>.<minor>.<patch>"
+          git merge-base --is-ancestor HEAD origin/main || fail "The commit is not on main"
+          for job in check e2e; do
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=$job" \
+              --jq '[.check_runs[] | select(.conclusion == "success")] | length')
+            [ "$passed" -gt 0 ] || fail "The job $job of ci has not passed for this commit"
+          done
+          {
+            echo "version=$version"
+            echo "prerelease=$([[ $version == *-* ]] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools protobuf-compiler
+      - if: runner.os == 'macOS'
+        run: brew install protobuf
+      # No cache: what others may have written there must not end up in a release.
+      - name: Build
+        run: |
+          rustup target add "$TARGET"
+          ORCHESTER_VERSION=$VERSION cargo build --locked --release --target "$TARGET" -p orchester
+          mkdir dist
+          cp "target/$TARGET/release/orchester" "dist/orchester-$TARGET"
+      - name: Try it
+        run: |
+          if [ "$TARGET" = x86_64-apple-darwin ]; then softwareupdate --install-rosetta --agree-to-license; fi
+          [ "$("dist/orchester-$TARGET" --version)" = "orchester $VERSION" ]
+          "dist/orchester-$TARGET" validate examples/shop
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: orchester-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum orchester-* > SHA256SUMS && cat SHA256SUMS
+      # `gh attestation verify <file> --repo m1212e/orchester` proves where a
+      # file was built.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/orchester-*
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
+        run: |
+          # It stays a draft until every file is there.
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "orchester $VERSION" --generate-notes \
+            --latest=false --prerelease="$PRERELEASE" \
+            dist/orchester-* dist/SHA256SUMS scripts/install.sh

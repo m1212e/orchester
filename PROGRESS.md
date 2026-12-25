@@ -922,3 +922,11 @@ delete earlier entries. Format:
 - Ruling: Q109.
 - Tried by hand on three fresh Ubuntu 24.04 machines (systemd in containers), following the README: a node with a replicated database was cut off, and the database answered with all data after 37 s; 240 of 240 requests to another service were answered meanwhile.
 - Next: release workflow; R4.
+
+## 2026-12-25 — Release workflow
+- `.github/workflows/release.yml` publishes the binaries for a tag `v<version>` (`docs/releasing-orchester.md`); `audit.yml` looks for known vulnerabilities every day.
+- CI runs the end-to-end tests in three parts at a time, and builds and tries the CLI on macOS.
+- An error about a delegation token says what the token lacks. `init` and `join` work with a user that needs no password for sudo.
+- `docs/operations.md` says what someone who broke into a node can do.
+- Verified locally: `just check`. The release workflow has not run yet; it needs a first tag.
+- Next: a first release and an installation from it; R4.
