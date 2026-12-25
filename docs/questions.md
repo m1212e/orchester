@@ -434,3 +434,9 @@ Format:
 - Options: (a) a spec is stored as one JSON text inside the operation, and default values are left out: fields can be added later without a migration, and a spec that does not use them keeps its hash, so an upgrade restarts nothing. Deployments made before this have to be deployed once more, as with Q89; (b) a new `Deploy` variant for each change. I'd pick (a), before anything productive stores a deployment.
 - Decided provisionally: (a).
 - Answer: (Felix)
+
+## Q96 — D8 — What `host` and `expose` do
+- Context: Both fields of `port(…)` were read and ignored, and the design names them without saying what they do.
+- Options: (a) `host: 8000` opens port 8000 on the nodes that run a replica, and two containers with the same one run on different nodes. `expose: true` opens the port on every node of the cluster; a node without a replica passes connections on over the overlay, and the container then sees that node as the client. Nobody else can have an exposed port, so a node refuses such a deployment. A port another program on the node serves stays with that program, and `ps` says so. `protocol: Protocol::Udp` for UDP; (b) `expose` only as a note for a firewall. I'd pick (a).
+- Decided provisionally: (a).
+- Answer: (Felix)

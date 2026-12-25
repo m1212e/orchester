@@ -230,7 +230,17 @@ impl Service {
                 allowed_v6,
                 egress,
             } => {
-                crate::firewall::apply_isolation(allowed, allowed_v6, egress).await?;
+                crate::firewall::apply_isolation(allowed, allowed_v6, egress, None).await?;
+                HelperResponse::Done
+            }
+            HelperRequest::ApplyIsolationWithPorts {
+                allowed,
+                allowed_v6,
+                egress,
+                published,
+            } => {
+                crate::firewall::apply_isolation(allowed, allowed_v6, egress, Some(published))
+                    .await?;
                 HelperResponse::Done
             }
             HelperRequest::Exec { id, command } => HelperResponse::Exited {

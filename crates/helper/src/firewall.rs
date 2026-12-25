@@ -2,7 +2,7 @@
 //! orchester`, replaced as a whole with every `ApplyFirewall`.
 
 use crate::net::{OVERLAY_PREFIX, TUN};
-use crate::protocol::{ContainerEgress, Reach};
+use crate::protocol::{ContainerEgress, PublishedPorts, Reach};
 use crate::wireguard::WG;
 use nftables::schema::Nftables;
 use serde_json::{Value, json};
@@ -169,7 +169,7 @@ pub fn ruleset_dual(
 }
 
 /// The /48 the IPv6 counterparts of a cluster's overlay addresses lie in.
-fn overlay_v6(address: Ipv6Addr) -> Value {
+pub(crate) fn overlay_v6(address: Ipv6Addr) -> Value {
     let s = address.segments();
     let network = Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0);
     json!({"prefix": {"addr": network.to_string(), "len": 48}})
@@ -186,11 +186,13 @@ fn egress_set_name(src: IpAddr) -> String {
 /// gets no more than the resolver), and in `postrouting` the source
 /// address translation that lets answers from outside find their way back.
 /// The egress rules only drop, before the rules for the target, so an
-/// allowed address never opens a container of another space.
+/// allowed address never opens a container of another space. `published`
+/// adds the ports of the node that lead to containers.
 pub fn ruleset_isolation(
     allowed: &BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>,
     allowed_v6: &BTreeMap<Ipv6Addr, BTreeSet<Ipv6Addr>>,
     egress: &BTreeMap<Ipv4Addr, ContainerEgress>,
+    published: Option<&PublishedPorts>,
 ) -> Nftables<'static> {
     let base = serde_json::to_value(ruleset_dual(allowed, allowed_v6))
         .expect("a ruleset always serializes");
@@ -358,8 +360,32 @@ pub fn ruleset_isolation(
         .position(|object| object["add"]["rule"]["chain"] == "forward")
         .expect("forward has rules");
     sets.extend(forward);
+    sets.extend(
+        published
+            .map(crate::ports::forward_rules)
+            .unwrap_or_default(),
+    );
     objects.splice(first + 1..first + 1, sets);
     objects.extend(input);
+    // The machine's own loopback address never comes in from outside:
+    // `open_localhost` lifts the kernel's check on these interfaces.
+    for interface in ["oc*", TUN, WG] {
+        objects.push(rule(
+            "prerouting",
+            vec![
+                test("==", json!({"meta": {"key": "iifname"}}), json!(interface)),
+                test(
+                    "==",
+                    ip(any_v4, "daddr"),
+                    json!({"prefix": {"addr": "127.0.0.0", "len": 8}}),
+                ),
+                drop(),
+            ],
+        ));
+    }
+    if let Some(published) = published {
+        objects.extend(crate::ports::nat_chains(published, egress));
+    }
 
     objects.push(json!({"add": {"chain": {
         "family": "inet", "table": TABLE, "name": "postrouting",
@@ -412,10 +438,10 @@ const IPTABLES_DIRS: &[&str] = &["/usr/sbin", "/sbin", "/usr/bin", "/bin"];
 
 /// Lets the containers' packets through a host whose `FORWARD` chain drops
 /// by default, as Docker and ufw set it: this table's own rules decide
-/// about them. Docker keeps `DOCKER-USER` for rules like these.
+/// about them. `interfaces` is their name in iptables' notation. Docker keeps `DOCKER-USER` for rules like these.
 /// `run` runs `iptables` with the arguments and returns its output, or
 /// `None` when it failed.
-fn open_forward_chain(run: impl Fn(&[&str]) -> Option<String>) {
+fn open_forward_chain(interfaces: &str, run: impl Fn(&[&str]) -> Option<String>) {
     let chain = if run(&["-S", "DOCKER-USER"]).is_some() {
         "DOCKER-USER"
     } else if run(&["-S", "FORWARD"])
@@ -426,7 +452,7 @@ fn open_forward_chain(run: impl Fn(&[&str]) -> Option<String>) {
         return;
     };
     for direction in ["-i", "-o"] {
-        let rule = [chain, direction, "oc+", "-j", "ACCEPT"];
+        let rule = [chain, direction, interfaces, "-j", "ACCEPT"];
         let there = run(&[&["-C"], &rule[..]].concat()).is_some();
         if !there && run(&[&["-I"], &rule[..]].concat()).is_none() {
             tracing::warn!(
@@ -438,8 +464,9 @@ fn open_forward_chain(run: impl Fn(&[&str]) -> Option<String>) {
 }
 
 /// [`open_forward_chain`] with the host's `iptables` and `ip6tables`,
-/// where it has them.
-fn open_host_forward_chains() {
+/// where it has them; with `publishes` also what a published port passes on
+/// to other nodes.
+fn open_host_forward_chains(publishes: bool) {
     for name in ["iptables", "ip6tables"] {
         let Some(binary) = IPTABLES_DIRS
             .iter()
@@ -448,7 +475,7 @@ fn open_host_forward_chains() {
         else {
             continue;
         };
-        open_forward_chain(|args| {
+        let run = |args: &[&str]| {
             let output = std::process::Command::new(&binary)
                 .arg("-w")
                 .args(args)
@@ -459,7 +486,11 @@ fn open_host_forward_chains() {
                 .status
                 .success()
                 .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
-        });
+        };
+        open_forward_chain("oc+", run);
+        if publishes {
+            open_forward_chain("orch+", run);
+        }
     }
 }
 
@@ -484,12 +515,21 @@ pub async fn apply_isolation(
     allowed: BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>,
     allowed_v6: BTreeMap<Ipv6Addr, BTreeSet<Ipv6Addr>>,
     egress: BTreeMap<Ipv4Addr, ContainerEgress>,
+    published: Option<PublishedPorts>,
 ) -> anyhow::Result<()> {
     validate(&allowed)?;
     validate_v6(&allowed_v6)?;
     validate_egress(&egress)?;
-    replace_table(move || ruleset_isolation(&allowed, &allowed_v6, &egress)).await?;
-    tokio::task::spawn_blocking(open_host_forward_chains).await?;
+    if let Some(published) = &published {
+        crate::ports::validate(published)?;
+    }
+    let publishes = published.is_some();
+    replace_table(move || ruleset_isolation(&allowed, &allowed_v6, &egress, published.as_ref()))
+        .await?;
+    if publishes {
+        crate::ports::open_localhost()?;
+    }
+    tokio::task::spawn_blocking(move || open_host_forward_chains(publishes)).await?;
     Ok(())
 }
 
@@ -684,6 +724,7 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &egress,
+            None,
         ))
         .unwrap();
         let overlay = json!({"prefix": {"addr": "10.213.0.0", "len": 16}});
@@ -758,6 +799,7 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &egress,
+            None,
         ))
         .unwrap();
         let nat = rules(&ruleset, "postrouting");
@@ -779,7 +821,7 @@ mod tests {
     fn containers_pass_a_host_firewall_that_drops_forwarded_packets() {
         let run = |answers: &'static [(&'static str, &'static str)]| {
             let asked = std::cell::RefCell::new(Vec::new());
-            open_forward_chain(|args| {
+            open_forward_chain("oc+", |args| {
                 let line = args.join(" ");
                 let answer = answers
                     .iter()

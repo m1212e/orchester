@@ -153,6 +153,17 @@ impl ContainerSpec {
                 return Err(format!("`{path}` is both a volume and a file"));
             }
         }
+        let mut published = BTreeSet::new();
+        for port in &self.ports {
+            if port.container == 0 || port.host == Some(0) {
+                return Err("a port is a number from 1 to 65535".to_owned());
+            }
+            if let Some((protocol, number)) = port.published()
+                && !published.insert((protocol, number))
+            {
+                return Err(format!("two ports use {number}/{protocol} of the node"));
+            }
+        }
         self.egress.validate()
     }
 }
@@ -311,14 +322,47 @@ pub enum VolumeMode {
     Dynamic,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Port {
+    /// The port the container listens on.
     pub container: u16,
+    /// The port of the nodes that run a replica which leads to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<u16>,
+    /// Whether every node of the cluster has that port (without `host`: the
+    /// container's own) and passes connections on to a replica.
     #[serde(default, skip_serializing_if = "is_default")]
     pub expose: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub protocol: Protocol,
+}
+
+impl Port {
+    /// The port on the nodes that leads to this one, if any.
+    pub fn published(&self) -> Option<(Protocol, u16)> {
+        let port = self.host.or(self.expose.then_some(self.container))?;
+        Some((self.protocol, port))
+    }
+}
+
+/// The transport of a port.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum Protocol {
+    #[default]
+    Tcp,
+    Udp,
+}
+
+impl std::fmt::Display for Protocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -492,6 +536,7 @@ mod tests {
                 container: 5432,
                 host: None,
                 expose: false,
+                protocol: Protocol::Tcp,
             }],
             resources: Some(ResourceHints {
                 memory_mb: Some(512),

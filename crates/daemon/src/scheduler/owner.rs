@@ -3,11 +3,12 @@
 
 use iroh::PublicKey;
 use state::Snapshot;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use types::{Container, ContainerPath, ContainerSpec, Liveness, NodeState, Pin};
 
 use super::score::{Candidate, choose};
 use crate::health::Capacity;
+use crate::net::ports::{NodePort, taken_by};
 use crate::placement::{FENCING_STEP, Placement};
 use crate::volumes::Homes;
 
@@ -87,6 +88,7 @@ pub(crate) fn plan(
         .values()
         .flat_map(|deployment| deployment.containers.iter());
     let mut deployed = std::collections::BTreeSet::new();
+    let mut ports = PortsInUse::new(snapshot, placements);
     for container in containers {
         let path = container.path();
         deployed.insert(path.clone());
@@ -142,6 +144,9 @@ pub(crate) fn plan(
                     members.contains(&node) && (liveness(node) != Liveness::Dead || sticky_kept)
                 }
             };
+            // Two owners may have given one port of a node to two containers:
+            // the first by name keeps it.
+            let stays = stays && !ports.held_by_another(node, container, |other| other < &path);
             if stays && state_of(node) == NodeState::Draining && leaving.is_none() && !keeps_data {
                 leaving = Some(replica);
             } else if stays {
@@ -158,6 +163,7 @@ pub(crate) fn plan(
                 .iter()
                 .filter(|node| pinned_to.is_none_or(|pinned| **node == pinned))
                 .filter(|node| home.is_none_or(|home| **node == home))
+                .filter(|node| !ports.held_by_another(**node, container, |_| true))
                 .map(|node| {
                     let free = capacity.get(node).copied().unwrap_or_default();
                     Candidate {
@@ -174,6 +180,7 @@ pub(crate) fn plan(
                 Some(node) => {
                     kept.insert(replica, node);
                     take(&mut capacity, node, &container.spec);
+                    ports.hold(node, container);
                     written.push(Placement {
                         container: path.clone(),
                         replica,
@@ -222,6 +229,56 @@ pub(crate) fn plan(
         }
     }
     written
+}
+
+/// Which containers have which ports of which nodes.
+struct PortsInUse(BTreeMap<(PublicKey, NodePort), BTreeSet<ContainerPath>>);
+
+impl PortsInUse {
+    fn new(snapshot: &Snapshot, placements: &[Placement]) -> Self {
+        let containers: BTreeMap<ContainerPath, &Container> = snapshot
+            .deployments
+            .values()
+            .flat_map(|deployment| &deployment.containers)
+            .filter(|container| !container.spec.ports.is_empty())
+            .map(|container| (container.path(), container))
+            .collect();
+        let mut ports = Self(BTreeMap::new());
+        for placement in placements {
+            if let Some(container) = containers.get(&placement.container)
+                && let Some(node) = placement.node_id()
+                && placement.replica < container.spec.replicas
+            {
+                ports.hold(node, container);
+            }
+        }
+        ports
+    }
+
+    fn hold(&mut self, node: PublicKey, container: &Container) {
+        for port in taken_by(&container.spec.ports) {
+            self.0
+                .entry((node, port))
+                .or_default()
+                .insert(container.path());
+        }
+    }
+
+    /// Whether another container that `counts` has a port of `node` that
+    /// `container` needs.
+    fn held_by_another(
+        &self,
+        node: PublicKey,
+        container: &Container,
+        counts: impl Fn(&ContainerPath) -> bool,
+    ) -> bool {
+        let path = container.path();
+        taken_by(&container.spec.ports).any(|port| {
+            self.0
+                .get(&(node, port))
+                .is_some_and(|holders| holders.iter().any(|other| *other != path && counts(other)))
+        })
+    }
 }
 
 /// The asleep members to wake for the containers in `unplaced` (D14.5):
@@ -758,6 +815,53 @@ mod tests {
         );
 
         assert_eq!(written, Vec::new());
+    }
+
+    #[test]
+    fn containers_with_the_same_host_port_run_on_different_nodes() {
+        let (members, _) = members();
+        let mut snapshot = snapshot(1);
+        let deployment = snapshot.deployments.values_mut().next().unwrap();
+        deployment.containers[0].spec.ports = vec![types::Port {
+            container: 80,
+            host: Some(80),
+            expose: false,
+            protocol: Default::default(),
+        }];
+        let mut other = deployment.containers[0].clone();
+        other.name = "api".to_owned();
+        deployment.containers.push(other);
+        let plan_all = |placements: &[Placement]| -> Vec<Placement> {
+            members
+                .iter()
+                .flat_map(|own| {
+                    plan(
+                        &snapshot,
+                        placements,
+                        &all_alive,
+                        &capacity(&members),
+                        &members,
+                        *own,
+                        true,
+                        &BTreeMap::new(),
+                        &BTreeMap::new(),
+                        &Homes::default(),
+                    )
+                })
+                .collect()
+        };
+
+        // Both ended up on one node: `web` leaves, whoever owns it.
+        let api = Placement {
+            container: path("api"),
+            ..placed(0, members[0], 1, members[0])
+        };
+        let written = plan_all(&[api.clone(), placed(0, members[0], 1, members[0])]);
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert_eq!(written[0].container, path("web"));
+        assert_ne!(written[0].node_id().unwrap(), members[0]);
+        // Apart they stay.
+        assert_eq!(plan_all(&[api, placed(0, members[1], 1, members[0])]), []);
     }
 
     #[test]

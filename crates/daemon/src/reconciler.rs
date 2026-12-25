@@ -288,10 +288,14 @@ impl Attachment {
     }
 
     /// Puts the firewall rules for the replica in place.
-    async fn guard(&self, key: &Key, egress: Egress) -> Result<(), RuntimeError> {
+    async fn guard(&self, key: &Key, spec: &ContainerSpec) -> Result<(), RuntimeError> {
+        if let Some(trouble) = self.firewall.port_trouble(&key.0, &spec.ports).await {
+            return Err(RuntimeError::Other(trouble));
+        }
         let local = crate::net::firewall::Local {
-            space: key.0.space.clone(),
-            egress,
+            path: key.0.clone(),
+            egress: spec.egress.clone(),
+            ports: spec.ports.clone(),
         };
         self.firewall
             .admit(self.address, local)
@@ -525,7 +529,7 @@ async fn bring_up(
             node.runtime.create_container(&id, &spec).await?;
             // Never a moment without its rules (D6.5).
             if let Some(network) = &network {
-                network.guard(&key, desired.spec.egress.clone()).await?;
+                network.guard(&key, &desired.spec).await?;
             }
             node.runtime.start_container(&id).await
         }
@@ -820,16 +824,17 @@ impl Reconciler {
             .running
             .iter()
             .filter_map(|(key, running)| {
-                let egress = desired
+                let spec = desired
                     .iter()
                     .find(|d| d.container == key.0 && d.replica == key.1)
                     .filter(|d| spec_hash(&d.spec) == running.spec_hash)
-                    .map_or(Egress::Overlay, |d| d.spec.egress.clone());
-                let space = key.0.space.clone();
-                Some((
-                    self.addresses.get(key)?,
-                    crate::net::firewall::Local { space, egress },
-                ))
+                    .map(|d| &d.spec);
+                let local = crate::net::firewall::Local {
+                    path: key.0.clone(),
+                    egress: spec.map_or(Egress::Overlay, |spec| spec.egress.clone()),
+                    ports: spec.map(|spec| spec.ports.clone()).unwrap_or_default(),
+                };
+                Some((self.addresses.get(key)?, local))
             })
             .collect();
         firewall.begin(local);

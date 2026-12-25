@@ -10,6 +10,7 @@ pub mod firewall;
 pub mod logs;
 pub mod net;
 pub mod oci;
+pub mod ports;
 pub mod programs;
 pub mod protocol;
 pub mod release;
