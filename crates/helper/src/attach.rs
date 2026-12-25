@@ -89,6 +89,11 @@ fn known(id: &HelperContainerId) -> anyhow::Result<Volumes> {
     }
 }
 
+/// Whether the volume of this name that the container has is replicated.
+pub fn is_replicated(id: &HelperContainerId, name: &str) -> anyhow::Result<bool> {
+    Ok(known(id)?.iter().any(|(known, _)| known == name))
+}
+
 /// Attaches the replicated volumes of a container that is about to be made.
 pub async fn attach_for(
     id: &HelperContainerId,

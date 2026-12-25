@@ -163,7 +163,9 @@ impl Service {
             HelperRequest::DeleteVolume { id, name } => {
                 containerd::validate_id(&id)?;
                 anyhow::ensure!(
-                    !containerd().await?.exists(&id).await?,
+                    // What a volume left here before it was replicated is
+                    // not what the container uses.
+                    attach::is_replicated(&id, &name)? || !containerd().await?.exists(&id).await?,
                     "{id} still uses its volumes; undeploy it first"
                 );
                 blocking(move || crate::volumes::delete(&id, &name)).await?;

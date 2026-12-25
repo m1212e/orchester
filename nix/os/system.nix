@@ -128,6 +128,10 @@ in
   # later.
   boot.kernelModules = [
     "br_netfilter"
+    # Replicated volumes: ext4 on a loop device on a file of FUSE.
+    "ext4"
+    "fuse"
+    "loop"
     "nf_conntrack"
     "nf_tables"
     "nft_chain_nat"

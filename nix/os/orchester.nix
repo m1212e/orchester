@@ -44,6 +44,8 @@ in
     inherit user uid;
     ip = "${pkgs.iproute2}/bin/ip";
     nft = "${pkgs.nftables}/bin/nft";
+    mkfs_ext4 = "${pkgs.e2fsprogs}/bin/mkfs.ext4";
+    resize2fs = "${pkgs.e2fsprogs}/bin/resize2fs";
   };
 
   # Not `StateDirectory` of the daemon alone: the node is set up in there
@@ -63,6 +65,8 @@ in
     environment.RUST_LOG = "info";
     serviceConfig = {
       ExecStart = "${orchester}/bin/orchester helper";
+      # The processes that serve replicated volumes go on without it.
+      KillMode = "process";
       Restart = "always";
       RestartSec = 2;
     };

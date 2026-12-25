@@ -228,3 +228,20 @@ fn the_data_of_a_volume_on_one_node_moves_into_a_replicated_one() {
         .expect_success();
     eventually_all_in_sync(&cluster, now);
 }
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn a_cluster_that_lost_its_power_finds_the_data_again() {
+    let (cluster, node) = running("replicated-power", REPLICATED);
+    eventually_all_in_sync(&cluster, node);
+
+    for n in 1..=3 {
+        cluster.stop(n);
+    }
+    for n in 1..=3 {
+        cluster.start_machine(n);
+    }
+
+    let now = eventually_starts(&cluster, "node1", 2, None);
+    eventually_all_in_sync(&cluster, now);
+}

@@ -29,11 +29,13 @@ pub async fn request(socket: &Path, request: &HelperRequest) -> anyhow::Result<H
 fn time_limit(request: &HelperRequest) -> Duration {
     const USUAL: Duration = Duration::from_secs(60);
     match request {
-        // Creating a container may pull the image into its namespace.
+        // Creating a container may pull the image into its namespace, and
+        // copy the data of a volume that is replicated from now on.
         // A new system is about 500 MB to write.
         HelperRequest::PullImage { .. }
         | HelperRequest::PullPrivateImage { .. }
         | HelperRequest::CreateContainer { .. }
+        | HelperRequest::CreateWithMounts { .. }
         | HelperRequest::InstallSystem { .. } => Duration::from_secs(30 * 60),
         HelperRequest::Stop { timeout_secs, .. } => {
             USUAL + Duration::from_secs((*timeout_secs).into())
