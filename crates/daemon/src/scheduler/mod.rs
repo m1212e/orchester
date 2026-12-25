@@ -74,7 +74,7 @@ async fn plan_once(
             tracker.liveness(member)
         }
     };
-    let homes = crate::volumes::Homes::new(&node.registry.reports().await?);
+    let homes = crate::volumes::Homes::read(&node.registry).await?;
     let written = owner::plan(
         &snapshot,
         &placements,

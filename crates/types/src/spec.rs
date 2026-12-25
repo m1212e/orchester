@@ -183,19 +183,6 @@ impl ContainerSpec {
             .any(|volume| volume.mode == VolumeMode::Static)
     }
 
-    /// What this version of orchester reads but cannot do yet. A container
-    /// that asks for it must not start as if it had not.
-    pub fn unsupported(&self) -> Option<String> {
-        let volume = self
-            .volumes
-            .iter()
-            .find(|volume| volume.mode == VolumeMode::Dynamic)?;
-        Some(format!(
-            "volume `{}`: orchester cannot replicate volumes yet; use VolumeMode::Static, which keeps the data on one node",
-            volume.name
-        ))
-    }
-
     /// Checks what a proxy's environment tells orchester.
     fn validate_backend(&self) -> Result<(), String> {
         let plain = |b: u8| b.is_ascii_alphanumeric() || b"@.-_+".contains(&b);
@@ -379,8 +366,14 @@ pub struct VolumeSpec {
     pub mount: String,
     #[serde(default, skip_serializing_if = "is_default")]
     pub mode: VolumeMode,
+    /// On how many nodes a replicated volume has its data; 3 if not given,
+    /// and at most as many as there are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replicas: Option<u32>,
+    /// How large a replicated volume may get; 10 if not given. It takes
+    /// only the space of what is in it, and can grow but not shrink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_gb: Option<u32>,
     /// The directory on the node a static volume mounts, instead of one
     /// orchester makes. Needs the `host-access` right, and the node's
     /// administrator has to allow it.
@@ -390,7 +383,21 @@ pub struct VolumeSpec {
     pub read_only: bool,
 }
 
+/// The largest a replicated volume may be: the largest file of ext4, where
+/// most nodes keep the copies.
+const MAX_VOLUME_GB: u32 = 16_000;
+
 impl VolumeSpec {
+    /// On how many nodes a replicated volume has its data.
+    pub fn copies(&self) -> u32 {
+        self.replicas.unwrap_or(3)
+    }
+
+    /// How large a replicated volume may get.
+    pub fn size_gb(&self) -> u32 {
+        self.size_gb.unwrap_or(10)
+    }
+
     fn validate(&self) -> Result<(), String> {
         let name = &self.name;
         if !crate::is_valid_segment(name) {
@@ -399,6 +406,17 @@ impl VolumeSpec {
             ));
         }
         check_mount_target(&self.mount).map_err(|e| format!("volume `{name}`: mount {e}"))?;
+        if self.mode == VolumeMode::Static && (self.replicas.is_some() || self.size_gb.is_some()) {
+            return Err(format!(
+                "volume `{name}`: `replicas` and `size_gb` are for replicated volumes: add `mode: VolumeMode::Dynamic`"
+            ));
+        }
+        if !(1..=9).contains(&self.copies()) {
+            return Err(format!("volume `{name}`: replicas is 1 to 9"));
+        }
+        if !(1..=MAX_VOLUME_GB).contains(&self.size_gb()) {
+            return Err(format!("volume `{name}`: size_gb is 1 to {MAX_VOLUME_GB}"));
+        }
         let Some(host_path) = &self.host_path else {
             return Ok(());
         };
@@ -804,8 +822,9 @@ mod tests {
                 name: "pgdata".to_owned(),
                 mount: "/var/lib/postgresql/data".to_owned(),
                 mode: VolumeMode::Static,
-                replicas: Some(2),
+                replicas: None,
                 host_path: Some("/srv/pgdata".to_owned()),
+                size_gb: None,
                 read_only: true,
             }],
             env: BTreeMap::from([("POSTGRES_DB".to_owned(), "myapp".to_owned())]),
@@ -1014,6 +1033,7 @@ mod tests {
             mode: VolumeMode::Static,
             replicas: None,
             host_path: None,
+            size_gb: None,
             read_only: false,
         };
         let with = |volumes: Vec<VolumeSpec>, files: &[&str]| {
@@ -1048,11 +1068,25 @@ mod tests {
     }
 
     #[test]
-    fn a_replicated_volume_is_named_as_unsupported() {
+    fn a_replicated_volume_has_a_number_of_copies_and_a_size() {
         let mut spec = spec();
-        assert_eq!(spec.unsupported(), None);
+        spec.volumes[0].host_path = None;
         spec.volumes[0].mode = VolumeMode::Dynamic;
-        assert!(spec.unsupported().unwrap().contains("`pgdata`"));
+        spec.validate().unwrap();
+        assert!(!spec.keeps_data(), "it is not bound to one node");
+        assert_eq!(spec.volumes[0].copies(), 3);
+        assert_eq!(spec.volumes[0].size_gb(), 10);
+
+        for (replicas, size_gb) in [(Some(0), None), (Some(10), None), (None, Some(0))] {
+            spec.volumes[0].replicas = replicas;
+            spec.volumes[0].size_gb = size_gb;
+            assert!(spec.validate().is_err(), "{replicas:?}, {size_gb:?}");
+        }
+        spec.volumes[0].replicas = None;
+        spec.volumes[0].mode = VolumeMode::Static;
+        spec.volumes[0].size_gb = Some(5);
+        let error = spec.validate().unwrap_err().to_string();
+        assert!(error.contains("VolumeMode::Dynamic"), "{error}");
     }
 
     #[test]

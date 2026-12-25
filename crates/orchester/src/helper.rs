@@ -25,6 +25,8 @@ Type=simple
 ExecStart={exec_start}
 Restart=always
 RestartSec=2
+# The processes that serve replicated volumes outlive the helper.
+KillMode=process
 Environment=RUST_LOG=info
 
 [Install]

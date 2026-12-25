@@ -194,37 +194,6 @@ pub enum HelperRequest {
         file: String,
         contents: String,
     },
-    /// Mounts a replicated volume for containers to use as
-    /// `VolumeSource::Replicated`. Does nothing if it is already.
-    AttachVolume(ReplicatedVolume),
-    /// Unmounts a replicated volume and lets go of it.
-    DetachVolume {
-        id: HelperContainerId,
-        name: String,
-    },
-    /// Asks for the replicated volumes that are attached, answered with
-    /// `AttachedVolumes`.
-    ListAttached,
-}
-
-/// A volume with copies on several nodes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReplicatedVolume {
-    pub id: HelperContainerId,
-    pub name: String,
-    pub size_bytes: u64,
-    /// The daemon's socket for the process that serves the volume.
-    pub socket: String,
-    /// The daemon's directory for this node's copy.
-    pub dir: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AttachedVolume {
-    pub id: HelperContainerId,
-    pub name: String,
-    /// False once its process has ended: containers get errors then.
-    pub usable: bool,
 }
 
 /// What a container sees besides its image.
@@ -253,8 +222,19 @@ pub enum VolumeSource {
     HostPath(String),
     /// A directory with these files, which `WriteConfig` replaces.
     Config(BTreeMap<String, String>),
-    /// A replicated volume that is attached.
-    Replicated,
+    /// On a disk with copies on other nodes. It is mounted before the
+    /// container is made, and let go of once it is deleted.
+    Replicated(ReplicatedSource),
+}
+
+/// Where a replicated volume comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicatedSource {
+    pub size_bytes: u64,
+    /// The daemon's socket for the process that serves the volume.
+    pub socket: String,
+    /// The daemon's directory for this node's copy.
+    pub dir: String,
 }
 
 /// A volume with data on this node.
@@ -372,9 +352,6 @@ pub enum HelperResponse {
     /// The volumes with data on this node.
     Volumes {
         volumes: Vec<StoredVolume>,
-    },
-    AttachedVolumes {
-        volumes: Vec<AttachedVolume>,
     },
 }
 

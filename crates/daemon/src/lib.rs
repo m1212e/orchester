@@ -29,6 +29,7 @@ mod reconciler;
 mod relay;
 pub mod releases;
 pub mod removal;
+mod replication;
 mod rollout;
 pub mod rotation;
 pub mod runtime;
@@ -129,7 +130,8 @@ pub async fn run_until(
 ) -> anyhow::Result<()> {
     let runtime: Arc<dyn ContainerRuntime> = match config.runtime {
         orchester_config::Runtime::Containerd => {
-            Arc::new(runtime::HelperRuntime::new(helper::SOCKET))
+            let volumes = replication::Paths::new(config);
+            Arc::new(runtime::HelperRuntime::new(helper::SOCKET).with_volumes(volumes))
         }
         orchester_config::Runtime::Podman => {
             anyhow::bail!("The podman runtime is not supported yet")
@@ -266,6 +268,7 @@ async fn run_until_on(
     let (tun_tx, tun_rx) = tokio::sync::watch::channel(None);
     let (subnets_tx, subnets_rx) = tokio::sync::watch::channel(Default::default());
     let net_protocol = net::forward::NetProtocol::default();
+    let volume_protocol = replication::VolumeProtocol::default();
     let (power, waker) = power::select(power::Host::read().mac).await;
     let v6_prefix = net::v6::cluster_prefix(&cluster_id);
     let node = Node {
@@ -294,6 +297,7 @@ async fn run_until_on(
         net_paths: Arc::default(),
         net_relay: Arc::default(),
         forwarder: net_protocol.forwarder.clone(),
+        volumes: volume_protocol.clone(),
         secrets: secrets::SecretsKeys::new(registry_key.clone()),
         own_records: Arc::new(tokio::sync::watch::channel(Vec::new()).0),
         zone: Arc::default(),
@@ -407,6 +411,7 @@ async fn run_until_on(
         .accept(client::ALPN, ClientProtocol::new(info, node.clone()))
         .accept(ALPN, PeerProtocol)
         .accept(net::forward::ALPN, net_protocol.clone())
+        .accept(replication::ALPN, volume_protocol.clone())
         .accept(BLOBS_ALPN, BlobsProtocol::new(&blobs, None))
         .accept(GOSSIP_ALPN, gossip)
         .accept(DOCS_ALPN, docs.clone())
@@ -496,6 +501,11 @@ async fn run_until_on(
     tokio::spawn(power::warn_unready(node.clone()));
     tokio::spawn(power::idle::run(node.clone()));
     tokio::spawn(power::wake::run(node.clone(), cluster_id));
+    tokio::spawn(replication::run(
+        node.clone(),
+        replication::Paths::new(config),
+        volume_protocol,
+    ));
     tokio::spawn(scheduler::run(node.clone()));
     let reconciling = tokio::spawn(reconciler::run(node.clone()));
     tokio::spawn(net::firewall::keep(node.clone()));

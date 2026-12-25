@@ -87,6 +87,8 @@ pub struct RunVolume {
     /// The directory of the node to mount; `None`: one the runtime keeps
     /// for the container's replica under the volume's name.
     pub host_path: Option<String>,
+    /// Its size, if it has copies on other nodes.
+    pub replicated_gb: Option<u32>,
 }
 
 /// The data of a volume the runtime keeps, whether or not its container is

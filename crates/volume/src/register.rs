@@ -61,6 +61,11 @@ pub enum Answer {
 }
 
 impl Acceptor {
+    /// What it accepted last. It may not count.
+    pub fn accepted(&self) -> Option<&Accepted> {
+        self.accepted.as_ref()
+    }
+
     pub fn answer(&mut self, ask: Ask) -> Answer {
         let refused = Answer::Refused {
             promised: self.promised,

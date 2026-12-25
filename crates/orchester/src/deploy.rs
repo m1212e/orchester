@@ -21,12 +21,6 @@ pub struct DeployArgs {
 
 pub async fn handle(args: &DeployArgs, config: &AppConfig) -> anyhow::Result<()> {
     let containers = evaluate(&args.path).context("Not deployed")?;
-    let unsupported = unsupported(&containers);
-    anyhow::ensure!(
-        unsupported.is_empty(),
-        "Not deployed: {}",
-        unsupported.join("\n")
-    );
     let root = root_of(&args.path)?;
 
     let (hash, status) = ops::submit(
@@ -59,17 +53,6 @@ pub(crate) fn evaluate(path: &Path) -> anyhow::Result<Vec<types::Container>> {
         }
         anyhow::anyhow!("{} errors in {}", errors.len(), path.display())
     })
-}
-
-/// What the containers ask for that this version of orchester cannot do.
-pub(crate) fn unsupported(containers: &[types::Container]) -> Vec<String> {
-    containers
-        .iter()
-        .filter_map(|container| {
-            let reason = container.spec.unsupported()?;
-            Some(format!("{}: {reason}", container.path()))
-        })
-        .collect()
 }
 
 /// The root space: the directory's name, as `compose::evaluate` takes it.

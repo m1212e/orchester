@@ -1346,6 +1346,7 @@ dependencies = [
  "tracing",
  "tun-rs",
  "types",
+ "volume",
  "zbus",
  "zeroize",
 ]

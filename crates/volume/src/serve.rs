@@ -33,10 +33,14 @@ pub struct Task {
 pub enum Progress {
     /// The disk can be used. With `formatted` false it is empty, and the
     /// process waits for a `()` once it has a file system.
-    Ready { formatted: bool },
+    Ready {
+        formatted: bool,
+    },
     /// The file system is known to the cluster.
     Formatted,
-    Failed { message: String },
+    Failed {
+        message: String,
+    },
 }
 
 /// How long an earlier process for the volume may take to end.

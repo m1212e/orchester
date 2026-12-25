@@ -158,11 +158,11 @@ pub(crate) fn plan(
                 continue;
             }
             let previous = existing.get(&replica).copied();
-            let home = homes.of(&path, replica, &container.spec, None);
+            let homes = homes.all_of(&path, replica, &container.spec, None);
             let candidates: Vec<Candidate> = open
                 .iter()
                 .filter(|node| pinned_to.is_none_or(|pinned| **node == pinned))
-                .filter(|node| home.is_none_or(|home| **node == home))
+                .filter(|node| homes.as_ref().is_none_or(|homes| homes.contains(*node)))
                 .filter(|node| !ports.held_by_another(**node, container, |_| true))
                 .map(|node| {
                     let free = capacity.get(node).copied().unwrap_or_default();
@@ -314,11 +314,18 @@ pub(crate) fn to_wake(
                 }
             }
             Some(Err(_)) => {}
-            Some(Ok(None)) | None if container.spec.keeps_data() => {
+            Some(Ok(None)) | None
+                if container.spec.keeps_data()
+                    || (0..container.spec.replicas).any(|replica| {
+                        let homes = homes.all_of(&path, replica, &container.spec, None);
+                        homes.is_some()
+                    }) =>
+            {
+                // One of the nodes with the data of each replica.
                 wake.extend(
                     (0..container.spec.replicas)
-                        .filter_map(|replica| homes.of(&path, replica, &container.spec, None))
-                        .filter(|home| asleep.contains(home)),
+                        .filter_map(|replica| homes.all_of(&path, replica, &container.spec, None))
+                        .filter_map(|nodes| nodes.into_iter().find(|node| asleep.contains(node))),
                 );
             }
             Some(Ok(None)) | None => {
@@ -877,20 +884,24 @@ mod tests {
             mode: Default::default(),
             replicas: None,
             host_path: None,
+            size_gb: None,
             read_only: false,
         }];
-        let homes = Homes::new(&BTreeMap::from([(
-            home,
-            crate::volumes::NodeVolumes {
-                node_id: *home.as_bytes(),
-                volumes: vec![crate::volumes::HeldVolume {
-                    container: path("web"),
-                    replica: 0,
-                    name: "data".to_owned(),
-                    modified_ms: 1,
-                }],
-            },
-        )]));
+        let homes = Homes::new(
+            &BTreeMap::from([(
+                home,
+                crate::volumes::NodeVolumes {
+                    node_id: *home.as_bytes(),
+                    volumes: vec![crate::volumes::HeldVolume {
+                        container: path("web"),
+                        replica: 0,
+                        name: "data".to_owned(),
+                        modified_ms: 1,
+                    }],
+                },
+            )]),
+            &BTreeMap::new(),
+        );
         let plan_with = |placements: &[Placement], state: NodeState, home_dead: bool| {
             plan(
                 &snapshot,

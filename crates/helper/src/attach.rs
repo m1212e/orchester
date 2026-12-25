@@ -23,12 +23,15 @@ use volume::serve::{Progress, Task};
 use volume::{VolumeId, wire};
 
 use crate::programs;
-use crate::protocol::{AttachedVolume, HelperContainerId, ReplicatedVolume};
+use crate::protocol::{HelperContainerId, HelperMounts, ReplicatedSource, VolumeSource};
 
 /// Where volumes are mounted:
 /// `<namespace>/<container>-<replica>/<volume>/{disk,files,process}`. It is
 /// empty after the machine starts.
 const ATTACHED_DIR: &str = "/run/orchester-volumes";
+/// Which replicated volumes a container has, to attach them again when it
+/// starts again: `<hash of the container>`.
+const KNOWN_DIR: &str = "/var/lib/orchester-helper/replicated";
 
 /// How long the process may take to get hold of the volume.
 const START: Duration = Duration::from_secs(60);
@@ -71,29 +74,115 @@ pub(crate) fn files(id: &HelperContainerId, name: &str) -> anyhow::Result<PathBu
     Ok(files)
 }
 
+type Volumes = Vec<(String, ReplicatedSource)>;
+
+fn known_path(id: &HelperContainerId) -> PathBuf {
+    Path::new(KNOWN_DIR).join(id.hash())
+}
+
+/// The replicated volumes of a container.
+fn known(id: &HelperContainerId) -> anyhow::Result<Volumes> {
+    match std::fs::read(known_path(id)) {
+        Ok(bytes) => Ok(postcard::from_bytes(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Attaches the replicated volumes of a container that is about to be made.
+pub async fn attach_for(
+    id: &HelperContainerId,
+    mounts: &HelperMounts,
+    uid: u32,
+) -> anyhow::Result<()> {
+    let volumes: Volumes = mounts
+        .volumes
+        .iter()
+        .filter_map(|volume| match &volume.source {
+            VolumeSource::Replicated(source) => Some((volume.name.clone(), source.clone())),
+            _ => None,
+        })
+        .collect();
+    if volumes.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(KNOWN_DIR)?;
+    std::fs::write(known_path(id), postcard::to_allocvec(&volumes)?)?;
+    let attached = attach_again(id, uid).await;
+    if attached.is_err()
+        && let Err(e) = detach_all(id).await
+    {
+        tracing::warn!("could not detach the volumes of {id}: {e:#}");
+    }
+    attached
+}
+
+/// Attaches the replicated volumes of a container that are not.
+pub async fn attach_again(id: &HelperContainerId, uid: u32) -> anyhow::Result<()> {
+    for (name, source) in known(id)? {
+        attach(id, &name, &source, uid)
+            .await
+            .with_context(|| format!("Could not attach the volume {name}"))?;
+    }
+    Ok(())
+}
+
+/// Detaches the volumes of a container that is gone.
+pub async fn detach_all(id: &HelperContainerId) -> anyhow::Result<()> {
+    let volumes = known(id)?;
+    for (name, _) in &volumes {
+        detach(&Paths::of(id, name))
+            .await
+            .with_context(|| format!("Could not detach the volume {name}"))?;
+    }
+    match std::fs::remove_file(known_path(id)) {
+        Err(e) if !volumes.is_empty() => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the container's replicated volumes can be used. One whose
+/// process has ended gives only errors.
+pub async fn are_usable(id: &HelperContainerId) -> anyhow::Result<bool> {
+    for (name, _) in known(id)? {
+        if !is_attached(&Paths::of(id, &name)).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+async fn is_attached(paths: &Paths) -> anyhow::Result<bool> {
+    Ok(is_mounted(&paths.files)? && is_alive(&paths.disk).await)
+}
+
 /// Mounts a volume, unless it is already.
-pub async fn attach(volume: ReplicatedVolume, uid: u32) -> anyhow::Result<()> {
-    let ReplicatedVolume { id, name, .. } = &volume;
-    anyhow::ensure!(
-        types::is_valid_segment(name),
-        "{name:?} is not a valid volume name"
-    );
+async fn attach(
+    id: &HelperContainerId,
+    name: &str,
+    source: &ReplicatedSource,
+    uid: u32,
+) -> anyhow::Result<()> {
     let paths = Paths::of(id, name);
-    if is_mounted(&paths.files)? && is_alive(&paths.disk).await {
+    if is_attached(&paths).await? {
         return Ok(());
     }
     // What a process that died left, or an attempt that was cut short.
     take_down(&paths, MntFlags::MNT_DETACH).await?;
-    let attached = set_up(&volume, &paths, uid)
-        .await
-        .with_context(|| format!("Could not attach the volume {name}"));
+    let attached = set_up(id, name, source, &paths, uid).await;
     if attached.is_err() {
         take_down(&paths, MntFlags::MNT_DETACH).await?;
     }
     attached
 }
 
-async fn set_up(volume: &ReplicatedVolume, paths: &Paths, uid: u32) -> anyhow::Result<()> {
+async fn set_up(
+    id: &HelperContainerId,
+    name: &str,
+    source: &ReplicatedSource,
+    paths: &Paths,
+    uid: u32,
+) -> anyhow::Result<()> {
     std::fs::create_dir_all(&paths.files)?;
     std::fs::set_permissions(ATTACHED_DIR, std::fs::Permissions::from_mode(0o700))?;
     File::create(&paths.disk)?;
@@ -121,15 +210,16 @@ async fn set_up(volume: &ReplicatedVolume, paths: &Paths, uid: u32) -> anyhow::R
     )
     .context("Could not mount the disk")?;
     let (own, other) = std::os::unix::net::UnixStream::pair()?;
-    spawn(other, fuse.into(), lock, user.uid, user.gid)?;
+    let needs = [source.socket.clone().into(), source.dir.clone().into()];
+    spawn(other, fuse.into(), lock, user.uid, user.gid, needs).await?;
 
     own.set_nonblocking(true)?;
     let mut process = UnixStream::from_std(own)?;
     let task = Task {
-        volume: VolumeId(format!("{}/{}", volume.id, volume.name)),
-        socket: volume.socket.clone().into(),
-        dir: volume.dir.clone().into(),
-        size_bytes: volume.size_bytes,
+        volume: VolumeId(format!("{id}/{name}")),
+        socket: source.socket.clone().into(),
+        dir: source.dir.clone().into(),
+        size_bytes: source.size_bytes,
     };
     wire::send(&mut process, &task).await?;
     let formatted = match answer(&mut process).await? {
@@ -158,9 +248,13 @@ async fn set_up(volume: &ReplicatedVolume, paths: &Paths, uid: u32) -> anyhow::R
         // It may be meant to be larger now.
         let mut resize = tokio::process::Command::new(programs::resize2fs()?);
         if let Err(e) = run(resize.arg(&device)).await {
-            tracing::warn!("the volume {} keeps its size: {e:#}", volume.name);
+            tracing::warn!("{:?} keeps its size: {e:#}", task.volume);
         }
     } else {
+        let (id, name) = (id.clone(), name.to_owned());
+        let files = paths.files.clone();
+        tokio::task::spawn_blocking(move || crate::volumes::adopt(&id, &name, &files)).await??;
+        // Only now it has its first data. Before, it would start over.
         wire::send(&mut process, &()).await?;
         answer(&mut process).await?;
     }
@@ -195,13 +289,80 @@ async fn run(command: &mut tokio::process::Command) -> anyhow::Result<()> {
 }
 
 /// Starts the process that serves a volume, as the daemon's user.
-fn spawn(
+async fn spawn(
     control: std::os::unix::net::UnixStream,
     fuse: OwnedFd,
     lock: File,
     uid: Uid,
     gid: Gid,
+    needs: [PathBuf; 2],
 ) -> anyhow::Result<()> {
+    let mut command = process(control, &fuse, &lock, uid, gid);
+    let (started, answer) = tokio::sync::oneshot::channel();
+    // A thread of its own: the new mount namespace is only for the process.
+    std::thread::spawn(move || {
+        let child = without_mounts(&needs)
+            .context("Could not hide the containers' mounts from it")
+            .and_then(|()| Ok(command.spawn()?));
+        drop((fuse, lock));
+        match child {
+            Ok(mut child) => {
+                // Containers lose their files without it.
+                let _ = std::fs::write(format!("/proc/{}/oom_score_adj", child.id()), "-900");
+                let _ = started.send(Ok(()));
+                let _ = child.wait();
+            }
+            Err(e) => {
+                let _ = started.send(Err(e));
+            }
+        }
+    });
+    answer
+        .await?
+        .context("Could not start the process that serves the volume")
+}
+
+/// Gives this thread a mount namespace without the mounts under `/run`, but
+/// with those that `needs` are on.
+///
+/// The process that serves a volume must not have the volume mounted: if it
+/// were the last one to, as when a machine is shut down, the kernel would
+/// unmount the volume while the process ends, and wait for it forever. And
+/// it must not keep the mounts of containers that end before it.
+fn without_mounts(needs: &[PathBuf]) -> anyhow::Result<()> {
+    use nix::sched::{CloneFlags, unshare};
+
+    unshare(CloneFlags::CLONE_FS | CloneFlags::CLONE_NEWNS)?;
+    let private = MsFlags::MS_REC | MsFlags::MS_PRIVATE;
+    mount(None::<&str>, "/", None::<&str>, private, None::<&str>)?;
+    let mounts = std::fs::read_to_string("/proc/thread-self/mountinfo")?;
+    let paths = mounts.lines().filter_map(|line| line.split(' ').nth(4));
+    // Later mounts may lie on earlier ones.
+    for path in paths.collect::<Vec<_>>().into_iter().rev() {
+        let path = Path::new(path);
+        if path.starts_with("/run")
+            && path != Path::new("/run")
+            && !needs.iter().any(|needed| needed.starts_with(path))
+        {
+            match umount2(path, MntFlags::MNT_DETACH) {
+                // Gone with the one it was on.
+                Ok(()) | Err(nix::errno::Errno::EINVAL | nix::errno::Errno::ENOENT) => {}
+                Err(e) => return Err(e).with_context(|| format!("unmount {}", path.display())),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The command of the process that serves a volume. `fuse` and `lock` have
+/// to stay open until it runs.
+fn process(
+    control: std::os::unix::net::UnixStream,
+    fuse: &OwnedFd,
+    lock: &File,
+    uid: Uid,
+    gid: Gid,
+) -> std::process::Command {
     // Not a path: after an upgrade another version may lie there.
     let mut command = std::process::Command::new("/proc/self/exe");
     command
@@ -235,13 +396,7 @@ fn spawn(
     };
     // SAFETY: only system calls.
     unsafe { command.pre_exec(prepare) };
-    let mut child = command
-        .spawn()
-        .context("Could not start the process that serves the volume")?;
-    // Containers lose their files without it.
-    let _ = std::fs::write(format!("/proc/{}/oom_score_adj", child.id()), "-900");
-    std::thread::spawn(move || child.wait());
-    Ok(())
+    command
 }
 
 /// A free loop device for the file, open.
@@ -286,8 +441,12 @@ fn loop_device(file: &Path) -> anyhow::Result<(PathBuf, File)> {
         if !std::fs::metadata(&path).is_ok_and(|m| m.file_type().is_block_device()) {
             // Without udev nobody makes it.
             let device = nix::sys::stat::makedev(MAJOR, number as u64);
-            match nix::sys::stat::mknod(&path, SFlag::S_IFBLK, Mode::from_bits_truncate(0o600), device)
-            {
+            match nix::sys::stat::mknod(
+                &path,
+                SFlag::S_IFBLK,
+                Mode::from_bits_truncate(0o600),
+                device,
+            ) {
                 Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
                 Err(e) => return Err(e).with_context(|| format!("Could not make {path:?}")),
             }
@@ -315,21 +474,14 @@ fn loop_device(file: &Path) -> anyhow::Result<(PathBuf, File)> {
 
 /// Unmounts a volume and waits until its last writes are on the other
 /// nodes, so that one of them can go on with it.
-pub async fn detach(id: &HelperContainerId, name: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        types::is_valid_segment(name),
-        "{name:?} is not a valid volume name"
-    );
-    let paths = Paths::of(id, name);
+async fn detach(paths: &Paths) -> anyhow::Result<()> {
     if !paths.dir.exists() {
         return Ok(());
     }
-    take_down(&paths, MntFlags::empty())
+    take_down(paths, MntFlags::empty()).await?;
+    wait_for_process(paths, END)
         .await
-        .with_context(|| format!("Could not detach the volume {name}"))?;
-    wait_for_process(&paths, END)
-        .await
-        .with_context(|| format!("The volume {name} still sends its last changes"))?;
+        .context("It still sends its last changes to other nodes")?;
     std::fs::remove_dir_all(&paths.dir)?;
     for dir in paths.dir.ancestors().skip(1).take(2) {
         // Only if nothing else is in it.
@@ -348,8 +500,7 @@ async fn take_down(paths: &Paths, flags: MntFlags) -> anyhow::Result<()> {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("Could not unmount {}", path.display()));
+                    return Err(e).with_context(|| format!("Could not unmount {}", path.display()));
                 }
             }
         }
@@ -386,25 +537,4 @@ async fn is_alive(disk: &Path) -> bool {
     let disk = disk.to_owned();
     let asked = tokio::task::spawn_blocking(move || File::open(disk).is_ok());
     matches!(tokio::time::timeout(ALIVE, asked).await, Ok(Ok(true)))
-}
-
-/// The volumes that are attached.
-pub async fn list() -> anyhow::Result<Vec<AttachedVolume>> {
-    let mut attached = Vec::new();
-    for (namespace, dir) in crate::volumes::children(Path::new(ATTACHED_DIR))? {
-        for (container, dir) in crate::volumes::children(&dir)? {
-            let Some(id) = HelperContainerId::from_containerd(&namespace, &container) else {
-                continue;
-            };
-            for (name, _) in crate::volumes::children(&dir)? {
-                let paths = Paths::of(&id, &name);
-                attached.push(AttachedVolume {
-                    usable: is_mounted(&paths.files)? && is_alive(&paths.disk).await,
-                    id: id.clone(),
-                    name,
-                });
-            }
-        }
-    }
-    Ok(attached)
 }

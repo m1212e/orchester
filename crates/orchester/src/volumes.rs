@@ -4,7 +4,7 @@
 use clap::{Args, Subcommand};
 use orchester_config::AppConfig;
 use std::io::IsTerminal;
-use types::{ContainerPath, ControlRequest, ControlResponse, SpacePath, VolumeEntry};
+use types::{ContainerPath, ControlRequest, ControlResponse, SpacePath, VolumeCopy, VolumeEntry};
 
 use crate::connection::{Connection, unexpected};
 use crate::remote::TargetArgs;
@@ -69,10 +69,15 @@ pub async fn handle(command: &VolumesCommand, config: &AppConfig) -> anyhow::Res
                 .filter(|e| e.container == *container && e.replica == *replica && e.name == *volume)
                 .collect();
             let entry = pick(&holding, node.as_deref())?;
-            let what = format!(
-                "volume {volume} of {container}, replica {replica}, on node {}",
-                node_column(entry)
-            );
+            let node = node_column(entry);
+            let place = match entry.copy {
+                Some(_) => "with all its copies".to_owned(),
+                None if holding.iter().any(|other| other.copy.is_some()) => {
+                    format!("only what was left on node {node} from before it was replicated")
+                }
+                None => format!("on node {node}"),
+            };
+            let what = format!("volume {volume} of {container}, replica {replica}, {place}");
             if !yes {
                 confirm(&what)?;
             }
@@ -110,15 +115,24 @@ async fn volumes(
 }
 
 /// The one entry meant: by the node's name or the start of its id if
-/// several nodes hold the volume.
+/// several nodes hold the volume. The copies of a replicated volume are one,
+/// and what was left from before it was replicated goes first.
 fn pick<'a>(holding: &[&'a VolumeEntry], node: Option<&str>) -> anyhow::Result<&'a VolumeEntry> {
+    if node.is_none()
+        && let Some(first) = holding.first()
+        && holding.iter().all(|entry| entry.copy.is_some())
+    {
+        return Ok(first);
+    }
+    let has_leftover = holding.iter().any(|entry| entry.copy.is_none());
     let matching: Vec<&VolumeEntry> = holding
         .iter()
         .copied()
         .filter(|entry| {
-            node.is_none_or(|node| {
-                entry.node_name.as_deref() == Some(node) || id_of(entry).starts_with(node)
-            })
+            (entry.copy.is_none() || !has_leftover)
+                && node.is_none_or(|node| {
+                    entry.node_name.as_deref() == Some(node) || id_of(entry).starts_with(node)
+                })
         })
         .collect();
     match matching.as_slice() {
@@ -161,18 +175,31 @@ fn node_column(entry: &VolumeEntry) -> String {
         .unwrap_or_else(|| id_of(entry)[..10].to_owned())
 }
 
+fn copy_column(copy: Option<VolumeCopy>) -> String {
+    match copy {
+        None => "only one".to_owned(),
+        Some(VolumeCopy::Serving) => "in use".to_owned(),
+        Some(VolumeCopy::InSync) => "in sync".to_owned(),
+        Some(VolumeCopy::Behind { percent: None }) => "behind".to_owned(),
+        Some(VolumeCopy::Behind {
+            percent: Some(percent),
+        }) => format!("behind, {percent}%"),
+    }
+}
+
 fn render(volumes: &[VolumeEntry]) -> String {
     let mut table = format!(
-        "{:<32}  {:>7}  {:<16}  {:<16}  USED\n",
-        "CONTAINER", "REPLICA", "VOLUME", "NODE"
+        "{:<32}  {:>7}  {:<16}  {:<16}  {:<13}  USED\n",
+        "CONTAINER", "REPLICA", "VOLUME", "NODE", "COPY"
     );
     for entry in volumes {
         table.push_str(&format!(
-            "{:<32}  {:>7}  {:<16}  {:<16}  {}\n",
+            "{:<32}  {:>7}  {:<16}  {:<16}  {:<13}  {}\n",
             entry.container.to_string(),
             entry.replica,
             entry.name,
             node_column(entry),
+            copy_column(entry.copy),
             if entry.in_use { "yes" } else { "no" }
         ));
     }
@@ -191,6 +218,7 @@ mod tests {
             node: [node; 32],
             node_name: name.map(str::to_owned),
             in_use: false,
+            copy: None,
         }
     }
 
@@ -205,6 +233,20 @@ mod tests {
         let error = pick(&both, None).unwrap_err().to_string();
         assert!(error.contains("node1, 0202020202"), "{error}");
         assert!(pick(&both, Some("node3")).is_err());
+
+        // Copies of one replicated volume go together.
+        let copy = |entry: &VolumeEntry| VolumeEntry {
+            copy: Some(VolumeCopy::InSync),
+            ..entry.clone()
+        };
+        let (one, two) = (copy(&one), copy(&two));
+        assert_eq!(pick(&[&one, &two], None).unwrap(), &one);
+
+        // What was left from before it was replicated goes first.
+        let leftover = entry(1, Some("node1"));
+        let all = [&one, &leftover, &two];
+        assert_eq!(pick(&all, None).unwrap(), &leftover);
+        assert_eq!(pick(&all, Some("node1")).unwrap(), &leftover);
     }
 
     #[test]

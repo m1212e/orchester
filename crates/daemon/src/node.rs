@@ -41,6 +41,8 @@ pub(crate) struct Node {
     pub(crate) net_relay: crate::net::path::RelayStates,
     /// The iroh path, once it runs (D6.3).
     pub(crate) forwarder: Arc<std::sync::OnceLock<crate::net::forward::Forwarder>>,
+    /// The replicated volumes, once they are open (§15).
+    pub(crate) volumes: crate::replication::VolumeProtocol,
     /// The generations of the cluster secrets key this node holds (D10.2).
     pub(crate) secrets: crate::secrets::SecretsKeys,
     /// The replicas this node runs with an address, for DNS (D11.1).

@@ -3,9 +3,10 @@
 
 use fuser::{
     Errno, FallocateFlags, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, INodeNo,
-    LockOwner, OpenFlags, ReplyAttr, ReplyData, ReplyEmpty, ReplyOpen, ReplyWrite, Request,
-    WriteFlags,
+    LockOwner, OpenFlags, ReplyAttr, ReplyData, ReplyEmpty, ReplyOpen, ReplyWrite, ReplyXattr,
+    Request, WriteFlags,
 };
+use std::ffi::OsStr;
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, UNIX_EPOCH};
@@ -63,6 +64,11 @@ impl<C: Cluster> Filesystem for Disk<C> {
             let _ = config.set_max_write(most);
         }
         Ok(())
+    }
+
+    /// The default does the same with a warning in the log.
+    fn getxattr(&self, _: &Request, _: INodeNo, _: &OsStr, _: u32, reply: ReplyXattr) {
+        reply.error(Errno::ENOSYS);
     }
 
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
@@ -153,8 +159,7 @@ impl<C: Cluster> Filesystem for Disk<C> {
         mode: FallocateFlags,
         reply: ReplyEmpty,
     ) {
-        let empties =
-            FallocateFlags::FALLOC_FL_PUNCH_HOLE | FallocateFlags::FALLOC_FL_ZERO_RANGE;
+        let empties = FallocateFlags::FALLOC_FL_PUNCH_HOLE | FallocateFlags::FALLOC_FL_ZERO_RANGE;
         if mode.intersects(empties) {
             answer(reply, &self.primary.clear(offset, length));
         } else {

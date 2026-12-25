@@ -36,10 +36,15 @@ pub enum ToDaemon {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FromDaemon {
     /// The nodes that should have a copy. Sent again when that changes.
-    Serve { node: NodeId, wanted: BTreeSet<NodeId> },
+    Serve {
+        node: NodeId,
+        wanted: BTreeSet<NodeId>,
+    },
     Connected,
     Changed(Result<VolumeState, Refusal>),
-    Failed { message: String },
+    Failed {
+        message: String,
+    },
 }
 
 /// The cluster by way of the daemon that listens on `socket`.

@@ -78,7 +78,7 @@ pub fn prepare(
                 user,
             )
             .with_context(|| format!("Could not make the volume {}", volume.name))?,
-            VolumeSource::Replicated => {
+            VolumeSource::Replicated(_) => {
                 // In a directory of its own, as a new file system is not
                 // empty.
                 let files = crate::attach::files(id, &volume.name)?;
@@ -125,6 +125,21 @@ pub fn prepare(
     // A mount inside another one comes after it.
     made.sort_by_key(|mount| mount.destination().components().count());
     Ok(made)
+}
+
+/// Copies the data of a volume that was on this node only until now into its
+/// new, replicated place, which is empty. The old copy stays, for `orchester
+/// volumes remove`.
+pub(crate) fn adopt(id: &HelperContainerId, name: &str, files: &Path) -> anyhow::Result<()> {
+    let before = container_dir(Path::new(VOLUMES_DIR), id).join(name);
+    if !before.is_dir() {
+        return Ok(());
+    }
+    let data = files.join("data");
+    std::fs::create_dir(&data)?;
+    copy_dir(&before, &data)?;
+    nix::unistd::syncfs(std::fs::File::open(files)?)?;
+    Ok(())
 }
 
 fn bind(source: &Path, target: &str, read_only: bool, options: &[&str]) -> anyhow::Result<Mount> {
@@ -297,7 +312,7 @@ fn modified_ms(path: &Path) -> u64 {
 }
 
 /// The directories in `dir`, by name; none if it does not exist.
-pub(crate) fn children(dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
+fn children(dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -378,7 +393,17 @@ mod tests {
     #[test]
     fn a_new_volume_starts_with_what_the_image_has_there_and_then_keeps_its_own() {
         let (_dir, base, rootfs) = image();
-        let make = || managed(&base, &container_dir(&base, &id(0)), "data", "/data", &rootfs, &me()).unwrap();
+        let make = || {
+            managed(
+                &base,
+                &container_dir(&base, &id(0)),
+                "data",
+                "/data",
+                &rootfs,
+                &me(),
+            )
+            .unwrap()
+        };
 
         let volume = make();
         assert_eq!(
@@ -395,15 +420,39 @@ mod tests {
             "written later"
         );
         // Another replica has data of its own, also where the image has none.
-        let other = managed(&base, &container_dir(&base, &id(1)), "new", "/not/there", &rootfs, &me()).unwrap();
+        let other = managed(
+            &base,
+            &container_dir(&base, &id(1)),
+            "new",
+            "/not/there",
+            &rootfs,
+            &me(),
+        )
+        .unwrap();
         assert!(children(&other).unwrap().is_empty());
     }
 
     #[test]
     fn volumes_are_listed_and_deleted_by_container_and_name() {
         let (_dir, base, rootfs) = image();
-        managed(&base, &container_dir(&base, &id(0)), "data", "/data", &rootfs, &me()).unwrap();
-        managed(&base, &container_dir(&base, &id(1)), "data", "/data", &rootfs, &me()).unwrap();
+        managed(
+            &base,
+            &container_dir(&base, &id(0)),
+            "data",
+            "/data",
+            &rootfs,
+            &me(),
+        )
+        .unwrap();
+        managed(
+            &base,
+            &container_dir(&base, &id(1)),
+            "data",
+            "/data",
+            &rootfs,
+            &me(),
+        )
+        .unwrap();
         // What an interrupted start left.
         std::fs::create_dir(container_dir(&base, &id(0)).join("half.new")).unwrap();
 

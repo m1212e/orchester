@@ -54,8 +54,11 @@ pub enum Change {
     Release { epoch: u64, position: Position },
     /// The primary of `epoch` made a file system.
     Formatted { epoch: u64 },
-    /// The data is not needed any more.
-    Delete,
+    /// The primary of `epoch` ended without a word: it writes no more, but
+    /// the copies may differ in what no flush covered.
+    GiveUp { epoch: u64 },
+    /// The data is not needed any more. `previous_gone` as for `Attach`.
+    Delete { previous_gone: bool },
 }
 
 /// Why a change is not possible as things are.
@@ -122,10 +125,15 @@ impl Change {
                 next.released = Some(*position);
                 Ok(next)
             }
-            Self::Delete => match current.primary {
-                Some(primary) => Err(Refusal::InUse { primary }),
-                None if current.in_sync.is_empty() => Err(Refusal::Nothing),
-                None => Ok(VolumeState {
+            Self::GiveUp { epoch } => {
+                let mut next = current.next_of(*epoch)?;
+                next.primary = None;
+                Ok(next)
+            }
+            Self::Delete { previous_gone } => match current.primary {
+                Some(primary) if !previous_gone => Err(Refusal::InUse { primary }),
+                _ if current.in_sync.is_empty() => Err(Refusal::Nothing),
+                _ => Ok(VolumeState {
                     version: current.version + 1,
                     epoch: current.epoch + 1,
                     ..VolumeState::default()
@@ -149,7 +157,8 @@ impl VolumeState {
         {
             return Err(Refusal::InUse { primary });
         }
-        let is_new = self.in_sync.is_empty();
+        // Without its first data there is nothing a node could lack.
+        let is_new = !self.formatted || self.in_sync.is_empty();
         if !is_new && !self.in_sync.contains(&node) {
             return Err(Refusal::Stale {
                 in_sync: self.in_sync.clone(),
@@ -157,7 +166,8 @@ impl VolumeState {
         }
         // After a clean end all hold the same. Else they may differ in what
         // no flush covered.
-        let in_sync = match self.released {
+        let released = self.released.filter(|_| !is_new);
+        let in_sync = match released {
             Some(_) => self.in_sync.clone(),
             None => BTreeSet::from([node]),
         };
@@ -167,7 +177,7 @@ impl VolumeState {
             primary: Some(node),
             in_sync,
             released: None,
-            base: self.released,
+            base: released,
             formatted: self.formatted,
             // A volume can grow, not shrink.
             size_bytes: self.size_bytes.max(size_bytes),
@@ -229,9 +239,20 @@ mod tests {
     }
 
     #[test]
+    fn any_node_may_start_over_with_a_volume_that_never_got_its_first_data() {
+        let state = attach(1, false).apply(None).unwrap();
+
+        let taken = attach(2, true).apply(Some(&state)).unwrap();
+
+        assert_eq!(taken.in_sync, BTreeSet::from([node(2)]));
+        assert_eq!((taken.epoch, taken.base), (2, None));
+    }
+
+    #[test]
     fn only_a_node_in_sync_takes_over_and_the_one_before_changes_nothing_more() {
         let state = after(&[
             attach(1, false),
+            Change::Formatted { epoch: 1 },
             Change::Add {
                 epoch: 1,
                 node: node(2),
@@ -264,6 +285,7 @@ mod tests {
         let end = Position { epoch: 1, seq: 9 };
         let changes = [
             attach(1, false),
+            Change::Formatted { epoch: 1 },
             Change::Add {
                 epoch: 1,
                 node: node(2),
@@ -294,7 +316,9 @@ mod tests {
                 epoch: 1,
                 position: Position { epoch: 1, seq: 0 },
             },
-            Change::Delete,
+            Change::Delete {
+                previous_gone: false,
+            },
         ];
         let deleted = after(&changes);
         assert!(deleted.in_sync.is_empty());
@@ -304,8 +328,17 @@ mod tests {
         assert!(state.version > deleted.version && state.epoch > 1);
         assert!(!state.formatted);
         assert!(matches!(
-            Change::Delete.apply(Some(&state)),
+            Change::Delete {
+                previous_gone: false
+            }
+            .apply(Some(&state)),
             Err(Refusal::InUse { .. })
         ));
+        // Its node restarted: the next primary may be any in sync.
+        let given_up = Change::GiveUp { epoch: state.epoch }
+            .apply(Some(&state))
+            .unwrap();
+        assert_eq!(given_up.primary, None);
+        assert_eq!(given_up.released, None);
     }
 }
