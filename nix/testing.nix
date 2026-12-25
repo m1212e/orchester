@@ -7,7 +7,10 @@
   ...
 }:
 {
-  imports = [ ./os/image.nix ];
+  imports = [
+    ./os/image.nix
+    ./tests/keys/policy.nix
+  ];
 
   system.forbiddenDependenciesRegexes = lib.mkForce [ ];
   systemd.services.backdoor.path = with pkgs; [

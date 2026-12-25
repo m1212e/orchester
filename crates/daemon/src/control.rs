@@ -123,6 +123,14 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = anyhow::Result<Vec<types::VersionEntry>>> + Send;
     /// How orchester-os updates itself (D19.8).
     fn os_updates(&self) -> impl Future<Output = anyhow::Result<types::OsUpdateStatus>> + Send;
+    /// The last lines of the node's own journal (D19.10).
+    fn system_logs(
+        &self,
+        unit: Option<String>,
+        lines: u32,
+    ) -> impl Future<Output = anyhow::Result<Vec<String>>> + Send;
+    /// Passes an admin's reset request on (D19.10).
+    fn reset_node(&self, statement: Vec<u8>) -> impl Future<Output = ()> + Send;
     /// The applied cluster config (D14.3).
     fn cluster_config(&self) -> Option<types::ClusterConfig>;
     /// Wakes a member (D14.5).
@@ -194,6 +202,19 @@ impl Cluster for Node {
 
     async fn os_updates(&self) -> anyhow::Result<types::OsUpdateStatus> {
         crate::os_update::status(&self.registry, &self.state.snapshot()).await
+    }
+
+    async fn system_logs(&self, unit: Option<String>, lines: u32) -> anyhow::Result<Vec<String>> {
+        let request = helper::HelperRequest::SystemLogs { unit, lines };
+        match helper::request(Path::new(helper::SOCKET), &request).await? {
+            helper::HelperResponse::SystemLogs { lines } => Ok(lines),
+            helper::HelperResponse::Error { message } => Err(anyhow::Error::msg(message)),
+            other => anyhow::bail!("Unexpected answer of the helper: {other:?}"),
+        }
+    }
+
+    async fn reset_node(&self, statement: Vec<u8>) {
+        crate::reset::request(self, statement).await;
     }
 
     fn secrets_key(&self) -> (u32, Option<String>) {
@@ -781,6 +802,18 @@ pub(crate) async fn respond(
                 message: format!("{e:#}"),
             },
         },
+        ControlRequest::SystemLogs { unit, lines } => {
+            match cluster.system_logs(unit, lines).await {
+                Ok(lines) => ControlResponse::SystemLogs { lines },
+                Err(e) => ControlResponse::Error {
+                    message: format!("{e:#}"),
+                },
+            }
+        }
+        ControlRequest::ResetNode { statement } => {
+            cluster.reset_node(statement).await;
+            ControlResponse::ResetSent
+        }
         ControlRequest::ClusterConfig => ControlResponse::ClusterConfig {
             config: cluster.cluster_config(),
         },
@@ -1032,6 +1065,26 @@ pub async fn upgrade_status(path: &Path) -> anyhow::Result<Vec<types::VersionEnt
 pub async fn os_updates(path: &Path) -> anyhow::Result<types::OsUpdateStatus> {
     match request(path, &ControlRequest::OsUpdates).await? {
         ControlResponse::OsUpdates { status } => Ok(status),
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` for its machine's journal (D19.10).
+pub async fn system_logs(
+    path: &Path,
+    unit: Option<String>,
+    lines: u32,
+) -> anyhow::Result<Vec<String>> {
+    match request(path, &ControlRequest::SystemLogs { unit, lines }).await? {
+        ControlResponse::SystemLogs { lines } => Ok(lines),
+        response => unexpected(response),
+    }
+}
+
+/// Hands the daemon listening on `path` an admin's reset request (D19.10).
+pub async fn reset_node(path: &Path, statement: Vec<u8>) -> anyhow::Result<()> {
+    match request(path, &ControlRequest::ResetNode { statement }).await? {
+        ControlResponse::ResetSent => Ok(()),
         response => unexpected(response),
     }
 }
@@ -1446,6 +1499,16 @@ pub(crate) mod tests {
         async fn os_updates(&self) -> anyhow::Result<types::OsUpdateStatus> {
             anyhow::bail!("no registry")
         }
+
+        async fn system_logs(
+            &self,
+            _unit: Option<String>,
+            _lines: u32,
+        ) -> anyhow::Result<Vec<String>> {
+            anyhow::bail!("no helper")
+        }
+
+        async fn reset_node(&self, _statement: Vec<u8>) {}
 
         fn cluster_config(&self) -> Option<types::ClusterConfig> {
             None

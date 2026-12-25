@@ -25,12 +25,20 @@ let
     ];
   };
   test = file: pkgs.testers.runNixOSTest (import file { inherit modules os; });
+  system-parts = pkgs.callPackage ./os/parts.nix { inherit (os) config; };
 in
 {
   inherit orchester;
   inherit (os.config.system.build) image;
   # What an update needs: both store partitions, their root hash and the UKI.
-  system-parts = pkgs.callPackage ./os/parts.nix { inherit (os) config; };
+  inherit system-parts;
+  # Programs for the one who makes a release: create the keys, and sign with
+  # them.
+  keys = pkgs.callPackage ./keys.nix { };
+  sign = pkgs.callPackage ./sign.nix {
+    inherit (os) config;
+    inherit system-parts;
+  };
   tests = lib.recurseIntoAttrs (
     lib.mapAttrs' (name: _: {
       name = lib.removeSuffix ".nix" name;

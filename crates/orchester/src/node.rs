@@ -1,3 +1,5 @@
+mod upkeep;
+
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use daemon::cluster_id::ClusterId;
@@ -80,6 +82,16 @@ pub enum NodeCommand {
         #[arg(long, hide = true, requires = "local")]
         statement_file: Option<PathBuf>,
     },
+    /// show the last lines of a node's own journal, for one that nobody can log in to; needs the `nodes` right.
+    Journal {
+        #[command(flatten)]
+        args: upkeep::JournalArgs,
+    },
+    /// remove a node that runs orchester-os from the cluster and make it destroy its data and power off.
+    Reset {
+        #[command(flatten)]
+        args: upkeep::ResetArgs,
+    },
     /// keep new containers away from a node, without moving the ones it runs.
     Cordon {
         #[arg(value_name = "NODE_ID", help = "The id of the node to cordon")]
@@ -111,28 +123,14 @@ pub struct RemoveArgs {
 
 pub async fn handle(command: &NodeCommand, config: &AppConfig) -> anyhow::Result<()> {
     match command {
-        NodeCommand::Remove { remove_args } => {
-            if remove_args.target.local {
-                remove_local(remove_args, config).await?;
-            } else if remove_args.target.iroh {
-                remove_over_iroh(remove_args, config).await?;
-            } else {
-                remove_remote(remove_args, config)?;
+        NodeCommand::Remove { remove_args } => remove(remove_args, config).await,
+        NodeCommand::Journal { args } => upkeep::journal(args, config).await,
+        NodeCommand::Reset { args } => {
+            if upkeep::announce_reset(args, config).await? {
+                remove(&args.remove, config).await?;
+                println!("The node destroys its data and powers itself off");
             }
-            // The plumbing an admin's machine runs over SSH leaves the
-            // secrets key to the admin's machine.
-            if remove_args.removal_file.is_some() {
-                return Ok(());
-            }
-            let signer = remove_args.root_key.resolve(config)?;
-            crate::secrets::after_removal(
-                &remove_args.node_id,
-                remove_args.rotate_secrets_key,
-                &remove_args.target,
-                config,
-                &signer,
-            )
-            .await
+            Ok(())
         }
         NodeCommand::Pending { target, root_key } => {
             crate::approve::pending(target, root_key, config).await
@@ -183,6 +181,30 @@ pub async fn handle(command: &NodeCommand, config: &AppConfig) -> anyhow::Result
             .await
         }
     }
+}
+
+async fn remove(remove_args: &RemoveArgs, config: &AppConfig) -> anyhow::Result<()> {
+    if remove_args.target.local {
+        remove_local(remove_args, config).await?;
+    } else if remove_args.target.iroh {
+        remove_over_iroh(remove_args, config).await?;
+    } else {
+        remove_remote(remove_args, config)?;
+    }
+    // The plumbing an admin's machine runs over SSH leaves the
+    // secrets key to the admin's machine.
+    if remove_args.removal_file.is_some() {
+        return Ok(());
+    }
+    let signer = remove_args.root_key.resolve(config)?;
+    crate::secrets::after_removal(
+        &remove_args.node_id,
+        remove_args.rotate_secrets_key,
+        &remove_args.target,
+        config,
+        &signer,
+    )
+    .await
 }
 
 /// Asks a node to wake `node_id` (D14.5).

@@ -3,6 +3,7 @@
 
 pub mod disk;
 pub mod efi;
+mod journal;
 pub mod luks;
 mod slots;
 
@@ -287,9 +288,44 @@ pub fn restart() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The last lines of this machine's journal, see [`journal::read`].
+pub fn logs(unit: Option<&str>, lines: u32) -> anyhow::Result<Vec<String>> {
+    running_version()?;
+    journal::read(unit, lines)
+}
+
+/// Destroys what the key of `/var` is made of, and with it everything on it,
+/// then powers off at once: an ordinary shutdown would only write more.
+pub fn reset() -> anyhow::Result<()> {
+    running_version()?;
+    let disk = slots::Slots::find()?.disk;
+    let state = disk::partition(&disk, disk::STATE)?.context("There is no state partition")?;
+    luks::destroy_header(&state)?;
+    tracing::warn!("destroyed the data of this machine");
+    match nix::sys::reboot::reboot(nix::sys::reboot::RebootMode::RB_POWER_OFF)? {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_logs_of_other_units() {
+        for unit in ["sshd", "orchester.service", "--file=/etc/shadow", ""] {
+            let error = journal::arguments(Some(unit), 10).unwrap_err().to_string();
+            assert!(error.contains("not for the cluster"), "{error}");
+        }
+
+        let last = |unit| journal::arguments(unit, 10).unwrap().pop().unwrap();
+        assert_eq!(last(Some("kernel")), "_TRANSPORT=kernel");
+        assert_eq!(last(Some("orchester")), "_SYSTEMD_UNIT=orchester.service");
+        assert_eq!(last(None), "_SYSTEMD_UNIT=containerd.service");
+        assert!(
+            journal::arguments(None, 5000)
+                .unwrap()
+                .contains(&"--lines=1000".to_owned())
+        );
+    }
 
     /// A downloaded release, a slot and an ESP, all of them files.
     struct Machine {

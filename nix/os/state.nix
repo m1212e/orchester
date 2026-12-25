@@ -23,12 +23,6 @@
       };
     in
     copy "tpm2-pcr-signature.json" // copy "tpm2-pcr-public-key.pem";
-  # A throwaway key until D19.9.
-  boot.uki.settings."PCRSignature:setup" = {
-    PCRPrivateKey = "${../tests/keys/pcr.key}";
-    PCRPublicKey = "${../tests/keys/pcr.pub}";
-    Phases = "enter-initrd:leave-initrd";
-  };
   boot.initrd.availableKernelModules = [
     "tpm_crb"
     "tpm_tis"

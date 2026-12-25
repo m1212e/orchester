@@ -864,6 +864,15 @@ delete earlier entries. Format:
 - Verified locally: unit and testkit tests, clippy, and e2e `updates.rs` (both nodes asked all the time during a deployment: no request failed), `deploy.rs`, `runtime.rs`, `ports.rs`, `healing.rs`, `scheduler.rs`, `dns.rs`, `power.rs`. A first run of some of them failed because the disk was full; they passed after making room. `egress.rs`, `volumes.rs`, `secrets.rs` and the rest are left to CI.
 - Next: private registries.
 
+## 2026-12-25 — D19.9: Secure Boot and signed PCR policy
+- `nix/keys.nix` makes the keys, `nix/sign.nix` signs an image. The PCR key is only in test images; an unsigned image uses no TPM.
+- Next: D19.10. D19.11 needs keys that only Felix can make.
+
+## 2026-12-23 — D19.10: Looking after a node without SSH
+- `node journal` and `node reset`. The reset is announced first and carried out by the node once it sees its removal.
+- `IrohClient` tries a node's addresses one by one when another node answers at one of them: two nodes behind different routers can have the same private address. The daemons' own connections still have this weakness.
+- D19.11 is left of phase D19. It is supervised and needs keys that only Felix can make.
+
 ## 2026-12-25 — Private registries
 - `orchester registry login|list|logout`; `types::registry`, `placeholders::credentials_for`, and `PullPrivateImage` in the helper, which answers containerd's question for credentials on a stream.
 - `ps` says how to log in when a pull was refused.

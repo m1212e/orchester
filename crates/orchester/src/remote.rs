@@ -160,6 +160,13 @@ impl Remote {
         Ok(())
     }
 
+    /// Hands the remote node a signed reset request, hex-encoded (D19.10).
+    pub fn reset_node(&self, node: &iroh::PublicKey, statement: &str) -> anyhow::Result<()> {
+        let command = format!("{} node reset --local {node} --statement-file -", self.bin);
+        self.run(&command, Some(statement))?;
+        Ok(())
+    }
+
     /// Asks the remote node for the members of the cluster, as text.
     pub fn nodes(&self) -> anyhow::Result<String> {
         self.run(&format!("{} nodes --local", self.bin), None)
