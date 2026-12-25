@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWri
 use tokio::net::UnixStream;
 use tokio::net::unix::pipe;
 use tokio::sync::mpsc;
-use types::{FromSession, SessionKind, Terminal, ToSession};
+use types::{FromSession, Terminal, ToSession};
 use volume::wire;
 
 use crate::containerd::{self, Containerd};
@@ -29,36 +29,22 @@ const SILENT: Duration = Duration::from_millis(500);
 /// How much is read and sent at once.
 const CHUNK: usize = 32 * 1024;
 
-/// Runs a session and returns the daemon's end of its socket. It ends when
-/// the daemon closes that.
-pub async fn open(
-    containerd: Containerd,
-    id: HelperContainerId,
-    kind: SessionKind,
-) -> anyhow::Result<UnixStream> {
-    containerd::validate_id(&id)?;
+/// Runs `session`, which gets what the daemon sends and answers with an exit
+/// status, and returns the daemon's end of its socket. It ends when the
+/// daemon closes that.
+pub fn open<F>(
+    session: impl FnOnce(mpsc::Receiver<ToSession>, mpsc::Sender<FromSession>) -> F,
+) -> anyhow::Result<UnixStream>
+where
+    F: Future<Output = anyhow::Result<u32>> + Send + 'static,
+{
     let (own, theirs) = UnixStream::pair()?;
     let (mut from_daemon, mut to_daemon) = own.into_split();
     let (input, received) = mpsc::channel(16);
     let (output, mut outgoing) = mpsc::channel::<FromSession>(16);
+    let session = session(received, output.clone());
     let running = async move {
-        let ended = match &kind {
-            SessionKind::Logs { lines, follow } => {
-                let log = containerd::log_path(&id);
-                send_log(&log, *lines, *follow, &output).await.map(|()| 0)
-            }
-            SessionKind::Exec { command, terminal } => {
-                exec(
-                    &containerd,
-                    &id,
-                    command,
-                    terminal.as_ref(),
-                    received,
-                    &output,
-                )
-                .await
-            }
-        };
+        let ended = session.await;
         let last = match ended {
             Ok(code) => FromSession::Ended { code },
             Err(e) => FromSession::Failed {
@@ -95,6 +81,17 @@ pub async fn open(
         drop(running);
     });
     Ok(theirs)
+}
+
+/// The logs of a container.
+pub(crate) async fn logs(
+    id: &HelperContainerId,
+    lines: u32,
+    follow: bool,
+    output: &mpsc::Sender<FromSession>,
+) -> anyhow::Result<u32> {
+    send_log(&containerd::log_path(id), lines, follow, output).await?;
+    Ok(0)
 }
 
 /// Sends the last `lines` lines of a log and then, with `follow`, what is
@@ -233,7 +230,7 @@ impl Drop for Pipes {
 
 /// Runs a command in the container until it ends or nobody listens any
 /// more, and returns its exit status.
-async fn exec(
+pub(crate) async fn exec(
     containerd: &Containerd,
     id: &HelperContainerId,
     command: &[String],

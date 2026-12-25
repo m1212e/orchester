@@ -1,5 +1,6 @@
 //! The orchester daemon: the long-running process on each node.
 
+mod backup;
 pub mod client;
 pub mod cluster_id;
 mod cluster_state;

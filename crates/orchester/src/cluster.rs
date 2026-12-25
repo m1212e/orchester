@@ -3,6 +3,7 @@
 //! back. `orchester cluster apply` and `show` (D14.3): the cluster's own
 //! config from `cluster.rhai`.
 
+mod backup;
 mod os_updates;
 
 use anyhow::Context;
@@ -30,6 +31,10 @@ pub enum ClusterCommand {
     Apply(ApplyArgs),
     /// show the applied cluster config.
     Show(ShowArgs),
+    /// write what is deployed, with its secrets, to an encrypted file.
+    Backup(backup::BackupArgs),
+    /// deploy again what a backup holds, to this or another cluster.
+    Restore(backup::RestoreArgs),
 }
 
 #[derive(Args, Debug)]
@@ -83,6 +88,8 @@ pub async fn handle(command: &ClusterCommand, config: &AppConfig) -> anyhow::Res
         ClusterCommand::OsUpdates(args) => os_updates::handle(args, config).await,
         ClusterCommand::Apply(args) => apply(args, config).await,
         ClusterCommand::Show(args) => show(args, config).await,
+        ClusterCommand::Backup(args) => backup::write(args, config).await,
+        ClusterCommand::Restore(args) => backup::restore(args, config).await,
         ClusterCommand::Upgrade(args) => {
             if args.action.status {
                 status(args, config).await

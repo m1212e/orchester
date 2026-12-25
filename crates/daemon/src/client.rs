@@ -255,8 +255,8 @@ pub fn access(request: &ControlRequest) -> Access {
             right: "nodes",
             space: None,
         },
-        // Names a path on the node's disk.
-        ControlRequest::AddBlob { .. } => Access::LocalOnly,
+        // Names a path on the node's disk; holds every secret.
+        ControlRequest::AddBlob { .. } | ControlRequest::Backup => Access::LocalOnly,
         // Container output can hold secrets, and a volume deleted is gone.
         ControlRequest::Logs { container, .. }
         | ControlRequest::RemoveVolume { container, .. } => Access::Right {

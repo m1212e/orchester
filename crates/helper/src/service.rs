@@ -1,18 +1,18 @@
 //! What `orchester helper` answers.
 
-use crate::attach;
 use crate::containerd::{self, Containerd};
 use crate::protocol::{
     HelperContainerId, HelperContainerSpec, HelperMounts, HelperRequest, HelperResponse,
 };
 use crate::server::Handler;
+use crate::{archive, attach, session};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use tokio::sync::{Mutex, OwnedMutexGuard, mpsc};
-use types::ContainerStatus;
+use types::{ContainerStatus, SessionKind};
 
 /// The longest log line sent in one `LogLine`; longer lines are cut.
 const MAX_LOG_LINE: usize = 64 * 1024;
@@ -49,6 +49,14 @@ impl Service {
             containers: Default::default(),
         }
     }
+
+    /// Lets the containers go on that a helper before this one paused.
+    pub async fn resume_paused(&self) -> anyhow::Result<()> {
+        Containerd::connect(&self.containerd)
+            .await?
+            .resume_all()
+            .await
+    }
 }
 
 impl Handler for Service {
@@ -67,8 +75,34 @@ impl Handler for Service {
         id: HelperContainerId,
         kind: types::SessionKind,
     ) -> anyhow::Result<tokio::net::UnixStream> {
+        containerd::validate_id(&id)?;
         let containerd = Containerd::connect(&self.containerd).await?;
-        crate::session::open(containerd, id, kind).await
+        let service = self.clone();
+        crate::session::open(move |received, output| async move {
+            match kind {
+                SessionKind::Logs { lines, follow } => {
+                    session::logs(&id, lines, follow, &output).await
+                }
+                SessionKind::Exec { command, terminal } => {
+                    let terminal = terminal.as_ref();
+                    session::exec(&containerd, &id, &command, terminal, received, &output).await
+                }
+                SessionKind::SaveVolume { name, pause } => {
+                    // Nothing replaces it meanwhile.
+                    let _one = service.lock(&id).await;
+                    archive::save(&containerd, &id, &name, pause, output).await
+                }
+                SessionKind::RestoreVolume { name } => {
+                    let new = archive::receive(&id, &name, received).await?;
+                    let _one = service.lock(&id).await;
+                    archive::replace(&containerd, &id, new).await?;
+                    // The daemon misses it, and makes it again.
+                    containerd.delete(&id).await?;
+                    attach::detach_all(&id).await?;
+                    Ok(0)
+                }
+            }
+        })
     }
 }
 

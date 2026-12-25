@@ -24,6 +24,12 @@ pub enum SessionKind {
         command: Vec<String>,
         terminal: Option<Terminal>,
     },
+    /// Sends what is in a volume as a tar archive. With `pause` the
+    /// container stands still meanwhile, so that its files fit together.
+    SaveVolume { name: String, pause: bool },
+    /// Replaces what is in a volume by the tar archive on the input, once
+    /// all of it has arrived. The container starts again with it.
+    RestoreVolume { name: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

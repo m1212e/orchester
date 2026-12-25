@@ -13,7 +13,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 use types::{
     ContainerEntry, ContainerPath, ControlRequest, ControlResponse, DeploymentInfo, KeyEntry,
-    NodeRegistryEntry, NodeStatusEntry, ObjectKey, OperationStatus, Pin, SpacePath,
+    NodeRegistryEntry, NodeStatusEntry, ObjectKey, OperationStatus, Pin, SessionKind, SpacePath,
 };
 
 use crate::cluster_id::ClusterId;
@@ -126,6 +126,8 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     /// The secrets in `scope` and below, or all of them, sorted by path;
     /// never their values (D10.3).
     fn secrets(&self, scope: Option<&SpacePath>) -> Vec<types::SecretEntry>;
+    /// What a backup of the cluster holds, with the values of the secrets.
+    fn backup(&self) -> anyhow::Result<types::ClusterBackup>;
     /// Imports `path`, a file in the data directory's `incoming/` folder,
     /// into the blob store, tags it and removes the file (D12.2).
     fn add_blob(&self, path: &str) -> impl Future<Output = anyhow::Result<([u8; 32], u64)>> + Send;
@@ -256,6 +258,14 @@ impl Cluster for Node {
 
     fn secrets(&self, scope: Option<&SpacePath>) -> Vec<types::SecretEntry> {
         secret_entries(&self.state.snapshot(), scope)
+    }
+
+    fn backup(&self) -> anyhow::Result<types::ClusterBackup> {
+        crate::backup::of(
+            &self.state.snapshot(),
+            &self.secrets,
+            &self.registry.cluster_id(),
+        )
     }
 
     fn net_paths(&self) -> anyhow::Result<types::NetPaths> {
@@ -595,9 +605,17 @@ impl Cluster for Node {
     }
 
     async fn open_session(&self, request: &types::SessionRequest) -> anyhow::Result<UnixStream> {
-        let id = self
-            .running_here(&request.container, request.replica)
-            .await?;
+        let id = match &request.kind {
+            SessionKind::Logs { .. } | SessionKind::Exec { .. } => {
+                self.running_here(&request.container, request.replica)
+                    .await?
+            }
+            // The data may be here without its container.
+            SessionKind::SaveVolume { .. } | SessionKind::RestoreVolume { .. } => {
+                let path = &request.container;
+                types::ContainerId::of(&path.space, &path.name, request.replica)
+            }
+        };
         let session = self
             .runtime
             .open_session(&id, &request.kind)
@@ -849,6 +867,19 @@ pub(crate) async fn respond(
         ControlRequest::Secrets { scope } => ControlResponse::Secrets {
             secrets: cluster.secrets(scope.as_ref()),
         },
+        ControlRequest::Backup => {
+            let json = cluster
+                .backup()
+                .and_then(|backup| Ok(serde_json::to_string_pretty(&backup)?));
+            match json {
+                Ok(json) => ControlResponse::Backup {
+                    backup: types::BackupJson(json),
+                },
+                Err(e) => ControlResponse::Error {
+                    message: format!("{e:#}"),
+                },
+            }
+        }
         ControlRequest::AddBlob { path } => match cluster.add_blob(&path).await {
             Ok((hash, size)) => ControlResponse::BlobAdded { hash, size },
             Err(e) => ControlResponse::Error {
@@ -1525,6 +1556,10 @@ pub(crate) mod tests {
 
         fn secrets(&self, _scope: Option<&types::SpacePath>) -> Vec<types::SecretEntry> {
             Vec::new()
+        }
+
+        fn backup(&self) -> anyhow::Result<types::ClusterBackup> {
+            anyhow::bail!("not in this test")
         }
 
         async fn add_blob(&self, _path: &str) -> anyhow::Result<([u8; 32], u64)> {

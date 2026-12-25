@@ -206,12 +206,6 @@ impl Remote {
         self.run(&format!("{} keys list --local", self.bin), None)
     }
 
-    /// Asks the remote node for the newest generation of the secrets key.
-    pub fn secrets_key(&self) -> anyhow::Result<crate::secrets::KeyState> {
-        let command = format!("{} op secrets-key --local", self.bin);
-        crate::secrets::KeyState::parse(&self.run(&command, None)?)
-    }
-
     /// Streams `file` into the remote node's blob store and returns the
     /// hash it stored it under (D12.2).
     pub fn add_blob(&self, file: &std::path::Path) -> anyhow::Result<[u8; 32]> {

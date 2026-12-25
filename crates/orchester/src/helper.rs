@@ -102,6 +102,9 @@ async fn run() -> anyhow::Result<()> {
     helper::programs::configure(&config);
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let service = helper::service::Service::new(&config);
+    if let Err(e) = service.resume_paused().await {
+        tracing::warn!("could not look for paused containers: {e:#}");
+    }
     tokio::spawn(helper::logs::keep_small(helper::containerd::LOG_DIR.into()));
     tokio::select! {
         served = helper::serve(Path::new(helper::SOCKET), config, service) => served,

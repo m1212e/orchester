@@ -10,8 +10,8 @@ use containerd_client::{
         CloseIoRequest, Container, CreateContainerRequest, CreateTaskRequest,
         DeleteContainerRequest, DeleteProcessRequest, DeleteTaskRequest, ExecProcessRequest,
         GetContainerRequest, GetImageRequest, GetRequest, KillRequest, ListContainersRequest,
-        ListNamespacesRequest, ReadContentRequest, ResizePtyRequest, StartRequest, StreamInit,
-        TransferOptions, TransferRequest, WaitRequest,
+        ListNamespacesRequest, PauseTaskRequest, ReadContentRequest, ResizePtyRequest,
+        ResumeTaskRequest, StartRequest, StreamInit, TransferOptions, TransferRequest, WaitRequest,
         container::Runtime,
         containers_client::ContainersClient,
         content_client::ContentClient,
@@ -650,6 +650,47 @@ impl Containerd {
             ))
             .await
             .map_err(|e| failed("start", id, &e))?;
+        Ok(())
+    }
+
+    /// Stops every process of the container where it is. Returns whether
+    /// there was one that ran.
+    pub async fn pause(&self, id: &HelperContainerId) -> anyhow::Result<bool> {
+        validate_id(id)?;
+        if !matches!(self.task(id).await?, Some((TaskStatus::Running, _))) {
+            return Ok(false);
+        }
+        let request = PauseTaskRequest {
+            container_id: id.containerd_id(),
+        };
+        TasksClient::new(self.channel.clone())
+            .pause(with_namespace!(request, id.namespace()))
+            .await
+            .map_err(|e| failed("pause", id, &e))?;
+        Ok(true)
+    }
+
+    /// Lets a paused container go on.
+    pub async fn resume(&self, id: &HelperContainerId) -> anyhow::Result<()> {
+        let request = ResumeTaskRequest {
+            container_id: id.containerd_id(),
+        };
+        TasksClient::new(self.channel.clone())
+            .resume(with_namespace!(request, id.namespace()))
+            .await
+            .map_err(|e| failed("resume", id, &e))?;
+        Ok(())
+    }
+
+    /// Lets every container go on that a helper paused and then did not get
+    /// to resume.
+    pub async fn resume_all(&self) -> anyhow::Result<()> {
+        for container in self.list().await? {
+            if let Some((TaskStatus::Paused, _)) = self.task(&container.id).await? {
+                tracing::warn!("{} was left paused", container.id);
+                self.resume(&container.id).await?;
+            }
+        }
         Ok(())
     }
 

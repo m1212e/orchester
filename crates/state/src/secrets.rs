@@ -86,6 +86,60 @@ pub fn decrypt(
         .map_err(|_| anyhow::anyhow!("the secret does not decrypt with its generation's key"))
 }
 
+/// `data` encrypted with a passphrase, as `age --passphrase` does it.
+pub fn seal_with_passphrase(passphrase: &str, data: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let recipient = age::scrypt::Recipient::new(passphrase.to_owned().into());
+    age::encrypt(&recipient, data).context("cannot encrypt with the passphrase")
+}
+
+/// `data` encrypted to an `age1…` recipient or an SSH public key.
+pub fn seal_to(recipient: &str, data: &[u8]) -> anyhow::Result<Vec<u8>> {
+    if recipient.starts_with("ssh-") {
+        let recipient: age::ssh::Recipient = recipient
+            .parse()
+            .map_err(|e| anyhow::anyhow!("{recipient} is no SSH key age can use: {e:?}"))?;
+        return age::encrypt(&recipient, data).context("cannot encrypt to the SSH key");
+    }
+    encrypt(recipient, data)
+}
+
+/// What [`seal_with_passphrase`] encrypted.
+pub fn open_with_passphrase(
+    passphrase: &str,
+    sealed: &[u8],
+) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
+    let identity = age::scrypt::Identity::new(passphrase.to_owned().into());
+    age::decrypt(&identity, sealed)
+        .map(zeroize::Zeroizing::new)
+        .map_err(|e| anyhow::anyhow!("The passphrase does not open it: {e}"))
+}
+
+/// What [`seal_to`] encrypted. `key` is what the file with the age identity
+/// or the SSH private key says.
+pub fn open_with_key(key: &str, sealed: &[u8]) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
+    let opened = if key.contains("-----BEGIN") {
+        let identity = age::ssh::Identity::from_buffer(BufReader::new(key.as_bytes()), None)
+            .context("The key cannot be read")?;
+        anyhow::ensure!(
+            matches!(identity, age::ssh::Identity::Unencrypted(_)),
+            "The SSH key has a passphrase. Decrypt with `age --decrypt -i KEY`, and pass on what it prints."
+        );
+        age::decrypt(&identity, sealed)
+    } else {
+        let identity: SecretsIdentity = key
+            .lines()
+            .find(|line| line.starts_with("AGE-SECRET-KEY-"))
+            .context("There is no age identity in the key file")?
+            .trim()
+            .parse()
+            .map_err(|e| anyhow::anyhow!("The age identity cannot be read: {e}"))?;
+        age::decrypt(&identity, sealed)
+    };
+    opened
+        .map(zeroize::Zeroizing::new)
+        .map_err(|e| anyhow::anyhow!("The key does not open it: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,6 +160,32 @@ mod tests {
 
         let ciphertext = encrypt(&recipient_of(&identity), b"hunter2").unwrap();
         assert_eq!(&*decrypt(&unwrapped, &ciphertext).unwrap(), b"hunter2");
+    }
+
+    #[test]
+    fn a_sealed_file_opens_with_the_passphrase_or_key_it_was_sealed_with() {
+        let sealed = seal_with_passphrase("correct horse", b"backup").unwrap();
+        assert_eq!(
+            &*open_with_passphrase("correct horse", &sealed).unwrap(),
+            b"backup"
+        );
+        assert!(open_with_passphrase("wrong", &sealed).is_err());
+
+        let identity = generate();
+        let sealed = seal_to(&recipient_of(&identity), b"backup").unwrap();
+        let file = format!("# a comment\n{}\n", identity.to_string().expose_secret());
+        assert_eq!(&*open_with_key(&file, &sealed).unwrap(), b"backup");
+        let other = generate().to_string();
+        assert!(open_with_key(other.expose_secret(), &sealed).is_err());
+
+        let key = ssh_key::PrivateKey::new(
+            KeypairData::Ed25519(Ed25519Keypair::from_seed(&[5; 32])),
+            "",
+        )
+        .unwrap();
+        let sealed = seal_to(&key.public_key().to_openssh().unwrap(), b"backup").unwrap();
+        let file = key.to_openssh(LineEnding::LF).unwrap();
+        assert_eq!(&*open_with_key(&file, &sealed).unwrap(), b"backup");
     }
 
     fn ed25519_public(secret: &[u8; 32]) -> Box<[u8; 32]> {

@@ -1,9 +1,12 @@
-//! `orchester volumes list|remove`: the data containers keep on nodes. It
+//! `orchester volumes list|backup|restore|remove`: the data containers keep on nodes. It
 //! outlives them: an undeploy leaves it where it is.
+
+mod archive;
 
 use clap::{Args, Subcommand};
 use orchester_config::AppConfig;
 use std::io::IsTerminal;
+use std::path::PathBuf;
 use types::{ContainerPath, ControlRequest, ControlResponse, SpacePath, VolumeCopy, VolumeEntry};
 
 use crate::connection::{Connection, unexpected};
@@ -19,6 +22,31 @@ pub enum VolumesCommand {
         space: Option<SpacePath>,
         #[arg(long, help = output::JSON_HELP)]
         json: bool,
+        #[command(flatten)]
+        common: VolumesArgs,
+    },
+    /// write what is in a volume to a tar archive.
+    Backup {
+        #[command(flatten)]
+        volume: VolumeArgs,
+        /// The archive to write [default: stdout]
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<PathBuf>,
+        /// Let the container go on meanwhile. Files that change then may not fit together
+        #[arg(long)]
+        live: bool,
+        #[command(flatten)]
+        common: VolumesArgs,
+    },
+    /// replace what is in a volume by a tar archive, and restart its container.
+    Restore {
+        #[command(flatten)]
+        volume: VolumeArgs,
+        /// The archive to read [default: stdin]
+        #[arg(short, long, value_name = "FILE")]
+        input: Option<PathBuf>,
+        #[arg(long, help = "Do not ask first")]
+        yes: bool,
         #[command(flatten)]
         common: VolumesArgs,
     },
@@ -41,6 +69,22 @@ pub enum VolumesCommand {
         #[command(flatten)]
         common: VolumesArgs,
     },
+}
+
+/// A volume of one replica.
+#[derive(Args, Debug)]
+pub struct VolumeArgs {
+    /// The container the volume belongs to, as <space>/<name>
+    pub container: ContainerPath,
+    /// The name of the volume
+    #[arg(value_name = "VOLUME")]
+    pub name: String,
+    /// The replica whose volume it is
+    #[arg(long, default_value_t = 0)]
+    pub replica: u32,
+    /// The node with the data, if several hold this volume
+    #[arg(long, value_name = "NAME|ID")]
+    pub node: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -66,6 +110,18 @@ pub async fn handle(command: &VolumesCommand, config: &AppConfig) -> anyhow::Res
             print!("{}", render(&volumes));
             Ok(())
         }
+        VolumesCommand::Backup {
+            volume,
+            output,
+            live,
+            common,
+        } => archive::backup(volume, output.as_deref(), !live, common, config).await,
+        VolumesCommand::Restore {
+            volume,
+            input,
+            yes,
+            common,
+        } => archive::restore(volume, input.as_deref(), *yes, common, config).await,
         VolumesCommand::Remove {
             container,
             volume,
@@ -90,7 +146,7 @@ pub async fn handle(command: &VolumesCommand, config: &AppConfig) -> anyhow::Res
             };
             let what = format!("volume {volume} of {container}, replica {replica}, {place}");
             if !yes {
-                confirm(&what)?;
+                confirm(&format!("Delete the {what}? Its data is lost."))?;
             }
             let connection =
                 Connection::open_node(&entry.node, &common.target, &common.root_key, config)
@@ -159,15 +215,16 @@ fn pick<'a>(holding: &[&'a VolumeEntry], node: Option<&str>) -> anyhow::Result<&
     }
 }
 
-fn confirm(what: &str) -> anyhow::Result<()> {
+/// Asks before something that cannot be taken back.
+fn confirm(question: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         std::io::stdin().is_terminal(),
-        "Pass --yes to delete the {what} without being asked"
+        "No terminal to ask on. Pass --yes to go on without a question"
     );
-    let delete = inquire::Confirm::new(&format!("Delete the {what}? Its data is lost."))
+    let sure = inquire::Confirm::new(question)
         .with_default(false)
         .prompt()?;
-    anyhow::ensure!(delete, "Nothing was deleted");
+    anyhow::ensure!(sure, "Nothing was changed");
     Ok(())
 }
 

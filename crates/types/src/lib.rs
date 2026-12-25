@@ -1,5 +1,6 @@
 //! Types and trait definitions shared by the crates. No logic.
 
+mod backup;
 mod control;
 mod enroll;
 mod error;
@@ -13,6 +14,7 @@ mod space_path;
 mod spec;
 mod state;
 
+pub use backup::*;
 pub use control::*;
 pub use enroll::*;
 pub use error::*;

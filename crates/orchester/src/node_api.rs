@@ -36,6 +36,8 @@ pub(crate) trait NodeApi {
     async fn secrets_key(&self) -> anyhow::Result<(u32, Option<String>)>;
     /// The secrets in `scope` and below, names only (D10.3).
     async fn secrets(&self, scope: Option<SpacePath>) -> anyhow::Result<Vec<types::SecretEntry>>;
+    /// What a backup of the cluster holds, as JSON.
+    async fn backup(&self) -> anyhow::Result<types::BackupJson>;
     /// The upgrade the cluster state publishes (D12.2).
     async fn upgrade(&self) -> anyhow::Result<Option<types::UpgradeEntry>>;
     /// Each member's version report (D12.4).
@@ -199,6 +201,13 @@ impl<T: Ask> NodeApi for T {
     async fn secrets(&self, scope: Option<SpacePath>) -> anyhow::Result<Vec<types::SecretEntry>> {
         match self.request(&ControlRequest::Secrets { scope }).await? {
             ControlResponse::Secrets { secrets } => Ok(secrets),
+            response => unexpected(response),
+        }
+    }
+
+    async fn backup(&self) -> anyhow::Result<types::BackupJson> {
+        match self.request(&ControlRequest::Backup).await? {
+            ControlResponse::Backup { backup } => Ok(backup),
             response => unexpected(response),
         }
     }

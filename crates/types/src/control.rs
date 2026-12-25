@@ -131,6 +131,9 @@ pub enum ControlRequest {
     /// Asks how far the replicas of a live deployment are with what it says
     /// now.
     Rollout { root: SpacePath },
+    /// Asks for what a backup of the cluster holds, secrets in the clear.
+    /// Control socket only.
+    Backup,
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -254,6 +257,9 @@ pub enum ControlResponse {
     /// Sorted by container and replica; empty without such a deployment.
     Rollout {
         replicas: Vec<RolloutEntry>,
+    },
+    Backup {
+        backup: crate::BackupJson,
     },
 }
 
