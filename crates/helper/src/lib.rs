@@ -3,6 +3,7 @@
 //! only the configured user, and offers a narrow set of high-level
 //! requests, never raw access to what runs below it.
 
+pub mod attach;
 pub mod client;
 pub mod config;
 pub mod containerd;

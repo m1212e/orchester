@@ -5,11 +5,12 @@ use crate::protocol::{
     HelperContainerId, HelperContainerSpec, HelperMounts, HelperRequest, HelperResponse,
 };
 use crate::server::Handler;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, OwnedMutexGuard, mpsc};
 
 /// The longest log line sent in one `LogLine`; longer lines are cut.
 const MAX_LOG_LINE: usize = 64 * 1024;
@@ -25,6 +26,8 @@ pub struct Service {
     pub host_paths: Arc<Vec<PathBuf>>,
     /// Held by what mounts the ESP or writes a slot: one at a time.
     pub system: Arc<Mutex<()>>,
+    /// Held per replicated volume by what mounts or unmounts it.
+    volumes: Arc<Mutex<BTreeMap<String, Arc<Mutex<()>>>>>,
 }
 
 /// Runs what only waits for disks, away from the other requests.
@@ -42,6 +45,7 @@ impl Service {
             uid: config.uid,
             host_paths: Arc::new(config.host_paths.clone()),
             system: Default::default(),
+            volumes: Default::default(),
         }
     }
 }
@@ -59,6 +63,12 @@ impl Handler for Service {
 }
 
 impl Service {
+    async fn lock_volume(&self, id: &HelperContainerId, name: &str) -> OwnedMutexGuard<()> {
+        let key = format!("{id}/{name}");
+        let lock = self.volumes.lock().await.entry(key).or_default().clone();
+        lock.lock_owned().await
+    }
+
     async fn create(
         &self,
         id: &HelperContainerId,
@@ -281,6 +291,21 @@ impl Service {
                 blocking(crate::system::restart).await?;
                 HelperResponse::Done
             }
+            HelperRequest::AttachVolume(volume) => {
+                containerd::validate_id(&volume.id)?;
+                let _one = self.lock_volume(&volume.id, &volume.name).await;
+                crate::attach::attach(volume, self.uid).await?;
+                HelperResponse::Done
+            }
+            HelperRequest::DetachVolume { id, name } => {
+                containerd::validate_id(&id)?;
+                let _one = self.lock_volume(&id, &name).await;
+                crate::attach::detach(&id, &name).await?;
+                HelperResponse::Done
+            }
+            HelperRequest::ListAttached => HelperResponse::AttachedVolumes {
+                volumes: crate::attach::list().await?,
+            },
             // The connection answers it itself: the socket travels next to
             // the response (`server::connection`).
             HelperRequest::BindPort { .. } => {

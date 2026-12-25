@@ -34,6 +34,7 @@ mod status;
 mod token;
 mod undeploy;
 mod validate;
+mod volume_server;
 mod volumes;
 
 use clap::{Args, Parser, Subcommand};
@@ -338,6 +339,9 @@ enum Commands {
     /// read the config and reach the running daemon (D12.4).
     #[command(hide = true)]
     SelfCheck,
+    /// serve a replicated volume; only the helper runs this.
+    #[command(hide = true)]
+    VolumeServer { fuse: i32 },
 }
 
 /// `orchester self-check` (D12.4): opens nothing exclusive (the daemon
@@ -369,6 +373,11 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(cli.default_log_filter())),
         )
         .init();
+
+    // It runs without a configuration or a home, for the helper.
+    if let Commands::VolumeServer { fuse } = cli.command {
+        return volume_server::handle(fuse).await;
+    }
 
     let mut config = orchester_config::AppConfig::load(cli.config.config.as_deref())?;
     cli.config.apply(&mut config);
@@ -410,6 +419,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Blob { command } => blob::handle(command, &config).await?,
         Commands::Image { command } => image::handle(command, &config).await?,
         Commands::Os { command } => os::handle(command, &config).await?,
+        Commands::VolumeServer { .. } => {}
         Commands::SelfCheck => self_check(&config).await?,
     }
 

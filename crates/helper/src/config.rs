@@ -23,6 +23,11 @@ pub struct HelperConfig {
     pub ip: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nft: Option<PathBuf>,
+    /// The same for e2fsprogs, which replicated volumes need.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mkfs_ext4: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resize2fs: Option<PathBuf>,
     /// The directories of this machine that containers may mount
     /// (`host_path`), each with everything below it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -40,6 +45,8 @@ impl HelperConfig {
             root_key,
             ip: None,
             nft: None,
+            mkfs_ext4: None,
+            resize2fs: None,
             host_paths: Vec::new(),
         })
     }
@@ -77,6 +84,8 @@ mod tests {
             root_key: "ssh-ed25519 AAAA".into(),
             ip: Some("/nix/store/x/bin/ip".into()),
             nft: None,
+            mkfs_ext4: None,
+            resize2fs: None,
             host_paths: vec!["/srv".into()],
         };
         std::fs::write(&path, config.render().unwrap()).unwrap();
