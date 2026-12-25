@@ -870,4 +870,5 @@ delete earlier entries. Format:
 
 ## 2026-12-23 — D19.10: Looking after a node without SSH
 - `node journal` and `node reset`. The reset is announced first and carried out by the node once it sees its removal.
+- `IrohClient` tries a node's addresses one by one when another node answers at one of them: two nodes behind different routers can have the same private address. The daemons' own connections still have this weakness.
 - D19.11 is left of phase D19. It is supervised and needs keys that only Felix can make.
