@@ -2,7 +2,8 @@
 //! (§16, D7.4). Each call is one helper request.
 
 use helper::protocol::{
-    HelperContainerId, HelperContainerSpec, HelperMounts, HelperVolume, VolumeSource,
+    HelperContainerId, HelperContainerSpec, HelperMounts, HelperVolume, ReplicatedSource,
+    VolumeSource,
 };
 use helper::{HelperRequest, HelperResponse};
 use n0_future::Stream;
@@ -11,21 +12,82 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::sync::mpsc;
 use types::{
-    BoxFuture, ContainerId, ContainerRuntime, ContainerStatus, LogStream, RunSpec,
-    RuntimeContainer, RuntimeError, RuntimeVolume,
+    BoxFuture, ContainerId, ContainerPath, ContainerRuntime, ContainerStatus, LogStream, RunSpec,
+    RunVolume, RuntimeContainer, RuntimeError, RuntimeVolume,
 };
 
 /// `ContainerRuntime` by way of the helper listening on `socket`.
 #[derive(Debug, Clone)]
 pub struct HelperRuntime {
     socket: PathBuf,
+    /// Where this node's daemon keeps replicated volumes.
+    volumes: Option<crate::replication::Paths>,
 }
 
 impl HelperRuntime {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
+            volumes: None,
         }
+    }
+
+    /// Lets containers have replicated volumes.
+    pub(crate) fn with_volumes(mut self, volumes: crate::replication::Paths) -> Self {
+        self.volumes = Some(volumes);
+        self
+    }
+
+    /// Where the data of a volume comes from.
+    fn source(&self, spec: &RunSpec, volume: &RunVolume) -> Result<VolumeSource, RuntimeError> {
+        if let Some(path) = &volume.host_path {
+            return Ok(VolumeSource::HostPath(path.clone()));
+        }
+        let Some(size_gb) = volume.replicated_gb else {
+            return Ok(VolumeSource::Managed);
+        };
+        let paths = self
+            .volumes
+            .as_ref()
+            .ok_or_else(|| RuntimeError::Other("this node has no replicated volumes".to_owned()))?;
+        let container = ContainerPath::new(spec.space.clone(), spec.name.clone());
+        let id = crate::replication::volume_id(&container, spec.replica, &volume.name);
+        let text = |path: &std::path::Path| match path.to_str() {
+            Some(path) => Ok(path.to_owned()),
+            None => Err(RuntimeError::Other(format!("{path:?} is not UTF-8"))),
+        };
+        Ok(VolumeSource::Replicated(ReplicatedSource {
+            size_bytes: u64::from(size_gb) << 30,
+            socket: text(&paths.socket)?,
+            dir: text(&paths.copy(&id))?,
+        }))
+    }
+
+    /// What the container sees besides its image.
+    fn mounts(&self, spec: &RunSpec) -> Result<HelperMounts, RuntimeError> {
+        let mut volumes = Vec::new();
+        for volume in &spec.volumes {
+            volumes.push(HelperVolume {
+                name: volume.name.clone(),
+                target: volume.target.clone(),
+                read_only: volume.read_only,
+                source: self.source(spec, volume)?,
+            });
+        }
+        volumes.extend(spec.config.iter().map(|config| HelperVolume {
+            name: "config".to_owned(),
+            target: config.target.clone(),
+            read_only: true,
+            source: VolumeSource::Config(config.files.clone()),
+        }));
+        Ok(HelperMounts {
+            volumes,
+            files: spec
+                .files
+                .iter()
+                .map(|(path, contents)| (path.clone(), contents.clone()))
+                .collect(),
+        })
     }
 }
 
@@ -71,36 +133,6 @@ fn helper_id(id: &ContainerId) -> Result<HelperContainerId, RuntimeError> {
         name: name.to_owned(),
         replica,
     })
-}
-
-/// What the container sees besides its image.
-fn mounts(spec: &RunSpec) -> HelperMounts {
-    HelperMounts {
-        volumes: spec
-            .volumes
-            .iter()
-            .map(|volume| HelperVolume {
-                name: volume.name.clone(),
-                target: volume.target.clone(),
-                read_only: volume.read_only,
-                source: match &volume.host_path {
-                    Some(path) => VolumeSource::HostPath(path.clone()),
-                    None => VolumeSource::Managed,
-                },
-            })
-            .chain(spec.config.iter().map(|config| HelperVolume {
-                name: "config".to_owned(),
-                target: config.target.clone(),
-                read_only: true,
-                source: VolumeSource::Config(config.files.clone()),
-            }))
-            .collect(),
-        files: spec
-            .files
-            .iter()
-            .map(|(path, contents)| (path.clone(), contents.clone()))
-            .collect(),
-    }
 }
 
 /// Turns the helper's `LogLine`s into a stream.
@@ -168,7 +200,7 @@ impl ContainerRuntime for HelperRuntime {
                 name: spec.name.clone(),
                 replica: spec.replica,
             };
-            let mounts = mounts(spec);
+            let mounts = self.mounts(spec)?;
             let spec = HelperContainerSpec {
                 image: spec.image.clone(),
                 command: spec.command.clone(),
@@ -407,6 +439,8 @@ mod tests {
             root_key: String::new(),
             ip: None,
             nft: None,
+            mkfs_ext4: None,
+            resize2fs: None,
             host_paths: Vec::new(),
             journalctl: None,
         };

@@ -887,3 +887,13 @@ delete earlier entries. Format:
 - Ruling: Q99.
 - Verified locally: unit tests, clippy, e2e `ingress.rs` with Caddy 2.6 over HTTPS (asked during a deployment of the served containers: no request failed). For Traefik only that version 3 loads a configuration of the generated form; no end-to-end test.
 - Next: replicated volumes (D18).
+
+## 2026-12-25 — Replicated volumes (D18)
+- `VolumeMode::Dynamic` works: `replicas` copies (3) of a disk of `size_gb` (10). New crate `volume` (copies, agreement, FUSE disk), `daemon::replication`, `helper::attach`; `orchester volumes list` shows the state of every copy.
+- A container moves with its data when its node dies. A node that is cut off cannot write to a volume that moved.
+- Nodes need `/dev/fuse`, loop devices and e2fsprogs. Needs the new helper: `sudo orchester helper install` once per node.
+- Pitfall: a process that serves a volume must not have it mounted in its own mount namespace. If it is the last one there, the kernel unmounts the volume while the process ends, and waits for it forever.
+- Fixed on the way: e2e `a_returning_node_stops_its_moved_container` asked `ps` once, when the returned node did not know the others' reports yet; creating a container with volumes had 60 s only.
+- Rulings: Q100, Q101.
+- Verified locally: unit and testkit tests, clippy, a random simulation of the agreement, and e2e `replicated_volumes.rs` (a dead node, a network partition, restarts of daemon and helper, all nodes restarted, a static volume's data taken over), `healing.rs`, `ingress.rs`.
+- Next: CLI and status view.

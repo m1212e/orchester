@@ -127,13 +127,16 @@ fn a_returning_node_stops_its_moved_container() {
         &format!("{stopped}'s runtime stops its old replica"),
         || runtime_runs_no_replica(&cluster, n),
     );
-    let nodes = running_on(&cluster);
-    assert_eq!(nodes.len(), 1, "{nodes:?}");
-    assert_ne!(nodes[0], stopped);
+    // `ps` may ask the returned node, which learns the others' reports late.
+    let one_elsewhere = || {
+        let nodes = running_on(&cluster);
+        nodes.len() == 1 && nodes[0] != stopped
+    };
+    eventually_within(MOVE_WITHIN, "ps shows it on one other node", one_elsewhere);
     // And it stays that way: the returning node does not start it again.
     std::thread::sleep(Duration::from_secs(5));
     assert!(runtime_runs_no_replica(&cluster, n));
-    assert_eq!(running_on(&cluster).len(), 1);
+    assert!(one_elsewhere());
 }
 
 /// The `(container, replica, node)` of each row of `ps`.

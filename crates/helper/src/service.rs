@@ -1,15 +1,18 @@
 //! What `orchester helper` answers.
 
+use crate::attach;
 use crate::containerd::{self, Containerd};
 use crate::protocol::{
     HelperContainerId, HelperContainerSpec, HelperMounts, HelperRequest, HelperResponse,
 };
 use crate::server::Handler;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, OwnedMutexGuard, mpsc};
+use types::ContainerStatus;
 
 /// The longest log line sent in one `LogLine`; longer lines are cut.
 const MAX_LOG_LINE: usize = 64 * 1024;
@@ -25,6 +28,7 @@ pub struct Service {
     pub host_paths: Arc<Vec<PathBuf>>,
     /// Held by what mounts the ESP or writes a slot: one at a time.
     pub system: Arc<Mutex<()>>,
+    containers: Arc<Mutex<BTreeMap<String, Arc<Mutex<()>>>>>,
 }
 
 /// Runs what only waits for disks, away from the other requests.
@@ -42,6 +46,7 @@ impl Service {
             uid: config.uid,
             host_paths: Arc::new(config.host_paths.clone()),
             system: Default::default(),
+            containers: Default::default(),
         }
     }
 }
@@ -59,16 +64,50 @@ impl Handler for Service {
 }
 
 impl Service {
+    /// Held by what makes, starts or deletes the container: it may take a
+    /// while, and the daemon may ask again meanwhile.
+    async fn lock(&self, id: &HelperContainerId) -> OwnedMutexGuard<()> {
+        let lock = self
+            .containers
+            .lock()
+            .await
+            .entry(id.to_string())
+            .or_default()
+            .clone();
+        lock.lock_owned().await
+    }
+
+    /// `Failed` if the container runs without its replicated volumes: it
+    /// has to start again.
+    async fn status(
+        &self,
+        id: &HelperContainerId,
+        runtime: ContainerStatus,
+    ) -> anyhow::Result<ContainerStatus> {
+        Ok(match runtime {
+            ContainerStatus::Running if !attach::are_usable(id).await? => ContainerStatus::Failed,
+            other => other,
+        })
+    }
+
     async fn create(
         &self,
         id: &HelperContainerId,
         spec: &HelperContainerSpec,
         mounts: &HelperMounts,
     ) -> anyhow::Result<()> {
-        Containerd::connect(&self.containerd)
-            .await?
-            .create(id, spec, mounts, &self.host_paths)
-            .await
+        crate::volumes::validate(mounts)?;
+        containerd::validate_id(id)?;
+        let _one = self.lock(id).await;
+        let containerd = Containerd::connect(&self.containerd).await?;
+        attach::attach_for(id, mounts, self.uid).await?;
+        let created = containerd.create(id, spec, mounts, &self.host_paths).await;
+        if created.is_err()
+            && let Err(e) = attach::detach_all(id).await
+        {
+            tracing::warn!("could not detach the volumes of {id}: {e:#}");
+        }
+        created
     }
 
     /// Runs a request; returns the last (or only) response.
@@ -124,13 +163,18 @@ impl Service {
             HelperRequest::DeleteVolume { id, name } => {
                 containerd::validate_id(&id)?;
                 anyhow::ensure!(
-                    !containerd().await?.exists(&id).await?,
+                    // What a volume left here before it was replicated is
+                    // not what the container uses.
+                    attach::is_replicated(&id, &name)? || !containerd().await?.exists(&id).await?,
                     "{id} still uses its volumes; undeploy it first"
                 );
                 blocking(move || crate::volumes::delete(&id, &name)).await?;
                 HelperResponse::Done
             }
             HelperRequest::Start { id } => {
+                containerd::validate_id(&id)?;
+                let _one = self.lock(&id).await;
+                attach::attach_again(&id, self.uid).await?;
                 containerd().await?.start(&id).await?;
                 HelperResponse::Done
             }
@@ -142,19 +186,28 @@ impl Service {
                 HelperResponse::Done
             }
             HelperRequest::Delete { id } => {
+                containerd::validate_id(&id)?;
+                let _one = self.lock(&id).await;
                 containerd().await?.delete(&id).await?;
+                attach::detach_all(&id).await?;
                 HelperResponse::Done
             }
             HelperRequest::Status { id } => HelperResponse::Status {
-                status: containerd().await?.status(&id).await?,
+                status: self
+                    .status(&id, containerd().await?.status(&id).await?)
+                    .await?,
             },
             HelperRequest::Logs { id } => {
                 send_logs(&id, responses).await?;
                 HelperResponse::Done
             }
-            HelperRequest::List => HelperResponse::Containers {
-                containers: containerd().await?.list().await?,
-            },
+            HelperRequest::List => {
+                let mut containers = containerd().await?.list().await?;
+                for container in &mut containers {
+                    container.status = self.status(&container.id, container.status).await?;
+                }
+                HelperResponse::Containers { containers }
+            }
             HelperRequest::CreateTun {
                 address,
                 prefix_len,

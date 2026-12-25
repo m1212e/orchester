@@ -238,6 +238,16 @@ impl Tracker {
             .map_or(Liveness::Suspect, |peer| peer.liveness)
     }
 
+    /// How long a member has been silent, if it is dead.
+    pub(crate) fn dead_for(&self, node: PublicKey, now: Instant) -> Duration {
+        match self.peers.get(&node) {
+            Some(peer) if peer.liveness == Liveness::Dead => {
+                now.saturating_duration_since(peer.last_heard.unwrap_or(peer.since))
+            }
+            _ => Duration::ZERO,
+        }
+    }
+
     /// The members that are alive, this node first.
     #[allow(dead_code)] // The majority (D9.2) and D8's owners read it.
     pub(crate) fn alive(&self) -> Vec<PublicKey> {

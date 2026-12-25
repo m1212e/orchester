@@ -20,10 +20,17 @@ pub(crate) fn waiting_for_node(name: &str) -> String {
     format!("waiting for node {name}")
 }
 
-/// Why a replica whose data lies on a node that cannot take it now has no
+/// Why a replica whose data lies on nodes that cannot take it now has no
 /// node.
-pub(crate) fn waiting_for_data(name: &str) -> String {
-    format!("waiting for node {name}, which has its volumes")
+pub(crate) fn waiting_for_data(names: &[String]) -> String {
+    match names {
+        [] => "its volumes are on different nodes".to_owned(),
+        [name] => format!("waiting for node {name}, which has its volumes"),
+        names => format!(
+            "waiting for one of the nodes {}, which have its volumes",
+            names.join(", ")
+        ),
+    }
 }
 
 /// The replicas below each container's `replicas` in the live deployments

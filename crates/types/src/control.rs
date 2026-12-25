@@ -273,6 +273,19 @@ pub struct VolumeEntry {
     pub node_name: Option<String>,
     /// Whether a live deployment uses it.
     pub in_use: bool,
+    /// How the copy on this node is, for a replicated volume.
+    pub copy: Option<VolumeCopy>,
+}
+
+/// A copy of a replicated volume. Grows at the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VolumeCopy {
+    /// The container uses this one, and changes go from here to the others.
+    Serving,
+    /// It has everything that was flushed to disk.
+    InSync,
+    /// It is being brought up to date, or its node is away.
+    Behind { percent: Option<u8> },
 }
 
 /// Where a node stands in an upgrade (D12.3). Grows at the end.

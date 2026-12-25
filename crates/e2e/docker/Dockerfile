@@ -30,7 +30,7 @@ ENTRYPOINT ["builder"]
 # one of them with caddy.
 FROM ubuntu:24.04 AS machine
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends openssh-server openssh-client iproute2 iptables nftables \
+    && apt-get install -y --no-install-recommends openssh-server openssh-client iproute2 iptables nftables e2fsprogs \
        containerd runc busybox-static caddy curl ca-certificates wireguard-tools \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /run/sshd /root/.ssh

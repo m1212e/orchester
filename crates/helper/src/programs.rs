@@ -11,6 +11,8 @@ const DIRS: &[&str] = &["/usr/sbin", "/sbin", "/usr/bin", "/bin"];
 static IP: OnceLock<PathBuf> = OnceLock::new();
 static NFT: OnceLock<PathBuf> = OnceLock::new();
 static JOURNALCTL: OnceLock<PathBuf> = OnceLock::new();
+static MKFS_EXT4: OnceLock<PathBuf> = OnceLock::new();
+static RESIZE2FS: OnceLock<PathBuf> = OnceLock::new();
 
 /// Uses the paths in `config` from now on. Called once, at the start.
 pub fn configure(config: &HelperConfig) {
@@ -18,6 +20,8 @@ pub fn configure(config: &HelperConfig) {
         (&IP, &config.ip),
         (&NFT, &config.nft),
         (&JOURNALCTL, &config.journalctl),
+        (&MKFS_EXT4, &config.mkfs_ext4),
+        (&RESIZE2FS, &config.resize2fs),
     ] {
         if let Some(path) = path {
             let _ = cell.set(path.clone());
@@ -39,6 +43,18 @@ pub(crate) fn nft() -> anyhow::Result<PathBuf> {
 pub(crate) fn journalctl() -> anyhow::Result<PathBuf> {
     find(JOURNALCTL.get(), "journalctl")
         .ok_or_else(|| anyhow::anyhow!("systemd's `journalctl` is not installed"))
+}
+
+/// e2fsprogs' `mkfs.ext4`.
+pub(crate) fn mkfs_ext4() -> anyhow::Result<PathBuf> {
+    find(MKFS_EXT4.get(), "mkfs.ext4")
+        .ok_or_else(|| anyhow::anyhow!("e2fsprogs' `mkfs.ext4` is not installed"))
+}
+
+/// e2fsprogs' `resize2fs`.
+pub(crate) fn resize2fs() -> anyhow::Result<PathBuf> {
+    find(RESIZE2FS.get(), "resize2fs")
+        .ok_or_else(|| anyhow::anyhow!("e2fsprogs' `resize2fs` is not installed"))
 }
 
 /// `configured`, or `name` in the first of the system's directories that

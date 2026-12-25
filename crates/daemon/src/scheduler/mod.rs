@@ -74,8 +74,8 @@ async fn plan_once(
             tracker.liveness(member)
         }
     };
+    let homes = crate::volumes::Homes::read(&node.registry).await?;
     let restarting = crate::os_update::restarting_nodes(&node.registry.os_reports().await?);
-    let homes = crate::volumes::Homes::new(&node.registry.reports().await?);
     let written = owner::plan_around_restarts(
         &snapshot,
         &placements,

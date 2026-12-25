@@ -10,6 +10,7 @@ members = [
     "crates/testkit",
     "crates/e2e",
     "crates/helper",
+    "crates/volume",
 ]
 # Spike scratch crates (spikes/sN/) build on their own, outside the workspace.
 exclude = ["spikes"]

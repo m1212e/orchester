@@ -463,3 +463,18 @@ Format:
 - Limits: Several replicas of a proxy do not share certificates, so use one with `expose: true`, which every node leads to. A request that reaches the proxy through another node shows that node's address as the client. Traefik has no `Random` and needs 3.4 for `LeastConnections`.
 - Decided provisionally: (a).
 - Answer: (Felix)
+
+## Q100 — D18 — How a volume is replicated
+- Context: §9 and Q2 want `VolumeMode::Dynamic` volumes in the first version, "as own design pass". The release waits for them.
+- Options: (a) block replication of our own (`crates/volume`): each replica's volume is an ext4 disk whose blocks are on `replicas` nodes (3 by default). The node that runs the container writes, and `fsync` returns once all copies that are in sync have the data. A copy that does not answer for 10 to 20 s is left out, which a majority of all nodes has to agree to; it catches up later. The container starts only on a node with a copy in sync, and that takes a majority, too, so a node that is cut off can write nothing that counts; (b) DRBD: needs a kernel module on every node; (c) replicate files instead of blocks (Syncthing, GlusterFS): no order of writes, so databases break. I'd pick (a).
+- How: The disk is a file in a FUSE file system of a process of its own, which outlives the daemon and the helper (`orchester volume-server`), with a loop device on it. It runs as the daemon's user. The nodes agree with one-round Paxos (CASPaxos) over iroh, one register per volume; a change of the members goes through a joint majority of the old and the new ones.
+- Limits: With two nodes, one that is gone stops the volume, as there is no majority: use one node or at least three (a small one that runs no containers is enough). One container writes at a time: each replica has its own volume. A volume can grow, not shrink.
+- A volume that was static keeps its data: it is copied once into the replicated one, and the original stays until `orchester volumes remove`. The way back is refused.
+- Decided provisionally: (a).
+- Answer: (Felix)
+
+## Q101 — D18 — What a node needs for replicated volumes
+- Context: The helper needs FUSE, loop devices and `mkfs.ext4`/`resize2fs` (e2fsprogs) of the node. All common distributions have them, small container images do not.
+- Options: (a) use what the node has, and say what is missing in `ps` when a container needs it; (b) our own FUSE-only file system without a loop device: slower, and not what databases are tested on. I'd pick (a).
+- Decided provisionally: (a).
+- Answer: (Felix)

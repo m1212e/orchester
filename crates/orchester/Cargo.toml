@@ -26,6 +26,7 @@ ssh-agent-client-rs = "1.1.4"
 humantime          = "2"
 ratatui = "0.30.2"
 types = { version = "0.1.0", path = "../types" }
+volume = { path = "../volume" }
 compose = { version = "0.1.0", path = "../compose" }
 state = { path = "../state" }
 helper = { path = "../helper" }

@@ -230,6 +230,19 @@ pub enum VolumeSource {
     HostPath(String),
     /// A directory with these files, which `WriteConfig` replaces.
     Config(BTreeMap<String, String>),
+    /// On a disk with copies on other nodes. It is mounted before the
+    /// container is made, and let go of once it is deleted.
+    Replicated(ReplicatedSource),
+}
+
+/// Where a replicated volume comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicatedSource {
+    pub size_bytes: u64,
+    /// The daemon's socket for the process that serves the volume.
+    pub socket: String,
+    /// The daemon's directory for this node's copy.
+    pub dir: String,
 }
 
 /// A volume with data on this node.

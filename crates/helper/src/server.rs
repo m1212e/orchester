@@ -223,6 +223,8 @@ mod tests {
             root_key: String::new(),
             ip: None,
             nft: None,
+            mkfs_ext4: None,
+            resize2fs: None,
             host_paths: Vec::new(),
             journalctl: None,
         }

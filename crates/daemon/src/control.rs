@@ -437,7 +437,7 @@ impl Cluster for Node {
         let reports = self.registry.container_reports().await?;
         let names = self.registry.names().await?;
         let members = crate::health::member_ids(&self.registry).await?;
-        let homes = crate::volumes::Homes::new(&self.registry.reports().await?);
+        let homes = crate::volumes::Homes::read(&self.registry).await?;
         let unplaced_reason = |container: &types::Container, replica: u32| {
             let pin = crate::scheduler::owner::effective_pin(&snapshot, container);
             if let Some(Err(reason)) = pin
@@ -446,10 +446,14 @@ impl Cluster for Node {
             {
                 return reason;
             }
-            match homes.of(&container.path(), replica, &container.spec, None) {
-                Some(home) => crate::containers::waiting_for_data(
-                    names.get(&home).unwrap_or(&home.to_string()),
-                ),
+            match homes.all_of(&container.path(), replica, &container.spec, None) {
+                Some(nodes) => {
+                    let nodes: Vec<String> = nodes
+                        .iter()
+                        .map(|node| names.get(node).cloned().unwrap_or_else(|| node.to_string()))
+                        .collect();
+                    crate::containers::waiting_for_data(&nodes)
+                }
                 None => crate::containers::NOT_ENOUGH_NODES.to_owned(),
             }
         };
@@ -478,6 +482,7 @@ impl Cluster for Node {
     async fn volumes(&self, space: Option<&SpacePath>) -> anyhow::Result<Vec<types::VolumeEntry>> {
         let mut entries = crate::volumes::entries(
             &self.state.snapshot(),
+            &self.registry.reports().await?,
             &self.registry.reports().await?,
             &self.registry.names().await?,
         );
