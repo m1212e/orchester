@@ -250,7 +250,7 @@ pub(crate) mod tests {
     use types::ContainerSpec;
 
     pub(crate) fn key() -> PrivateKey {
-        PrivateKey::random(&mut ssh_key::rand_core::OsRng, ssh_key::Algorithm::Ed25519).unwrap()
+        PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()
     }
 
     fn deploy() -> Operation {

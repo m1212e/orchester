@@ -135,6 +135,12 @@ pub enum ControlRequest {
     /// removed (D19.10): a postcard `Statement<ResetClaims>`, relayed to the
     /// node it names.
     ResetNode { statement: Vec<u8> },
+    /// Asks how far the replicas of a live deployment are with what it says
+    /// now.
+    Rollout { root: SpacePath },
+    /// Asks for what a backup of the cluster holds, secrets in the clear.
+    /// Control socket only.
+    Backup,
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -261,6 +267,33 @@ pub enum ControlResponse {
     },
     /// The reset request was passed on (D19.10).
     ResetSent,
+    /// Sorted by container and replica; empty without such a deployment.
+    Rollout {
+        replicas: Vec<RolloutEntry>,
+    },
+    Backup {
+        backup: crate::BackupJson,
+    },
+}
+
+/// A replica of a deployment, and how far it is with what the deployment
+/// says now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RolloutEntry {
+    pub replica: ContainerEntry,
+    pub progress: RolloutProgress,
+}
+
+/// How far a replica is with the current version. Grows at the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RolloutProgress {
+    /// Nothing runs yet, or still what the deployment said before.
+    Waiting,
+    /// It runs the current version, but does not work yet.
+    Started,
+    Ready,
+    /// It did what it had to do, and does not start again.
+    Finished,
 }
 
 /// The data of a volume on a node, as `orchester volumes list` shows it.
@@ -273,6 +306,19 @@ pub struct VolumeEntry {
     pub node_name: Option<String>,
     /// Whether a live deployment uses it.
     pub in_use: bool,
+    /// How the copy on this node is, for a replicated volume.
+    pub copy: Option<VolumeCopy>,
+}
+
+/// A copy of a replicated volume. Grows at the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VolumeCopy {
+    /// The container uses this one, and changes go from here to the others.
+    Serving,
+    /// It has everything that was flushed to disk.
+    InSync,
+    /// It is being brought up to date, or its node is away.
+    Behind { percent: Option<u8> },
 }
 
 /// Where a node stands in an upgrade (D12.3). Grows at the end.

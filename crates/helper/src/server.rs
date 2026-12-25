@@ -2,7 +2,7 @@
 //! answered.
 
 use crate::config::HelperConfig;
-use crate::protocol::{HelperRequest, HelperResponse, MAX_MESSAGE_BYTES};
+use crate::protocol::{HelperContainerId, HelperRequest, HelperResponse, MAX_MESSAGE_BYTES};
 use anyhow::Context;
 use std::future::Future;
 use std::io::ErrorKind;
@@ -25,6 +25,16 @@ pub trait Handler: Clone + Send + Sync + 'static {
         request: HelperRequest,
         responses: mpsc::Sender<HelperResponse>,
     ) -> impl Future<Output = ()> + Send;
+
+    /// The daemon's end of the socket of a new session.
+    fn session(
+        &self,
+        id: HelperContainerId,
+        kind: types::SessionKind,
+    ) -> impl Future<Output = anyhow::Result<UnixStream>> + Send {
+        let _ = kind;
+        async move { anyhow::bail!("there are no sessions with {id} here") }
+    }
 }
 
 /// Listens on `socket` until the task is dropped or accepting fails.
@@ -130,6 +140,16 @@ async fn connection(
         };
     }
 
+    if let HelperRequest::Session { id, kind } = request {
+        return match handler.session(id, kind).await {
+            Ok(session) => send_with_fd(&stream, &HelperResponse::Socket, session.as_fd()).await,
+            Err(e) => {
+                let message = format!("{e:#}");
+                send(&mut stream, &HelperResponse::Error { message }).await
+            }
+        };
+    }
+
     let (responses, mut outgoing) = mpsc::channel(16);
     let writer = async {
         while let Some(response) = outgoing.recv().await {
@@ -223,6 +243,8 @@ mod tests {
             root_key: String::new(),
             ip: None,
             nft: None,
+            mkfs_ext4: None,
+            resize2fs: None,
             host_paths: Vec::new(),
             journalctl: None,
         }

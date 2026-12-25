@@ -66,6 +66,9 @@ pub struct AppConfig {
     /// An OpenSSH private key file the CLI signs with instead of the SSH
     /// agent (D0.3, for CI).
     pub identity: Option<String>,
+    /// Where the daemon serves metrics for Prometheus over HTTP, without
+    /// a password, e.g. `127.0.0.1:9464`. Not at all if not given.
+    pub metrics_listen: Option<std::net::SocketAddr>,
     /// The node's own power settings (§19, D14.3).
     #[serde(default)]
     pub power: PowerConfig,
@@ -103,6 +106,7 @@ impl Default for AppConfig {
             managed: false,
             runtime: Runtime::default(),
             identity: None,
+            metrics_listen: None,
             power: PowerConfig::default(),
         }
     }
@@ -118,9 +122,13 @@ pub fn default_config_file() -> PathBuf {
         .join("config.toml")
 }
 
+/// Read before the user's config file, on every machine: where root sets up
+/// a node.
+const SYSTEM_CONFIG_FILE: &str = "/etc/orchester/config.toml";
+
 impl AppConfig {
-    /// Loads the config. Later sources win: defaults, the config file, the
-    /// environment. A `config_file` that was asked for must exist; the
+    /// Loads the config. Later sources win: defaults, the system's config
+    /// file, the config file, the environment. A `config_file` that was asked for must exist; the
     /// default one is optional.
     pub fn load(config_file: Option<&Path>) -> Result<Self, ConfigError> {
         let default_config = AppConfig::default();
@@ -131,6 +139,7 @@ impl AppConfig {
         };
         let builder = Config::builder()
             .add_source(Config::try_from(&default_config)?)
+            .add_source(File::from(Path::new(SYSTEM_CONFIG_FILE)).required(false))
             .add_source(file())
             .add_source(Environment::with_prefix("ORCHESTER"));
 
@@ -138,6 +147,7 @@ impl AppConfig {
         // Read again without the defaults, to tell a value that was given
         // from the default.
         config.n0_services_given = Config::builder()
+            .add_source(File::from(Path::new(SYSTEM_CONFIG_FILE)).required(false))
             .add_source(file())
             .add_source(Environment::with_prefix("ORCHESTER"))
             .build()?
@@ -183,6 +193,12 @@ impl AppConfig {
     /// machine.
     pub fn control_socket_path(&self) -> PathBuf {
         Path::new(&self.data_dir).join("daemon.sock")
+    }
+
+    /// Where the daemon serves sessions with containers: logs that are
+    /// followed, and commands.
+    pub fn session_socket_path(&self) -> PathBuf {
+        Path::new(&self.data_dir).join("sessions.sock")
     }
 
     /// The nodes the CLI on this machine knows how to reach: the configured

@@ -27,18 +27,21 @@ fn cluster(name: &str, nodes: usize) -> Cluster {
 
 /// `cluster upgrade --version 99.0.0 --binary <target>=<file>` on the
 /// admin's machine.
-fn publish(cluster: &Cluster, file: &str) -> String {
+fn upgrade(cluster: &Cluster, file: &str, more: &[&str]) -> e2e::Output {
     let binary = format!("{}={file}", target(cluster));
-    cluster
-        .admin(&[
-            "cluster",
-            "upgrade",
-            "--version",
-            "99.0.0",
-            "--binary",
-            &binary,
-        ])
-        .expect_success()
+    let args = [
+        "cluster",
+        "upgrade",
+        "--version",
+        "99.0.0",
+        "--binary",
+        &binary,
+    ];
+    cluster.admin(&[&args, more].concat())
+}
+
+fn publish(cluster: &Cluster, file: &str) -> String {
+    upgrade(cluster, file, &[]).expect_success()
 }
 
 #[test]
@@ -151,7 +154,14 @@ fn a_binary_that_fails_its_self_check_is_not_installed() {
         )
         .expect_success();
 
-    publish(&cluster, "/tmp/broken");
+    // As a new helper it does not run, so nothing is published.
+    let refused = upgrade(&cluster, "/tmp/broken", &[]).expect_failure();
+    assert!(refused.contains("Could not install"), "{refused}");
+    let status = cluster.admin(&["cluster", "upgrade", "--status"]);
+    let status = status.expect_success();
+    assert!(status.contains("No upgrade published"), "{status}");
+
+    upgrade(&cluster, "/tmp/broken", &["--skip-helpers"]).expect_success();
 
     let mut rows = Vec::new();
     eventually_within(Duration::from_secs(120), "a node reports Failed", || {

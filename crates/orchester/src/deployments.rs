@@ -3,14 +3,16 @@ use orchester_config::AppConfig;
 use state::OpHash;
 use types::DeploymentInfo;
 
-use crate::iroh_client;
-use crate::known_nodes;
-use crate::node_api::{ControlSocket, NodeApi};
-use crate::remote::{TargetArgs, on_any_node};
+use crate::connection::Connection;
+use crate::node_api::NodeApi;
+use crate::output;
+use crate::remote::TargetArgs;
 use crate::root_key::RootKeyArgs;
 
 #[derive(Args, Debug)]
 pub struct DeploymentsArgs {
+    #[arg(long, help = output::JSON_HELP)]
+    pub json: bool,
     #[command(flatten)]
     pub target: TargetArgs,
     /// Signs the session with --iroh.
@@ -19,26 +21,26 @@ pub struct DeploymentsArgs {
 }
 
 pub async fn handle(args: &DeploymentsArgs, config: &AppConfig) -> anyhow::Result<()> {
-    if args.target.local {
-        let deployments = ControlSocket(config.control_socket_path())
-            .deployments()
-            .await?;
-        print!("{}", render(&deployments));
-        return Ok(());
+    let connection = Connection::open(&args.target, &args.root_key, config).await?;
+    let deployments = connection.deployments().await;
+    connection.close().await;
+    let deployments = deployments?;
+    if args.json {
+        let rows: Vec<_> = deployments
+            .iter()
+            .map(|deployment| {
+                let containers = deployment.containers.iter();
+                serde_json::json!({
+                    "root": deployment.root,
+                    "version": OpHash(deployment.version).to_string(),
+                    "restarts": deployment.restarts,
+                    "containers": containers.map(|c| c.path().to_string()).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        return output::json(&rows);
     }
-    if args.target.iroh {
-        let (_, known) = known_nodes::load_in_use(config)?;
-        let signer = args.root_key.resolve(config)?;
-        let client = iroh_client::connect_any(config, &known, None, &signer).await?;
-        let deployments = client.deployments().await;
-        client.close().await;
-        print!("{}", render(&deployments?));
-        return Ok(());
-    }
-
-    let (_, known) = known_nodes::load_in_use(config)?;
-    let table = on_any_node(&args.target, &known, None, |remote| remote.deployments())?;
-    print!("{table}");
+    print!("{}", render(&deployments));
     Ok(())
 }
 

@@ -2,14 +2,16 @@ use clap::Args;
 use orchester_config::AppConfig;
 use types::{Liveness, NodeRegistryEntry, NodeState, NodeStatusEntry, PeerPath};
 
-use crate::iroh_client;
-use crate::known_nodes;
-use crate::node_api::{ControlSocket, NodeApi};
-use crate::remote::{TargetArgs, on_any_node};
+use crate::connection::Connection;
+use crate::node_api::NodeApi;
+use crate::output;
+use crate::remote::TargetArgs;
 use crate::root_key::RootKeyArgs;
 
 #[derive(Args, Debug)]
 pub struct NodesArgs {
+    #[arg(long, help = output::JSON_HELP)]
+    pub json: bool,
     #[command(flatten)]
     pub target: TargetArgs,
     /// Signs the session with --iroh.
@@ -18,27 +20,42 @@ pub struct NodesArgs {
 }
 
 pub async fn handle(args: &NodesArgs, config: &AppConfig) -> anyhow::Result<()> {
-    if args.target.local {
-        print!(
-            "{}",
-            table_of(&ControlSocket(config.control_socket_path())).await?
-        );
-        return Ok(());
+    let connection = Connection::open(&args.target, &args.root_key, config).await?;
+    if args.json {
+        let nodes = connection.node_status().await;
+        connection.close().await;
+        return output::json(&nodes?.iter().map(Row::new).collect::<Vec<_>>());
     }
-    if args.target.iroh {
-        let (_, known) = known_nodes::load_in_use(config)?;
-        let signer = args.root_key.resolve(config)?;
-        let client = iroh_client::connect_any(config, &known, None, &signer).await?;
-        let table = table_of(&client).await;
-        client.close().await;
-        print!("{}", table?);
-        return Ok(());
-    }
-
-    let (_, known) = known_nodes::load_in_use(config)?;
-    let table = on_any_node(&args.target, &known, None, |remote| remote.nodes())?;
-    print!("{table}");
+    let table = table_of(&connection).await;
+    connection.close().await;
+    print!("{}", table?);
     Ok(())
+}
+
+/// A node in the output of `--json`. Fields are only added.
+#[derive(serde::Serialize)]
+struct Row<'a> {
+    id: String,
+    name: Option<&'a str>,
+    /// `alive`, `suspect` or `dead`.
+    liveness: String,
+    /// `active`, `cordoned` or `draining`.
+    state: String,
+    addresses: &'a [std::net::SocketAddr],
+    capabilities: &'a [String],
+}
+
+impl<'a> Row<'a> {
+    fn new(node: &'a NodeStatusEntry) -> Self {
+        Self {
+            id: output::hex(&node.entry.node_id),
+            name: node.name.as_deref(),
+            liveness: format!("{:?}", node.liveness).to_lowercase(),
+            state: format!("{:?}", node.state).to_lowercase(),
+            addresses: &node.entry.addrs,
+            capabilities: &node.entry.capabilities,
+        }
+    }
 }
 
 /// The members with names and liveness (D9.3); from a node that does not

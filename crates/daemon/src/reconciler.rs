@@ -12,7 +12,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use types::{
     ContainerId, ContainerPath, ContainerRuntime, ContainerSpec, ContainerStatus, Egress, Health,
-    Restart, RunSpec, RunVolume, RuntimeError,
+    Restart, RunSpec, RunVolume, RuntimeError, VolumeMode,
 };
 
 use crate::health::Usage;
@@ -234,6 +234,7 @@ fn run_spec(desired: &DesiredReplica) -> RunSpec {
                 target: volume.mount.clone(),
                 read_only: volume.read_only,
                 host_path: volume.host_path.clone(),
+                replicated_gb: (volume.mode == VolumeMode::Dynamic).then(|| volume.size_gb()),
             })
             .collect(),
         files: desired.spec.files.clone(),
@@ -674,6 +675,9 @@ async fn bring_up(
             stop_and_delete(&node, &id, replaces.grace).await?;
             replaced = true;
         }
+        crate::volumes::check_modes(&node, &desired.container, desired.replica, &desired.spec)
+            .await
+            .map_err(|e| StartError::Failed(format!("{e:#}")))?;
         let mut spec = run_spec(&desired);
         // The values of secrets go only into what the runtime gets.
         spec.env = plain(&texts.env);
@@ -1351,9 +1355,6 @@ impl Reconciler {
     fn start(&mut self, desired: &DesiredReplica) -> bool {
         let key = (desired.container.clone(), desired.replica);
         let id = container_id(&desired.container, desired.replica);
-        if let Some(message) = desired.spec.unsupported() {
-            return self.failed_to_start(key, message, running_as(desired));
-        }
         // Secret placeholders resolve against the replica's space (D13.1).
         let texts = match self.texts(desired) {
             Ok(texts) => texts,

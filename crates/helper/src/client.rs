@@ -29,11 +29,13 @@ pub async fn request(socket: &Path, request: &HelperRequest) -> anyhow::Result<H
 fn time_limit(request: &HelperRequest) -> Duration {
     const USUAL: Duration = Duration::from_secs(60);
     match request {
-        // Creating a container may pull the image into its namespace.
+        // Creating a container may pull the image into its namespace, and
+        // copy the data of a volume that is replicated from now on.
         // A new system is about 500 MB to write.
         HelperRequest::PullImage { .. }
         | HelperRequest::PullPrivateImage { .. }
         | HelperRequest::CreateContainer { .. }
+        | HelperRequest::CreateWithMounts { .. }
         | HelperRequest::InstallSystem { .. } => Duration::from_secs(30 * 60),
         HelperRequest::Stop { timeout_secs, .. } => {
             USUAL + Duration::from_secs((*timeout_secs).into())
@@ -89,14 +91,38 @@ pub async fn bind_port(
     port: u16,
     protocol: crate::protocol::Protocol,
 ) -> anyhow::Result<std::os::fd::OwnedFd> {
-    use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     let request = HelperRequest::BindPort {
         address,
         port,
         protocol,
     };
-    let Responses { stream } = Responses::open(socket, &request).await?;
+    request_socket(socket, &request).await
+}
+
+/// Opens a session with a container and returns the socket that carries it.
+pub async fn open_session(
+    socket: &Path,
+    id: crate::protocol::HelperContainerId,
+    kind: types::SessionKind,
+) -> anyhow::Result<UnixStream> {
+    let session = request_socket(socket, &HelperRequest::Session { id, kind }).await?;
+    let session = std::os::unix::net::UnixStream::from(session);
+    session.set_nonblocking(true)?;
+    Ok(UnixStream::from_std(session)?)
+}
+
+/// Sends a request that is answered with a socket.
+async fn request_socket(
+    socket: &Path,
+    request: &HelperRequest,
+) -> anyhow::Result<std::os::fd::OwnedFd> {
+    use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    #[cfg(target_os = "linux")]
+    let flags = MsgFlags::MSG_CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = MsgFlags::empty();
+    let Responses { stream } = Responses::open(socket, request).await?;
     let mut bytes = Vec::new();
     let mut passed: Option<OwnedFd> = None;
     let length = loop {
@@ -115,13 +141,8 @@ pub async fn bind_port(
         let received = stream.try_io(tokio::io::Interest::READABLE, || {
             let mut iov = [std::io::IoSliceMut::new(&mut buffer)];
             let mut space = nix::cmsg_space!([RawFd; 1]);
-            let message = recvmsg::<()>(
-                stream.as_raw_fd(),
-                &mut iov,
-                Some(&mut space),
-                MsgFlags::MSG_CMSG_CLOEXEC,
-            )
-            .map_err(std::io::Error::from)?;
+            let message = recvmsg::<()>(stream.as_raw_fd(), &mut iov, Some(&mut space), flags)
+                .map_err(std::io::Error::from)?;
             let mut fds = Vec::new();
             for control in message.cmsgs().map_err(std::io::Error::from)? {
                 if let ControlMessageOwned::ScmRights(received) = control {

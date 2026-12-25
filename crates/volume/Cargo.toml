@@ -1,0 +1,22 @@
+[package]
+name = "volume"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tokio    = { workspace = true }
+serde    = { workspace = true, features = ["derive"] }
+postcard = { workspace = true, features = ["use-std"] }
+anyhow   = { workspace = true }
+tracing  = { workspace = true }
+blake3   = "1"
+serde_bytes = "0.11"
+nix      = { version = "0.31", features = ["fs"] }
+
+# macOS has only the CLI, which mounts nothing.
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser    = { version = "0.23", default-features = false }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+rand     = "0.9"

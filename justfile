@@ -163,7 +163,7 @@ e2e-build:
 # Run the end-to-end tests against clusters of Docker containers, e.g.:
 # just e2e, or: just e2e a_machine_joins_over_ssh
 e2e *args: e2e-build
-    cargo test -p e2e -- --ignored --test-threads 4 {{args}}
+    cargo test -p e2e --no-fail-fast -- --ignored --test-threads 4 {{args}}
 
 # Start the machines of an e2e cluster to try things by hand; they are not
 # nodes yet. Then e.g.: just e2e-admin init node1
@@ -183,7 +183,7 @@ e2e-down:
 coverage: e2e-build
     {{e2e_builder}} clean
     {{e2e_builder}} test
-    cargo test -p e2e -- --ignored --test-threads 4
+    cargo test -p e2e --no-fail-fast -- --ignored --test-threads 4
     rm -rf target/coverage && mkdir -p target/coverage
     {{e2e_builder}} report | tar -x -C target/coverage
     @cat target/coverage/summary.txt

@@ -6,10 +6,12 @@ mod daemon;
 mod deploy;
 mod deployments;
 mod discover;
+mod exec;
 mod helper;
 mod id;
 mod image;
 mod init;
+mod install;
 mod iroh_client;
 mod join;
 mod keys;
@@ -18,15 +20,19 @@ mod logs;
 mod known_nodes;
 mod node;
 mod node_api;
+mod node_user;
 mod nodes;
 mod op;
 mod ops;
+#[cfg(target_os = "linux")]
 mod os;
+mod output;
 mod pin;
 mod ps;
 mod redeploy;
 mod registry;
 mod remote;
+mod rollout;
 mod root_key;
 mod root_key_cmd;
 mod secrets;
@@ -34,10 +40,13 @@ mod status;
 mod token;
 mod undeploy;
 mod validate;
+#[cfg(target_os = "linux")]
+mod volume_server;
 mod volumes;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use db::Db;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use crate::cluster::ClusterCommand;
@@ -45,6 +54,7 @@ use crate::daemon::DaemonArgs;
 use crate::deploy::DeployArgs;
 use crate::deployments::DeploymentsArgs;
 use crate::discover::DiscoverArgs;
+use crate::exec::ExecArgs;
 use crate::helper::HelperArgs;
 use crate::image::ImageCommand;
 use crate::init::InitArgs;
@@ -54,6 +64,7 @@ use crate::logs::LogsArgs;
 use crate::node::NodeCommand;
 use crate::nodes::NodesArgs;
 use crate::op::OpCommand;
+#[cfg(target_os = "linux")]
 use crate::os::OsCommand;
 use crate::pin::PinCommand;
 use crate::ps::PsArgs;
@@ -61,13 +72,14 @@ use crate::redeploy::RedeployArgs;
 use crate::registry::RegistryCommand;
 use crate::root_key_cmd::RootKeyCommand;
 use crate::secrets::SecretsCommand;
+use crate::status::StatusArgs;
 use crate::token::TokenCommand;
 use crate::undeploy::UndeployArgs;
 use crate::validate::ValidateArgs;
 use crate::volumes::VolumesCommand;
 
 #[derive(Parser)]
-#[command(name = "orchester", about = "Peer-to-peer container orchestrator")]
+#[command(name = "orchester", version = ::daemon::VERSION, about = "Peer-to-peer container orchestrator")]
 struct Cli {
     #[command(flatten)]
     config: ConfigArgs,
@@ -78,6 +90,48 @@ struct Cli {
 }
 
 impl Cli {
+    /// Whether the command asks or runs the node on this machine. `init`
+    /// and `join` do so too, but read files of whoever runs them first.
+    fn acts_on_this_node(&self, args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+        matches!(
+            self.command,
+            Commands::Daemon { .. } | Commands::Id | Commands::SelfCheck | Commands::Session
+        ) || args.into_iter().any(|arg| arg == "--local")
+    }
+
+    /// What is logged unless `RUST_LOG` says otherwise. The libraries report
+    /// every connection, and as errors what is none, such as an endpoint
+    /// that a short command closes.
+    fn log_filter(&self) -> String {
+        let level = self.default_log_filter();
+        let libraries = match (self.verbose, &self.command) {
+            (true, _) => return level.to_owned(),
+            (false, Commands::Daemon { .. }) => "warn",
+            (false, _) => "off",
+        };
+        let names = [
+            "iroh",
+            "iroh_blobs",
+            "iroh_docs",
+            "iroh_gossip",
+            "iroh_relay",
+            "iroh_util",
+            "noq",
+            "noq_proto",
+            // Says each query it answers.
+            "hickory_server",
+        ];
+        // They repeat for as long as a node has no way to the internet, or
+        // another node is off, which the daemon says itself.
+        let repeated = "iroh::net_report=error,iroh::address_lookup=error,\
+                        iroh::socket::remote_map=error,iroh_docs::engine::live=error";
+        names
+            .iter()
+            .fold(format!("{level},{repeated}"), |all, name| {
+                format!("{all},{name}={libraries}")
+            })
+    }
+
     /// The log level used unless `RUST_LOG` says otherwise: the daemon
     /// reports what it does, other commands only what went wrong.
     fn default_log_filter(&self) -> &'static str {
@@ -88,9 +142,10 @@ impl Cli {
                 false,
                 Commands::Helper {
                     helper_args: HelperArgs { command: None },
-                }
-                | Commands::Os { .. },
+                },
             ) => "info",
+            #[cfg(target_os = "linux")]
+            (false, Commands::Os { .. }) => "info",
             (false, _) => "warn",
         }
     }
@@ -263,12 +318,20 @@ enum Commands {
         #[command(flatten)]
         redeploy_args: RedeployArgs,
     },
-    /// open the terminal UI showing the cluster.
-    Status,
-    /// show the logs of a container.
+    /// watch the cluster in the terminal: its nodes, containers and logs.
+    Status {
+        #[command(flatten)]
+        status_args: StatusArgs,
+    },
+    /// show the logs of a container, and follow them with -f.
     Logs {
         #[command(flatten)]
         logs_args: LogsArgs,
+    },
+    /// run a command or a shell in a container.
+    Exec {
+        #[command(flatten)]
+        exec_args: ExecArgs,
     },
     /// pin containers to nodes.
     Pin {
@@ -316,6 +379,8 @@ enum Commands {
         #[command(flatten)]
         helper_args: HelperArgs,
     },
+    /// print the completions of a shell, e.g. `orchester completions bash > /etc/bash_completion.d/orchester`.
+    Completions { shell: clap_complete::Shell },
     /// signed operations, as the CLI hands them to a node over SSH.
     #[command(hide = true)]
     Op {
@@ -330,6 +395,7 @@ enum Commands {
     },
     /// what the services of the node image run.
     #[command(hide = true)]
+    #[cfg(target_os = "linux")]
     Os {
         #[command(subcommand)]
         command: OsCommand,
@@ -338,6 +404,13 @@ enum Commands {
     /// read the config and reach the running daemon (D12.4).
     #[command(hide = true)]
     SelfCheck,
+    /// carry a session of `logs` or `exec` over SSH.
+    #[command(hide = true)]
+    Session,
+    /// serve a replicated volume; only the helper runs this.
+    #[command(hide = true)]
+    #[cfg(target_os = "linux")]
+    VolumeServer { fuse: i32 },
 }
 
 /// `orchester self-check` (D12.4): opens nothing exclusive (the daemon
@@ -364,11 +437,42 @@ async fn main() -> anyhow::Result<()> {
     // other orchester instances read.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(cli.default_log_filter())),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(cli.log_filter())),
         )
         .init();
+
+    // It runs without a configuration or a home, for the helper.
+    #[cfg(target_os = "linux")]
+    if let Commands::VolumeServer { fuse } = cli.command {
+        return volume_server::handle(fuse).await;
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    if cli.acts_on_this_node(std::env::args_os())
+        || matches!(
+            &cli.command,
+            Commands::Init { init_args } if init_args.target.is_none()
+        )
+    {
+        anyhow::bail!(
+            "Only Linux machines can be nodes. From here, name one: `orchester init root@<server>`."
+        );
+    }
+
+    if cli.acts_on_this_node(std::env::args_os())
+        && let Some(user) = node_user::instead_of_root()?
+    {
+        return Err(user.become_it());
+    }
+
+    if let Commands::Completions { shell } = cli.command {
+        let mut command = Cli::command();
+        clap_complete::generate(shell, &mut command, "orchester", &mut std::io::stdout());
+        return Ok(());
+    }
 
     let mut config = orchester_config::AppConfig::load(cli.config.config.as_deref())?;
     cli.config.apply(&mut config);
@@ -396,8 +500,10 @@ async fn main() -> anyhow::Result<()> {
         Commands::Validate { validate_args } => validate::handle(validate_args)?,
         Commands::Undeploy { undeploy_args } => undeploy::handle(undeploy_args, &config).await?,
         Commands::Redeploy { redeploy_args } => redeploy::handle(redeploy_args, &config).await?,
-        Commands::Status => status::handle().await?,
+        Commands::Status { status_args } => status::handle(status_args, &config).await?,
         Commands::Logs { logs_args } => logs::handle(logs_args, &config).await?,
+        Commands::Exec { exec_args } => exec::handle(exec_args, &config).await?,
+        Commands::Session => exec::carry(&config).await?,
         Commands::Pin { command } => pin::handle(command, &config).await?,
         Commands::Registry { command } => registry::handle(command, &config).await?,
         Commands::Volumes { command } => volumes::handle(command, &config).await?,
@@ -409,7 +515,12 @@ async fn main() -> anyhow::Result<()> {
         Commands::Op { command } => op::handle(command, &config).await?,
         Commands::Blob { command } => blob::handle(command, &config).await?,
         Commands::Image { command } => image::handle(command, &config).await?,
+        #[cfg(target_os = "linux")]
         Commands::Os { command } => os::handle(command, &config).await?,
+        // Both ran before the configuration was read.
+        #[cfg(target_os = "linux")]
+        Commands::VolumeServer { .. } => {}
+        Commands::Completions { .. } => {}
         Commands::SelfCheck => self_check(&config).await?,
     }
 
@@ -737,6 +848,16 @@ mod tests {
             error.to_string(),
             "`orchester status` is not implemented yet"
         );
+    }
+
+    #[test]
+    fn commands_about_this_node_are_told_from_those_about_the_cluster() {
+        let acts = |args: &[&str]| {
+            let args = ["orchester"].iter().chain(args);
+            Cli::parse_from(args.clone()).acts_on_this_node(args.map(|arg| (*arg).into()))
+        };
+        assert!(acts(&["id"]) && acts(&["session"]) && acts(&["nodes", "--local"]));
+        assert!(!acts(&["nodes"]) && !acts(&["init"]) && !acts(&["helper"]));
     }
 
     #[test]

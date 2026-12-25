@@ -266,8 +266,7 @@ impl Endorsable for ResetClaims {
 /// A new root key, for tests.
 #[cfg(any(test, feature = "test-util"))]
 pub fn test_root_key() -> ssh_key::PrivateKey {
-    ssh_key::PrivateKey::random(&mut ssh_key::rand_core::OsRng, ssh_key::Algorithm::Ed25519)
-        .unwrap()
+    ssh_key::PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap()
 }
 
 #[cfg(test)]

@@ -346,8 +346,7 @@ mod tests {
     fn key_file(mode: u32) -> (tempfile::TempDir, std::path::PathBuf, PrivateKey) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ci_key");
-        let key = PrivateKey::random(&mut ssh_key::rand_core::OsRng, ssh_key::Algorithm::Ed25519)
-            .unwrap();
+        let key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
         std::fs::write(&path, key.to_openssh(ssh_key::LineEnding::LF).unwrap()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         (dir, path, key)

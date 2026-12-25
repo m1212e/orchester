@@ -23,6 +23,12 @@ for net in ${UNREACHABLE:-}; do
     ip route add unreachable "$net" || exit 1
 done
 
+# Docker's /dev has only the loop devices there were when the machine
+# started; the kernel makes more on demand, for all machines together.
+for n in $(seq 0 63); do
+    [ -e "/dev/loop$n" ] || mknod -m 0660 "/dev/loop$n" b 7 "$n" 2>/dev/null || true
+done
+
 # containerd (compose.yaml's privileged nodes; see docs/findings/S3.md).
 if [ -n "${CONTAINERD:-}" ]; then
     # cgroup v2: runc can enable controllers for the containers' cgroups only

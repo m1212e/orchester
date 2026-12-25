@@ -21,11 +21,12 @@ daemon             = { path = "../daemon" }
 inquire            = "0.9.4"
 dirs               = "6.0.0"
 toml               = "1"
-iroh               = "1.0.3"
+iroh               = ">=1.1, <1.2"
 ssh-agent-client-rs = "1.1.4"
 humantime          = "2"
 ratatui = "0.30.2"
 types = { version = "0.1.0", path = "../types" }
+volume = { path = "../volume" }
 compose = { version = "0.1.0", path = "../compose" }
 state = { path = "../state" }
 helper = { path = "../helper" }
@@ -39,8 +40,11 @@ gpt = "4.1.0"
 data-encoding = "2"
 fatfs = "0.3.6"
 ipnet = { version = "2", features = ["serde"] }
-nix = { version = "0.31", features = ["fs"] }
+nix = { version = "0.31", features = ["fs", "user"] }
+clap_complete = "4.6.12"
 zstd = "0.14.6"
+tempfile = "3.27.0"
+sha2 = "0.10"
 
 [dev-dependencies]
-tempfile = "3.27.0"
+rand = { workspace = true }

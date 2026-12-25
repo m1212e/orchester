@@ -202,6 +202,12 @@ pub enum HelperRequest {
         file: String,
         contents: String,
     },
+    /// Follows the output of a container or runs a command in it. Answered
+    /// with a `Socket` that carries the session.
+    Session {
+        id: HelperContainerId,
+        kind: types::SessionKind,
+    },
 }
 
 /// What a container sees besides its image.
@@ -230,6 +236,19 @@ pub enum VolumeSource {
     HostPath(String),
     /// A directory with these files, which `WriteConfig` replaces.
     Config(BTreeMap<String, String>),
+    /// On a disk with copies on other nodes. It is mounted before the
+    /// container is made, and let go of once it is deleted.
+    Replicated(ReplicatedSource),
+}
+
+/// Where a replicated volume comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicatedSource {
+    pub size_bytes: u64,
+    /// The daemon's socket for the process that serves the volume.
+    pub socket: String,
+    /// The daemon's directory for this node's copy.
+    pub dir: String,
 }
 
 /// A volume with data on this node.
@@ -444,6 +463,11 @@ impl HelperContainerId {
         format!("{}-{}", self.name, self.replica)
     }
 
+    /// The path of the container's cgroup, from the root of the cgroups.
+    pub fn cgroup(&self) -> String {
+        format!("/{}/{}", self.namespace(), self.containerd_id())
+    }
+
     /// A short hash of the id (16 hex digits) that names what the helper
     /// makes for this container on the host, such as its network namespace.
     pub fn hash(&self) -> String {
@@ -474,6 +498,21 @@ pub struct HelperContainerSpec {
     pub resolv_conf: Option<String>,
     /// containerd container labels; keys start with `orchester.`.
     pub labels: BTreeMap<String, String>,
+}
+
+/// Checks a container id: a namespace of orchester's own and a name that
+/// is one segment of a space path.
+pub fn validate_id(id: &HelperContainerId) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        id.namespace().starts_with("orchester-"),
+        "not an orchester namespace"
+    );
+    anyhow::ensure!(
+        types::is_valid_segment(&id.name),
+        "{:?} is not a valid container name",
+        id.name
+    );
+    Ok(())
 }
 
 #[cfg(test)]

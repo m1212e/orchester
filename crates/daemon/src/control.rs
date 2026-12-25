@@ -1,6 +1,7 @@
 use anyhow::Context;
 use iroh::PublicKey;
 use state::{OpHash, Outcome, SignedOperation};
+use std::collections::BTreeMap;
 use std::fs::Permissions;
 use std::future::Future;
 use std::io::ErrorKind;
@@ -12,7 +13,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 use types::{
     ContainerEntry, ContainerPath, ControlRequest, ControlResponse, DeploymentInfo, KeyEntry,
-    NodeRegistryEntry, NodeStatusEntry, ObjectKey, OperationStatus, Pin, SpacePath,
+    NodeRegistryEntry, NodeStatusEntry, ObjectKey, OperationStatus, Pin, SessionKind, SpacePath,
 };
 
 use crate::cluster_id::ClusterId;
@@ -81,6 +82,12 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
         &self,
         space: Option<&SpacePath>,
     ) -> impl Future<Output = anyhow::Result<Vec<ContainerEntry>>> + Send;
+    /// How far the replicas of the deployment `root` are with what it says
+    /// now.
+    fn rollout(
+        &self,
+        root: &SpacePath,
+    ) -> impl Future<Output = anyhow::Result<Vec<types::RolloutEntry>>> + Send;
     /// The operator's pin of a container and the one in its `compose.rhai`
     /// (D8.7).
     fn pin(&self, container: &ContainerPath) -> (Option<Pin>, Option<Pin>);
@@ -92,6 +99,13 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
         replica: u32,
         lines: u32,
     ) -> impl Future<Output = anyhow::Result<Vec<String>>> + Send;
+    /// Opens a session with a replica this node runs.
+    fn open_session(
+        &self,
+        request: &types::SessionRequest,
+    ) -> impl Future<Output = anyhow::Result<UnixStream>> + Send {
+        async move { anyhow::bail!("{} does not run here", request.container) }
+    }
     /// The volumes that hold data in `space` and below, or everywhere.
     fn volumes(
         &self,
@@ -112,6 +126,8 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     /// The secrets in `scope` and below, or all of them, sorted by path;
     /// never their values (D10.3).
     fn secrets(&self, scope: Option<&SpacePath>) -> Vec<types::SecretEntry>;
+    /// What a backup of the cluster holds, with the values of the secrets.
+    fn backup(&self) -> anyhow::Result<types::ClusterBackup>;
     /// Imports `path`, a file in the data directory's `incoming/` folder,
     /// into the blob store, tags it and removes the file (D12.2).
     fn add_blob(&self, path: &str) -> impl Future<Output = anyhow::Result<([u8; 32], u64)>> + Send;
@@ -145,6 +161,42 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = anyhow::Result<Vec<types::PendingEntry>>> + Send;
     /// Makes the node of a join token a member (D19.3).
     fn admit_node(&self, token: &str) -> impl Future<Output = anyhow::Result<PublicKey>> + Send;
+}
+
+impl Node {
+    /// The id of a replica that this node's runtime has. The error says
+    /// where it is.
+    async fn running_here(
+        &self,
+        container: &ContainerPath,
+        replica: u32,
+    ) -> anyhow::Result<types::ContainerId> {
+        let id = types::ContainerId::of(&container.space, &container.name, replica);
+        let runs_here = self
+            .runtime
+            .list_containers()
+            .await
+            .map_err(|e| anyhow::anyhow!("Could not list the containers: {e}"))?
+            .iter()
+            .any(|running| running.id == id);
+        if !runs_here {
+            let placed = match self.placements.get(container, replica).await? {
+                Some(placement) => placement.node_id(),
+                None => None,
+            };
+            let elsewhere = match placed {
+                Some(node) => {
+                    let name = self.registry.names().await?.remove(&node);
+                    format!("it runs on {}", name.unwrap_or_else(|| node.to_string()))
+                }
+                None => "it is not placed on any node".to_owned(),
+            };
+            anyhow::bail!(
+                "Replica {replica} of {container} does not run on this node; {elsewhere}"
+            );
+        }
+        Ok(id)
+    }
 }
 
 impl Cluster for Node {
@@ -227,6 +279,14 @@ impl Cluster for Node {
 
     fn secrets(&self, scope: Option<&SpacePath>) -> Vec<types::SecretEntry> {
         secret_entries(&self.state.snapshot(), scope)
+    }
+
+    fn backup(&self) -> anyhow::Result<types::ClusterBackup> {
+        crate::backup::of(
+            &self.state.snapshot(),
+            &self.secrets,
+            &self.registry.cluster_id(),
+        )
     }
 
     fn net_paths(&self) -> anyhow::Result<types::NetPaths> {
@@ -437,7 +497,7 @@ impl Cluster for Node {
         let reports = self.registry.container_reports().await?;
         let names = self.registry.names().await?;
         let members = crate::health::member_ids(&self.registry).await?;
-        let homes = crate::volumes::Homes::new(&self.registry.reports().await?);
+        let homes = crate::volumes::Homes::read(&self.registry).await?;
         let unplaced_reason = |container: &types::Container, replica: u32| {
             let pin = crate::scheduler::owner::effective_pin(&snapshot, container);
             if let Some(Err(reason)) = pin
@@ -446,10 +506,14 @@ impl Cluster for Node {
             {
                 return reason;
             }
-            match homes.of(&container.path(), replica, &container.spec, None) {
-                Some(home) => crate::containers::waiting_for_data(
-                    names.get(&home).unwrap_or(&home.to_string()),
-                ),
+            match homes.all_of(&container.path(), replica, &container.spec, None) {
+                Some(nodes) => {
+                    let nodes: Vec<String> = nodes
+                        .iter()
+                        .map(|node| names.get(node).cloned().unwrap_or_else(|| node.to_string()))
+                        .collect();
+                    crate::containers::waiting_for_data(&nodes)
+                }
                 None => crate::containers::NOT_ENOUGH_NODES.to_owned(),
             }
         };
@@ -475,9 +539,48 @@ impl Cluster for Node {
         Ok(entries)
     }
 
+    async fn rollout(&self, root: &SpacePath) -> anyhow::Result<Vec<types::RolloutEntry>> {
+        let snapshot = self.state.snapshot();
+        let Some(deployment) = snapshot.deployments.get(root) else {
+            return Ok(Vec::new());
+        };
+        let versions: BTreeMap<ContainerPath, crate::rollout::Version> = deployment
+            .containers
+            .iter()
+            .map(|container| {
+                let version = crate::rollout::Version {
+                    spec_hash: crate::reconciler::spec_hash(&container.spec),
+                    restarts: deployment.restarts,
+                };
+                (container.path(), version)
+            })
+            .collect();
+        let reports = self.registry.reports().await?;
+        let mut replicas = Vec::new();
+        for replica in self.containers(Some(root)).await? {
+            // A deployment of a space below this one is not part of it.
+            let Some(version) = versions.get(&replica.container) else {
+                continue;
+            };
+            let node = replica
+                .node
+                .and_then(|node| PublicKey::from_bytes(&node).ok());
+            let progress = crate::rollout::progress_of(
+                &replica.container,
+                replica.replica,
+                node,
+                *version,
+                &reports,
+            );
+            replicas.push(types::RolloutEntry { replica, progress });
+        }
+        Ok(replicas)
+    }
+
     async fn volumes(&self, space: Option<&SpacePath>) -> anyhow::Result<Vec<types::VolumeEntry>> {
         let mut entries = crate::volumes::entries(
             &self.state.snapshot(),
+            &self.registry.reports().await?,
             &self.registry.reports().await?,
             &self.registry.names().await?,
         );
@@ -504,30 +607,7 @@ impl Cluster for Node {
     ) -> anyhow::Result<Vec<String>> {
         use n0_future::StreamExt;
 
-        let id = types::ContainerId::of(&container.space, &container.name, replica);
-        let runs_here = self
-            .runtime
-            .list_containers()
-            .await
-            .map_err(|e| anyhow::anyhow!("Could not list the containers: {e}"))?
-            .iter()
-            .any(|running| running.id == id);
-        if !runs_here {
-            let placed = match self.placements.get(container, replica).await? {
-                Some(placement) => placement.node_id(),
-                None => None,
-            };
-            let elsewhere = match placed {
-                Some(node) => {
-                    let name = self.registry.names().await?.remove(&node);
-                    format!("it runs on {}", name.unwrap_or_else(|| node.to_string()))
-                }
-                None => "it is not placed on any node".to_owned(),
-            };
-            anyhow::bail!(
-                "Replica {replica} of {container} does not run on this node; {elsewhere}"
-            );
-        }
+        let id = self.running_here(container, replica).await?;
         let mut stream = self
             .runtime
             .stream_logs(&id)
@@ -543,6 +623,27 @@ impl Cluster for Node {
             }
         }
         Ok(tail.into())
+    }
+
+    async fn open_session(&self, request: &types::SessionRequest) -> anyhow::Result<UnixStream> {
+        let id = match &request.kind {
+            SessionKind::Logs { .. } | SessionKind::Exec { .. } => {
+                self.running_here(&request.container, request.replica)
+                    .await?
+            }
+            // The data may be here without its container.
+            SessionKind::SaveVolume { .. } | SessionKind::RestoreVolume { .. } => {
+                let path = &request.container;
+                types::ContainerId::of(&path.space, &path.name, request.replica)
+            }
+        };
+        let session = self
+            .runtime
+            .open_session(&id, &request.kind)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        session.set_nonblocking(true)?;
+        Ok(UnixStream::from_std(session)?)
     }
 
     fn pin(&self, container: &ContainerPath) -> (Option<Pin>, Option<Pin>) {
@@ -759,6 +860,12 @@ pub(crate) async fn respond(
             let (operator, compose) = cluster.pin(&container);
             ControlResponse::Pin { operator, compose }
         }
+        ControlRequest::Rollout { root } => match cluster.rollout(&root).await {
+            Ok(replicas) => ControlResponse::Rollout { replicas },
+            Err(e) => ControlResponse::Error {
+                message: e.to_string(),
+            },
+        },
         ControlRequest::Containers { space } => match cluster.containers(space.as_ref()).await {
             Ok(containers) => ControlResponse::Containers { containers },
             Err(e) => ControlResponse::Error {
@@ -781,6 +888,19 @@ pub(crate) async fn respond(
         ControlRequest::Secrets { scope } => ControlResponse::Secrets {
             secrets: cluster.secrets(scope.as_ref()),
         },
+        ControlRequest::Backup => {
+            let json = cluster
+                .backup()
+                .and_then(|backup| Ok(serde_json::to_string_pretty(&backup)?));
+            match json {
+                Ok(json) => ControlResponse::Backup {
+                    backup: types::BackupJson(json),
+                },
+                Err(e) => ControlResponse::Error {
+                    message: format!("{e:#}"),
+                },
+            }
+        }
         ControlRequest::AddBlob { path } => match cluster.add_blob(&path).await {
             Ok((hash, size)) => ControlResponse::BlobAdded { hash, size },
             Err(e) => ControlResponse::Error {
@@ -1440,6 +1560,13 @@ pub(crate) mod tests {
             Ok(Vec::new())
         }
 
+        async fn rollout(
+            &self,
+            _root: &types::SpacePath,
+        ) -> anyhow::Result<Vec<types::RolloutEntry>> {
+            Ok(Vec::new())
+        }
+
         fn pin(
             &self,
             _container: &types::ContainerPath,
@@ -1482,6 +1609,10 @@ pub(crate) mod tests {
 
         fn secrets(&self, _scope: Option<&types::SpacePath>) -> Vec<types::SecretEntry> {
             Vec::new()
+        }
+
+        fn backup(&self) -> anyhow::Result<types::ClusterBackup> {
+            anyhow::bail!("not in this test")
         }
 
         async fn add_blob(&self, _path: &str) -> anyhow::Result<([u8; 32], u64)> {

@@ -1,5 +1,6 @@
 //! The orchester daemon: the long-running process on each node.
 
+mod backup;
 pub mod client;
 pub mod cluster_id;
 mod cluster_state;
@@ -14,6 +15,7 @@ mod health;
 mod ingress;
 pub mod join;
 mod limit;
+mod metrics;
 mod net;
 mod node;
 pub mod node_identity;
@@ -30,17 +32,20 @@ mod reconciler;
 mod relay;
 pub mod releases;
 pub mod removal;
+mod replication;
 mod reset;
 mod rollout;
 pub mod rotation;
 pub mod runtime;
 mod scheduler;
 mod secrets;
+pub mod sessions;
 pub mod signed;
 #[cfg(test)]
 mod test_support;
 mod upgrade;
 mod volumes;
+mod who;
 
 use db::Db;
 use iroh::{
@@ -95,6 +100,9 @@ const ALPN: &[u8] = b"orchester/peer/0";
 /// How many requests each open protocol (joining, removal notices) serves
 /// at once. Anyone can connect to them, so they must not tie up the node.
 const MAX_OPEN_REQUESTS: usize = 32;
+/// How long a starting node waits for the members to answer at their
+/// addresses.
+const FIRST_ANSWERS: std::time::Duration = std::time::Duration::from_secs(1);
 /// How often blobs nothing needs any more are deleted.
 const BLOB_GC_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
@@ -138,7 +146,8 @@ pub async fn run_until(
 ) -> anyhow::Result<()> {
     let runtime: Arc<dyn ContainerRuntime> = match config.runtime {
         orchester_config::Runtime::Containerd => {
-            Arc::new(runtime::HelperRuntime::new(helper::SOCKET))
+            let volumes = replication::Paths::new(config);
+            Arc::new(runtime::HelperRuntime::new(helper::SOCKET).with_volumes(volumes))
         }
         orchester_config::Runtime::Podman => {
             anyhow::bail!("The podman runtime is not supported yet")
@@ -183,8 +192,18 @@ async fn run_until_on(
 
     // Joining is how a node becomes a member, and a removed node can only
     // be told over an open protocol, so only those are open to everyone;
-    // clients prove themselves with a session (D0.1).
-    let gate = MembershipGate::new(&[join::ALPN, enroll::ALPN, removal::ALPN, client::ALPN]);
+    // clients prove themselves with a session (D0.1). Whoever may be a
+    // member at an old address is asked who it is.
+    let gate = MembershipGate::new(&[
+        join::ALPN,
+        enroll::ALPN,
+        removal::ALPN,
+        client::ALPN,
+        sessions::ALPN,
+        who::ALPN,
+    ]);
+
+    let links = gossip::links::Links::default();
 
     // The members' reported addresses, so every member is dialable by its
     // id alone (D2.1).
@@ -200,6 +219,7 @@ async fn run_until_on(
         .address_lookup(relay_lookup.clone())
         .secret_key(secret_key)
         .hooks(gate.clone())
+        .hooks(links.clone())
         .bind_addr(SocketAddr::new(
             Ipv4Addr::UNSPECIFIED.into(),
             config.iroh_port,
@@ -257,8 +277,9 @@ async fn run_until_on(
     // The members' addresses as this node last synced them, before gossip
     // and the documents dial the members by id: a restarted node (an
     // upgrade, D12.3) otherwise finds no address for them and does not
-    // dial again.
-    if let Err(e) = peers::refresh(&lookup, &node_registry, own_id).await {
+    // dial again. It does not wait long for those that are away.
+    let mut book = peers::AddressBook::new(lookup.clone(), node_registry.clone(), own_id)?;
+    if let Ok(Err(e)) = tokio::time::timeout(FIRST_ANSWERS, book.refresh(|_| ())).await {
         tracing::warn!(error = %e, "could not read the members' addresses");
     }
     let health = Arc::new(std::sync::Mutex::new(health::Tracker::new(
@@ -281,6 +302,8 @@ async fn run_until_on(
     // joins them on every topic once they are synced.
     let topics = Topics::join(
         &gossip,
+        &endpoint,
+        &links,
         cluster_id,
         registry_key.clone(),
         node_registry.clone(),
@@ -292,12 +315,12 @@ async fn run_until_on(
     let (tun_tx, tun_rx) = tokio::sync::watch::channel(None);
     let (subnets_tx, subnets_rx) = tokio::sync::watch::channel(Default::default());
     let net_protocol = net::forward::NetProtocol::default();
+    let volume_protocol = replication::VolumeProtocol::default();
     let (power, waker) = power::select(power::Host::read().mac).await;
     let v6_prefix = net::v6::cluster_prefix(&cluster_id);
     let node = Node {
         registry: node_registry.clone(),
         state: state.clone(),
-        lookup: lookup.clone(),
         topics,
         health: health.clone(),
         runtime,
@@ -320,6 +343,7 @@ async fn run_until_on(
         net_paths: Arc::default(),
         net_relay: Arc::default(),
         forwarder: net_protocol.forwarder.clone(),
+        volumes: volume_protocol.clone(),
         secrets: secrets::SecretsKeys::new(registry_key.clone()),
         own_records: Arc::new(tokio::sync::watch::channel(Vec::new()).0),
         zone: Arc::default(),
@@ -372,6 +396,14 @@ async fn run_until_on(
         cluster_id: Some(cluster_id),
     };
     let _control = ControlServer::start(&config.control_socket_path(), info.clone(), node.clone())?;
+    let _sessions = sessions::SessionServer::start(&config.session_socket_path(), node.clone())?;
+    let _metrics = match config.metrics_listen {
+        Some(address) => Some({
+            let own = *endpoint.id().as_bytes();
+            metrics::MetricsServer::start(address, own, node.clone()).await?
+        }),
+        None => None,
+    };
     let addresses = own_addresses(&endpoint, v6_prefix);
     node_registry
         .register(endpoint.id(), Vec::new(), addresses.clone())
@@ -406,6 +438,8 @@ async fn run_until_on(
     ));
 
     let router = Router::builder(endpoint.clone())
+        .accept(who::ALPN, who::Here)
+        .accept(gossip::links::ALPN, links)
         .accept(
             join::ALPN,
             JoinProtocol {
@@ -431,9 +465,17 @@ async fn run_until_on(
                 limit: ConnectionLimit::new(MAX_OPEN_REQUESTS),
             },
         )
-        .accept(client::ALPN, ClientProtocol::new(info, node.clone()))
+        .accept(
+            client::ALPN,
+            ClientProtocol::new(info.clone(), node.clone()),
+        )
+        .accept(
+            sessions::ALPN,
+            ClientProtocol::for_sessions(info, node.clone()),
+        )
         .accept(ALPN, PeerProtocol)
         .accept(net::forward::ALPN, net_protocol.clone())
+        .accept(replication::ALPN, volume_protocol.clone())
         .accept(BLOBS_ALPN, BlobsProtocol::new(&blobs, None))
         .accept(GOSSIP_ALPN, gossip)
         .accept(DOCS_ALPN, docs.clone())
@@ -509,15 +551,10 @@ async fn run_until_on(
         own_id,
     ));
     let topics = node.topics.clone();
-    tokio::spawn(peers::keep_fresh(
-        node.lookup.clone(),
-        node_registry.clone(),
-        own_id,
-        move |members| {
-            let topics = topics.clone();
-            tokio::spawn(async move { topics.join_peers(members).await });
-        },
-    ));
+    tokio::spawn(peers::keep_fresh(book, move |members| {
+        let topics = topics.clone();
+        tokio::spawn(async move { topics.join_peers(members).await });
+    }));
     // After the first sync, so a joining node folds what it synced.
     node.state.open(db, &docs).await?;
     tracing::info!(
@@ -529,6 +566,11 @@ async fn run_until_on(
     tokio::spawn(power::warn_unready(node.clone()));
     tokio::spawn(power::idle::run(node.clone()));
     tokio::spawn(power::wake::run(node.clone(), cluster_id));
+    tokio::spawn(replication::run(
+        node.clone(),
+        replication::Paths::new(config),
+        volume_protocol,
+    ));
     tokio::spawn(scheduler::run(node.clone()));
     let reconciling = tokio::spawn(reconciler::run(node.clone()));
     tokio::spawn(net::firewall::keep(node.clone()));

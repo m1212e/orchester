@@ -15,6 +15,8 @@ rustPlatform.buildRustPackage {
       ../Cargo.toml
       ../Cargo.lock
       ../crates
+      # `orchester init <server>` runs it there.
+      ../scripts/install.sh
     ];
   };
   cargoLock.lockFile = ../Cargo.lock;

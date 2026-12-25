@@ -87,6 +87,8 @@ pub struct RunVolume {
     /// The directory of the node to mount; `None`: one the runtime keeps
     /// for the container's replica under the volume's name.
     pub host_path: Option<String>,
+    /// Its size, if it has copies on other nodes.
+    pub replicated_gb: Option<u32>,
 }
 
 /// The data of a volume the runtime keeps, whether or not its container is
@@ -200,6 +202,21 @@ pub trait ContainerRuntime: Send + Sync + 'static {
                 "there is no volume {name} of {}",
                 id.0
             )))
+        })
+    }
+
+    /// Opens a session with the container: its output, or a command in it.
+    /// The socket carries [`crate::ToSession`] and [`crate::FromSession`].
+    fn open_session<'a>(
+        &'a self,
+        id: &'a ContainerId,
+        kind: &'a crate::SessionKind,
+    ) -> BoxFuture<'a, Result<std::os::unix::net::UnixStream, RuntimeError>> {
+        let _ = (id, kind);
+        Box::pin(async {
+            Err(RuntimeError::Unavailable(
+                "this runtime has no sessions with containers".to_owned(),
+            ))
         })
     }
 

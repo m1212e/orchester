@@ -1,4 +1,6 @@
 //! The partition of an image that holds its seed.
+// Only the node image reads seeds, and it is Linux.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use anyhow::Context;
 use daemon::enroll::Seed;

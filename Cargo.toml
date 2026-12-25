@@ -10,6 +10,7 @@ members = [
     "crates/testkit",
     "crates/e2e",
     "crates/helper",
+    "crates/volume",
 ]
 # Spike scratch crates (spikes/sN/) build on their own, outside the workspace.
 exclude = ["spikes"]
@@ -24,7 +25,8 @@ tracing-subscriber  = { version = "0.3", features = ["env-filter"] }
 thiserror           = "2"
 anyhow              = "1"
 clap                = { version = "4", features = ["derive", "env"] }
-ssh-key             = "0"
+ssh-key             = "0.7"
+rand                = "0.10"
 redb                = "4"
 # The dev profile, but taking the paths of a release build (see
 # `cfg!(debug_assertions)`). The Docker cluster in crates/e2e runs it.
@@ -32,3 +34,8 @@ redb                = "4"
 inherits = "dev"
 debug-assertions = false
 debug = "line-tables-only"
+
+# What the releases ship: small, but with names in a backtrace.
+[profile.release]
+lto = "thin"
+strip = "debuginfo"

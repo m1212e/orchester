@@ -139,10 +139,7 @@ pub(crate) fn plan(
                 // Pinned: on its node while that is a member, whatever its
                 // liveness, since it cannot go anywhere else.
                 Some(pinned) => node == pinned && members.contains(&node),
-                None => {
-                    let sticky_kept = existing[&replica].sticky || keeps_data;
-                    members.contains(&node) && (liveness(node) != Liveness::Dead || sticky_kept)
-                }
+                None => members.contains(&node) && (liveness(node) != Liveness::Dead || sticky),
             };
             // Two owners may have given one port of a node to two containers:
             // the first by name keeps it.
@@ -158,11 +155,11 @@ pub(crate) fn plan(
                 continue;
             }
             let previous = existing.get(&replica).copied();
-            let home = homes.of(&path, replica, &container.spec, None);
+            let homes = homes.all_of(&path, replica, &container.spec, None);
             let candidates: Vec<Candidate> = open
                 .iter()
                 .filter(|node| pinned_to.is_none_or(|pinned| **node == pinned))
-                .filter(|node| home.is_none_or(|home| **node == home))
+                .filter(|node| homes.as_ref().is_none_or(|homes| homes.contains(*node)))
                 .filter(|node| !ports.held_by_another(**node, container, |_| true))
                 .map(|node| {
                     let free = capacity.get(node).copied().unwrap_or_default();
@@ -358,11 +355,18 @@ pub(crate) fn to_wake(
                 }
             }
             Some(Err(_)) => {}
-            Some(Ok(None)) | None if container.spec.keeps_data() => {
+            Some(Ok(None)) | None
+                if container.spec.keeps_data()
+                    || (0..container.spec.replicas).any(|replica| {
+                        let homes = homes.all_of(&path, replica, &container.spec, None);
+                        homes.is_some()
+                    }) =>
+            {
+                // One of the nodes with the data of each replica.
                 wake.extend(
                     (0..container.spec.replicas)
-                        .filter_map(|replica| homes.of(&path, replica, &container.spec, None))
-                        .filter(|home| asleep.contains(home)),
+                        .filter_map(|replica| homes.all_of(&path, replica, &container.spec, None))
+                        .filter_map(|nodes| nodes.into_iter().find(|node| asleep.contains(node))),
                 );
             }
             Some(Ok(None)) | None => {
@@ -861,6 +865,34 @@ mod tests {
         assert_eq!(written, Vec::new());
     }
 
+    /// Its volume was static and is replicated now, or its pin was cleared.
+    #[test]
+    fn a_replica_that_was_sticky_once_leaves_a_dead_node() {
+        let (members, own) = members();
+        let dead = *members.iter().find(|m| **m != own).unwrap();
+        let placements = vec![Placement {
+            sticky: true,
+            ..placed(0, dead, 3, own)
+        }];
+
+        let written = plan(
+            &snapshot(1),
+            &placements,
+            &dead_one(dead),
+            &capacity(&members),
+            &members,
+            own,
+            true,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &Homes::default(),
+        );
+
+        assert_eq!(written.len(), 1);
+        assert_ne!(written[0].node_id(), Some(dead));
+        assert!(!written[0].sticky);
+    }
+
     #[test]
     fn containers_with_the_same_host_port_run_on_different_nodes() {
         let (members, _) = members();
@@ -921,20 +953,24 @@ mod tests {
             mode: Default::default(),
             replicas: None,
             host_path: None,
+            size_gb: None,
             read_only: false,
         }];
-        let homes = Homes::new(&BTreeMap::from([(
-            home,
-            crate::volumes::NodeVolumes {
-                node_id: *home.as_bytes(),
-                volumes: vec![crate::volumes::HeldVolume {
-                    container: path("web"),
-                    replica: 0,
-                    name: "data".to_owned(),
-                    modified_ms: 1,
-                }],
-            },
-        )]));
+        let homes = Homes::new(
+            &BTreeMap::from([(
+                home,
+                crate::volumes::NodeVolumes {
+                    node_id: *home.as_bytes(),
+                    volumes: vec![crate::volumes::HeldVolume {
+                        container: path("web"),
+                        replica: 0,
+                        name: "data".to_owned(),
+                        modified_ms: 1,
+                    }],
+                },
+            )]),
+            &BTreeMap::new(),
+        );
         let plan_with = |placements: &[Placement], state: NodeState, home_dead: bool| {
             plan(
                 &snapshot,

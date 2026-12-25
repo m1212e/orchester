@@ -4,6 +4,7 @@
 # as a system service. node-entrypoint plays the service manager; the
 # markers live outside /run, which is a fresh tmpfs after every restart.
 markers=/var/lib/orchester-e2e
+[ "$1" = --quiet ] && shift
 case "$*" in
     "--user daemon-reload" | "daemon-reload") ;;
     "--user enable --now orchester.service")

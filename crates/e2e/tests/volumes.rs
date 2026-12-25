@@ -92,7 +92,7 @@ fn a_volume_outlives_its_container_and_is_found_again() {
     assert_eq!(deploy(&cluster, 2, 2), node);
     let row = |used: &str| {
         vec![
-            ["my-app/db", "0", "data", &node, used]
+            ["my-app/db", "0", "data", &node, "only", "one", used]
                 .map(str::to_owned)
                 .to_vec(),
         ]
