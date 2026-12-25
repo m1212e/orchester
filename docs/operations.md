@@ -3,9 +3,10 @@
 ## Servers and firewall
 
 A server needs Linux with systemd, x86_64 or aarch64, and containerd 1.7 or newer.
-`orchester init` and `orchester join` install containerd and the other packages
-over SSH. This was tried on Ubuntu 24.04. Debian, Fedora, RHEL, openSUSE and Arch
-should work, but were not tried yet.
+`orchester init` and `orchester join` install containerd and the other packages over
+SSH, as root or as a user whose `sudo` asks for no password. This was tried on
+Ubuntu 24.04. Debian, Fedora, RHEL, openSUSE and Arch should work, but were not
+tried yet.
 
 Open these ports between your servers, and those that your containers use:
 
