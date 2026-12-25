@@ -51,11 +51,36 @@ pub struct RunSpec {
     pub cpu_millicores: Option<u32>,
     /// Join the container network (D6).
     pub network: bool,
+    /// The volumes it mounts.
+    pub volumes: Vec<RunVolume>,
+    /// The files it finds in place, by path, with their contents.
+    pub files: BTreeMap<String, String>,
     /// The container's `/etc/resolv.conf` (D11).
     pub resolv_conf: Option<String>,
     /// Labels the runtime keeps with the container and lists again; keys
     /// start with `orchester.` (D8.5).
     pub labels: BTreeMap<String, String>,
+}
+
+/// A volume a container mounts at `target`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunVolume {
+    pub name: String,
+    pub target: String,
+    pub read_only: bool,
+    /// The directory of the node to mount; `None`: one the runtime keeps
+    /// for the container's replica under the volume's name.
+    pub host_path: Option<String>,
+}
+
+/// The data of a volume the runtime keeps, whether or not its container is
+/// there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeVolume {
+    pub id: ContainerId,
+    pub name: String,
+    /// When its directory last changed, in ms since the Unix epoch.
+    pub modified_ms: u64,
 }
 
 /// A container the runtime holds, as it lists it (D8.5).
@@ -114,6 +139,26 @@ pub trait ContainerRuntime: Send + Sync + 'static {
         &'a self,
         id: &'a ContainerId,
     ) -> BoxFuture<'a, Result<(), RuntimeError>>;
+
+    /// The volumes whose data the runtime keeps.
+    fn list_volumes(&self) -> BoxFuture<'_, Result<Vec<RuntimeVolume>, RuntimeError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Deletes the data of the volume `name` of a container that is not
+    /// there any more.
+    fn delete_volume<'a>(
+        &'a self,
+        id: &'a ContainerId,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<(), RuntimeError>> {
+        Box::pin(async move {
+            Err(RuntimeError::Other(format!(
+                "there is no volume {name} of {}",
+                id.0
+            )))
+        })
+    }
 
     /// Runs `command` in the running container and returns its exit status
     /// (D14.4: a busy check). Runtimes that cannot fail.

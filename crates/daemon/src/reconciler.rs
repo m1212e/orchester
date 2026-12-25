@@ -11,7 +11,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use types::{
     ContainerId, ContainerPath, ContainerRuntime, ContainerSpec, ContainerStatus, Egress, RunSpec,
-    RuntimeError,
+    RunVolume, RuntimeError,
 };
 
 use crate::health::Usage;
@@ -174,6 +174,18 @@ fn run_spec(desired: &DesiredReplica) -> RunSpec {
         memory_mb: resources.and_then(|r| r.memory_mb),
         cpu_millicores: resources.and_then(|r| r.cpu_millicores),
         network: false,
+        volumes: desired
+            .spec
+            .volumes
+            .iter()
+            .map(|volume| RunVolume {
+                name: volume.name.clone(),
+                target: volume.mount.clone(),
+                read_only: volume.read_only,
+                host_path: volume.host_path.clone(),
+            })
+            .collect(),
+        files: desired.spec.files.clone(),
         resolv_conf: None,
         labels: labels(desired),
     }
@@ -458,7 +470,7 @@ pub(crate) async fn stop_everything(
 async fn bring_up(
     node: Node,
     desired: DesiredReplica,
-    env: BTreeMap<String, zeroize::Zeroizing<String>>,
+    texts: Texts,
     network: Option<Attachment>,
     replaces: bool,
     pulls: Arc<Semaphore>,
@@ -495,12 +507,9 @@ async fn bring_up(
             replaced = true;
         }
         let mut spec = run_spec(&desired);
-        // The values of secrets go only into the environment the runtime
-        // gets.
-        spec.env = env
-            .iter()
-            .map(|(name, value)| (name.clone(), value.as_str().to_owned()))
-            .collect();
+        // The values of secrets go only into what the runtime gets.
+        spec.env = plain(&texts.env);
+        spec.files = plain(&texts.files);
         if let Some(network) = &network {
             network.connect(&key).await?;
             spec.network = true;
@@ -534,6 +543,20 @@ async fn bring_up(
         replaced,
         result,
     }
+}
+
+/// A container's environment and files with their secret placeholders
+/// resolved.
+struct Texts {
+    env: BTreeMap<String, zeroize::Zeroizing<String>>,
+    files: BTreeMap<String, zeroize::Zeroizing<String>>,
+}
+
+fn plain(texts: &BTreeMap<String, zeroize::Zeroizing<String>>) -> BTreeMap<String, String> {
+    texts
+        .iter()
+        .map(|(name, value)| (name.clone(), value.as_str().to_owned()))
+        .collect()
 }
 
 /// Starts a replica that exited again, as it is: with what it wrote and
@@ -918,9 +941,12 @@ impl Reconciler {
     fn start(&mut self, desired: &DesiredReplica) -> bool {
         let key = (desired.container.clone(), desired.replica);
         let id = container_id(&desired.container, desired.replica);
+        if let Some(message) = desired.spec.unsupported() {
+            return self.failed_to_start(key, message, running_as(desired));
+        }
         // Secret placeholders resolve against the replica's space (D13.1).
-        let env = match self.environment(desired) {
-            Ok(env) => env,
+        let texts = match self.texts(desired) {
+            Ok(texts) => texts,
             Err(message) => return self.failed_to_start(key, message, running_as(desired)),
         };
         let network = match self.gateway() {
@@ -944,7 +970,7 @@ impl Reconciler {
         let work = bring_up(
             self.node.clone(),
             desired.clone(),
-            env,
+            texts,
             network,
             self.running.contains_key(&key),
             self.pulls.clone(),
@@ -1015,22 +1041,23 @@ impl Reconciler {
         }
     }
 
-    /// The replica's environment with its secret placeholders resolved,
-    /// or why it cannot start (the text never holds a value).
-    fn environment(
-        &self,
-        desired: &DesiredReplica,
-    ) -> Result<BTreeMap<String, zeroize::Zeroizing<String>>, String> {
+    /// The replica's environment and files with their secret placeholders
+    /// resolved, or why it cannot start (the text never holds a value).
+    fn texts(&self, desired: &DesiredReplica) -> Result<Texts, String> {
         let snapshot = self.node.state.snapshot();
         let secrets = &self.node.secrets;
         // A secret the snapshot holds that this node cannot decrypt (yet).
         let undecryptable = std::cell::Cell::new(false);
-        crate::placeholders::resolve(&desired.spec.env, &desired.container.space, |path| {
-            let value = secrets.decrypt(snapshot.secrets.get(path)?).ok();
-            undecryptable.set(undecryptable.get() || value.is_none());
-            value
-        })
-        .map_err(|e| match e {
+        let resolve = |texts| {
+            crate::placeholders::resolve(texts, &desired.container.space, |path| {
+                let value = secrets.decrypt(snapshot.secrets.get(path)?).ok();
+                undecryptable.set(undecryptable.get() || value.is_none());
+                value
+            })
+        };
+        let resolved = resolve(&desired.spec.env)
+            .and_then(|env| resolve(&desired.spec.files).map(|files| Texts { env, files }));
+        resolved.map_err(|e| match e {
             crate::placeholders::PlaceholderError::Unknown { name } if undecryptable.get() => {
                 format!("this node cannot decrypt secret {name} yet")
             }
@@ -1160,6 +1187,9 @@ impl Reconciler {
             Ok(()) => self.last_report = Some(Instant::now()),
             Err(e) => tracing::warn!(error = %e, "could not report the containers"),
         }
+        if let Err(e) = crate::volumes::report(&self.node).await {
+            tracing::debug!(error = %e, "could not report the volumes");
+        }
     }
 }
 
@@ -1184,18 +1214,8 @@ mod tests {
 
     fn spec(image: &str) -> ContainerSpec {
         ContainerSpec {
-            image: image.to_owned(),
             replicas: 2,
-            volumes: Vec::new(),
-            env: Default::default(),
-            ports: Vec::new(),
-            resources: None,
-            pin: None,
-            proxy: None,
-            backend: None,
-            command: None,
-            power: None,
-            egress: Default::default(),
+            ..ContainerSpec::new(image)
         }
     }
 

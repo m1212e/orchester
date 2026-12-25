@@ -11,20 +11,7 @@ fn deploy(root: &str) -> Operation {
         containers: vec![Container {
             space: root.parse().unwrap(),
             name: "web".to_owned(),
-            spec: ContainerSpec {
-                image: "nginx".to_owned(),
-                replicas: 1,
-                volumes: Vec::new(),
-                env: Default::default(),
-                ports: Vec::new(),
-                resources: None,
-                pin: None,
-                proxy: None,
-                backend: None,
-                command: None,
-                power: None,
-                egress: Default::default(),
-            },
+            spec: ContainerSpec::new("nginx"),
         }],
         seq: 1,
     }

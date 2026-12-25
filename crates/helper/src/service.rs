@@ -1,7 +1,9 @@
 //! What `orchester helper` answers.
 
 use crate::containerd::{self, Containerd};
-use crate::protocol::{HelperContainerId, HelperRequest, HelperResponse};
+use crate::protocol::{
+    HelperContainerId, HelperContainerSpec, HelperMounts, HelperRequest, HelperResponse,
+};
 use crate::server::Handler;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,6 +21,8 @@ pub struct Service {
     pub containerd: PathBuf,
     /// The uid of the daemon's user, which owns the TUN device.
     pub uid: u32,
+    /// The directories of the node containers may use.
+    pub host_paths: Arc<Vec<PathBuf>>,
     /// Held by what mounts the ESP or writes a slot: one at a time.
     pub system: Arc<Mutex<()>>,
 }
@@ -36,6 +40,7 @@ impl Service {
         Self {
             containerd: PathBuf::from(containerd::SOCKET),
             uid: config.uid,
+            host_paths: Arc::new(config.host_paths.clone()),
             system: Default::default(),
         }
     }
@@ -54,6 +59,18 @@ impl Handler for Service {
 }
 
 impl Service {
+    async fn create(
+        &self,
+        id: &HelperContainerId,
+        spec: &HelperContainerSpec,
+        mounts: &HelperMounts,
+    ) -> anyhow::Result<()> {
+        Containerd::connect(&self.containerd)
+            .await?
+            .create(id, spec, mounts, &self.host_paths)
+            .await
+    }
+
     /// Runs a request; returns the last (or only) response.
     async fn answer(
         &self,
@@ -73,7 +90,23 @@ impl Service {
                 HelperResponse::Done
             }
             HelperRequest::CreateContainer { id, spec } => {
-                containerd().await?.create(&id, &spec).await?;
+                self.create(&id, &spec, &HelperMounts::default()).await?;
+                HelperResponse::Done
+            }
+            HelperRequest::CreateWithMounts { id, spec, mounts } => {
+                self.create(&id, &spec, &mounts).await?;
+                HelperResponse::Done
+            }
+            HelperRequest::ListVolumes => HelperResponse::Volumes {
+                volumes: blocking(crate::volumes::list).await?,
+            },
+            HelperRequest::DeleteVolume { id, name } => {
+                containerd::validate_id(&id)?;
+                anyhow::ensure!(
+                    !containerd().await?.exists(&id).await?,
+                    "{id} still uses its volumes; undeploy it first"
+                );
+                blocking(move || crate::volumes::delete(&id, &name)).await?;
                 HelperResponse::Done
             }
             HelperRequest::Start { id } => {

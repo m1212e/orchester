@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use types::{
     BoxFuture, ContainerId, ContainerRuntime, ContainerStatus, LogStream, RunSpec,
-    RuntimeContainer, RuntimeError,
+    RuntimeContainer, RuntimeError, RuntimeVolume,
 };
 
 /// What a [`MockContainerRuntime`] was asked to do. A test double, so the
@@ -29,6 +29,8 @@ pub enum Call {
 pub struct MockContainerRuntime {
     calls: Arc<Mutex<Vec<Call>>>,
     containers: Arc<Mutex<BTreeMap<String, RuntimeContainer>>>,
+    /// The volumes it was asked to keep, until they are deleted.
+    volumes: Arc<Mutex<Vec<RuntimeVolume>>>,
     /// Images whose pull fails.
     missing: Arc<Mutex<Vec<String>>>,
 }
@@ -123,6 +125,16 @@ impl ContainerRuntime for MockContainerRuntime {
             if held.contains_key(&id.0) {
                 return Err(RuntimeError::Other(format!("{} exists already", id.0)));
             }
+            let mut volumes = self.volumes.lock().expect("volumes lock is not poisoned");
+            for volume in spec.volumes.iter().filter(|v| v.host_path.is_none()) {
+                if !volumes.iter().any(|v| v.id == *id && v.name == volume.name) {
+                    volumes.push(RuntimeVolume {
+                        id: id.clone(),
+                        name: volume.name.clone(),
+                        modified_ms: 0,
+                    });
+                }
+            }
             held.insert(
                 id.0.clone(),
                 RuntimeContainer {
@@ -185,6 +197,27 @@ impl ContainerRuntime for MockContainerRuntime {
         })
     }
 
+    fn list_volumes(&self) -> BoxFuture<'_, Result<Vec<RuntimeVolume>, RuntimeError>> {
+        Box::pin(async move {
+            let volumes = self.volumes.lock().expect("volumes lock is not poisoned");
+            Ok(volumes.clone())
+        })
+    }
+
+    fn delete_volume<'a>(
+        &'a self,
+        id: &'a ContainerId,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<(), RuntimeError>> {
+        Box::pin(async move {
+            self.volumes
+                .lock()
+                .expect("volumes lock is not poisoned")
+                .retain(|volume| volume.id != *id || volume.name != name);
+            Ok(())
+        })
+    }
+
     fn delete_container<'a>(
         &'a self,
         id: &'a ContainerId,
@@ -212,6 +245,8 @@ mod tests {
             memory_mb: None,
             cpu_millicores: None,
             network: false,
+            volumes: Vec::new(),
+            files: Default::default(),
             resolv_conf: None,
             labels: Default::default(),
         }

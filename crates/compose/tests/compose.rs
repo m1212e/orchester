@@ -336,3 +336,36 @@ fn egress_is_read_from_rhai_and_checked_at_its_line() {
         assert_eq!(errors[0].line, Some(2), "{errors:?}");
     }
 }
+
+#[test]
+fn a_file_comes_from_the_deployed_directory_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("my-app");
+    std::fs::create_dir_all(root.join("web")).unwrap();
+    std::fs::write(root.join("web/nginx.conf"), "listen 80; # ${secret:key}").unwrap();
+    std::fs::write(dir.path().join("id_ed25519"), "private").unwrap();
+    let compose = root.join("web/compose.rhai");
+    let with = |name: &str| {
+        let text = format!(
+            r#"let web = container(#{{ image: "nginx", files: #{{ "/etc/nginx.conf": file("{name}") }} }});"#
+        );
+        std::fs::write(&compose, text).unwrap();
+        compose::evaluate(&root)
+    };
+
+    let containers = with("nginx.conf").unwrap();
+    assert_eq!(
+        containers[0].spec.files["/etc/nginx.conf"],
+        "listen 80; # ${secret:key}"
+    );
+    let outside = with("../../id_ed25519").unwrap_err();
+    assert!(
+        outside[0]
+            .message
+            .contains("outside of the deployed directory"),
+        "{}",
+        outside[0].message
+    );
+    assert_eq!(outside[0].line, Some(1));
+    assert!(with("missing.conf").is_err());
+}

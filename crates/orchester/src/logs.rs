@@ -6,8 +6,9 @@ use clap::Args;
 use orchester_config::AppConfig;
 use types::ContainerPath;
 
+use crate::connection::known_node;
 use crate::iroh_client;
-use crate::known_nodes::{self, KnownNodes};
+use crate::known_nodes;
 use crate::node_api::{ControlSocket, NodeApi};
 use crate::remote::{Remote, TargetArgs, on_any_node};
 use crate::root_key::RootKeyArgs;
@@ -112,16 +113,6 @@ fn node_of(table: &str, container: &ContainerPath, replica: u32) -> Option<Optio
             _ => None,
         }
     })
-}
-
-fn known_node<'a>(known: &'a KnownNodes, node: &str) -> anyhow::Result<&'a known_nodes::KnownNode> {
-    known
-        .nodes
-        .iter()
-        .find(|known| known.node_id == node)
-        .with_context(|| {
-            format!("Node {node} is not in the cluster file. Add it with `orchester discover`.")
-        })
 }
 
 fn not_deployed(args: &LogsArgs) -> anyhow::Error {

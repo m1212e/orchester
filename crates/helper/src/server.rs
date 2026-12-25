@@ -223,6 +223,7 @@ mod tests {
             root_key: String::new(),
             ip: None,
             nft: None,
+            host_paths: Vec::new(),
         }
     }
 

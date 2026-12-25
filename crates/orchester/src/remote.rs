@@ -112,6 +112,13 @@ impl Remote {
         })
     }
 
+    /// Sends any control request to the daemon on the remote machine.
+    pub fn ask(&self, request: &types::ControlRequest) -> anyhow::Result<types::ControlResponse> {
+        let command = format!("{} op ask --local", self.bin);
+        let answer = self.run(&command, Some(&op::encode_hex(request)))?;
+        op::decode_hex(&answer, "answer")
+    }
+
     /// Asks the remote node for its id.
     pub fn node_info(&self) -> anyhow::Result<NodeInfo> {
         NodeInfo::parse(&self.run(&format!("{} id", self.bin), None)?)

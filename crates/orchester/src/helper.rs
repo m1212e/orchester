@@ -5,7 +5,7 @@ use anyhow::Context;
 use clap::{Args, Subcommand};
 use helper::protocol::{HelperContainerId, HelperContainerSpec};
 use helper::{HelperConfig, HelperRequest, HelperResponse};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const UNIT_PATH: &str = "/etc/systemd/system/orchester-helper.service";
@@ -45,6 +45,12 @@ pub enum HelperCommand {
         #[arg(long, help = "The user the orchester daemon runs as")]
         user: String,
     },
+    /// let containers mount a directory of this machine, and what is below
+    /// it, with `host_path` (run as root).
+    AllowHostPath {
+        #[arg(help = "The directory, e.g. /srv/media")]
+        path: PathBuf,
+    },
     /// check that the helper answers the daemon's user.
     Check {
         #[arg(
@@ -67,6 +73,12 @@ pub async fn handle(args: &HelperArgs) -> anyhow::Result<()> {
         Some(HelperCommand::Install { user }) => {
             install(user, String::new())?;
             println!("Installed the orchester helper for {user}");
+            Ok(())
+        }
+        Some(HelperCommand::AllowHostPath { path }) => {
+            let path = allow_host_path(path, Path::new(helper::config::CONFIG_PATH))?;
+            run_systemctl(&["restart", SERVICE_NAME])?;
+            println!("Containers on this node may now use {}", path.display());
             Ok(())
         }
         Some(HelperCommand::Check { image, list }) => {
@@ -102,8 +114,12 @@ pub(crate) fn install(user: &str, root_key: String) -> anyhow::Result<()> {
     if !helper::running_as_root() {
         anyhow::bail!("orchester helper install must run as root");
     }
-    let config = HelperConfig::for_user(user, root_key)?;
+    let mut config = HelperConfig::for_user(user, root_key)?;
     let config_path = Path::new(helper::config::CONFIG_PATH);
+    // What root allowed stays allowed when the helper is installed again.
+    if let Ok(previous) = HelperConfig::load(config_path) {
+        config.host_paths = previous.host_paths;
+    }
     if let Some(dir) = config_path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -118,6 +134,27 @@ pub(crate) fn install(user: &str, root_key: String) -> anyhow::Result<()> {
     // `enable --now` leaves a running helper as it is; a reinstall
     // (an upgrade, §16) must run the new binary.
     run_systemctl(&["restart", SERVICE_NAME])
+}
+
+/// Adds a directory to the ones containers may use, and returns its real
+/// path.
+fn allow_host_path(path: &Path, config_path: &Path) -> anyhow::Result<PathBuf> {
+    let real = std::fs::canonicalize(path)
+        .with_context(|| format!("There is no {} on this machine", path.display()))?;
+    anyhow::ensure!(real.is_dir(), "{} is not a directory", real.display());
+    let text = real.to_string_lossy();
+    types::check_host_path(&text).map_err(anyhow::Error::msg)?;
+    let mut config = HelperConfig::load(config_path)?;
+    if !config.host_paths.contains(&real) {
+        config.host_paths.push(real.clone());
+        std::fs::write(config_path, config.render()?).with_context(|| {
+            format!(
+                "Failed to write {} (run this as root)",
+                config_path.display()
+            )
+        })?;
+    }
+    Ok(real)
 }
 
 /// Puts a copy of `source` at `target`, owned by the caller (root) and
@@ -331,6 +368,26 @@ mod tests {
         let mode = std::fs::metadata(&target).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o755);
         assert!(!target.with_extension("new").exists());
+    }
+
+    #[test]
+    fn an_allowed_directory_is_kept_in_the_config_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("helper.toml");
+        let before = "user = \"felix\"\nuid = 1000\n";
+        std::fs::write(&config_path, before).unwrap();
+        let media = dir.path().join("media");
+        std::fs::create_dir(&media).unwrap();
+        let media = media.canonicalize().unwrap();
+
+        for _ in 0..2 {
+            assert_eq!(allow_host_path(&media, &config_path).unwrap(), media);
+        }
+        let config = HelperConfig::load(&config_path).unwrap();
+        assert_eq!(config.host_paths, std::slice::from_ref(&media));
+        assert_eq!(config.user, "felix");
+        assert!(allow_host_path(Path::new("/"), &config_path).is_err());
+        assert!(allow_host_path(&config_path, &config_path).is_err());
     }
 
     #[test]

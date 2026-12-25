@@ -13,10 +13,12 @@ pub mod oci;
 pub mod programs;
 pub mod protocol;
 pub mod release;
+pub mod rootfs;
 pub mod seccomp;
 pub mod server;
 pub mod service;
 pub mod system;
+pub mod volumes;
 pub mod wireguard;
 
 pub use client::request;

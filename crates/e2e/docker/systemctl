@@ -14,8 +14,8 @@ case "$*" in
         ;;
     "restart orchester-helper")
         # The service loop starts it again (Restart=always).
-        if [ -e "$markers/helper.pid" ]; then
-            kill -INT "$(cat "$markers/helper.pid")" 2>/dev/null || true
+        if [ -e "$markers/orchester-helper.pid" ]; then
+            kill -INT "$(cat "$markers/orchester-helper.pid")" 2>/dev/null || true
         fi
         ;;
     *)
