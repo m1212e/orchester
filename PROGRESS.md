@@ -915,6 +915,7 @@ delete earlier entries. Format:
 - `README.md`, `docs/compose.md`, `docs/operations.md`; a test evaluates every Rhai block in them.
 - All dependencies updated: `cargo audit` found 11 known vulnerabilities. One is left, in code that only nightly compilers build (`.cargo/audit.toml`).
 - Pitfall: iroh stays below 1.2, as `noq` 1.3 broke `RecvStream::read_to_end` on a stream that was read to its end, so iroh-docs reports successful syncs as failed and joins time out.
+- Pitfall: a database that `redb` 4.6 wrote makes 4.1 panic, so `cluster upgrade --rollback` over such an update does not work. After the first release, update `redb` only with a test of the way back.
 - A joining node tries a failed first sync again.
 - The CLI type-checks for macOS; what only a node does is left out there.
 - Fixed: a replica that was bound to its node once (its volume was static, or it had `Pin::Auto`) stayed on it when it died; `ps` showed replicas on dead nodes as running; the example's proxy did not survive its node.
