@@ -42,5 +42,6 @@ fatfs = "0.3.6"
 ipnet = { version = "2", features = ["serde"] }
 nix = { version = "0.31", features = ["fs", "user"] }
 clap_complete = "4.6.12"
+zstd = "0.14.6"
 tempfile = "3.27.0"
 sha2 = "0.10"

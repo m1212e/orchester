@@ -2,7 +2,9 @@
 {
   lib,
   rustPlatform,
+  pkg-config,
   protobuf,
+  zstd,
 }:
 rustPlatform.buildRustPackage {
   pname = "orchester";
@@ -20,7 +22,12 @@ rustPlatform.buildRustPackage {
     "-p"
     "orchester"
   ];
-  nativeBuildInputs = [ protobuf ];
+  nativeBuildInputs = [
+    pkg-config
+    protobuf
+  ];
+  # nixpkgs builds with its own zstd, so its fixes come with newer packages.
+  buildInputs = [ zstd ];
   # CI's `check` job runs the tests.
   doCheck = false;
 }

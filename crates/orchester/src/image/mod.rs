@@ -8,7 +8,7 @@ use anyhow::Context;
 use clap::{Args, Subcommand};
 use daemon::enroll::{self, EnrolClaims, Seed, StaticNetwork};
 use daemon::releases::{self, Source};
-use helper::release::{OsManifest, SignedManifest, release_key};
+use helper::release::{OsFile, OsManifest, SignedManifest, release_key};
 use orchester_config::AppConfig;
 use std::fs::File;
 use std::io::{IsTerminal, Seek, Write};
@@ -269,9 +269,48 @@ async fn fetch(source: &str, config: &AppConfig) -> anyhow::Result<(OsManifest, 
     let path = Path::new(&config.client_dir).join(format!("os-image.{}", std::process::id()));
     let mut file = create(&path)?;
     std::fs::remove_file(&path)?;
-    source.file(&manifest.image, &mut file).await?;
+    // It is published compressed, but the manifest describes what is written.
+    let packed = OsFile {
+        name: format!("{}.zst", manifest.image.name),
+        ..manifest.image.clone()
+    };
+    let mut unpacker = unpacker(&file, manifest.image.size)?;
+    source.file(&packed, &mut unpacker).await?;
+    unpacker.flush()?;
     file.rewind()?;
     Ok((manifest, file))
+}
+
+/// Unpacks what is written to it into `target`, at most `size` bytes: nothing
+/// has checked the download yet.
+fn unpacker<W: Write>(
+    target: W,
+    size: u64,
+) -> std::io::Result<zstd::stream::write::Decoder<'static, AtMost<W>>> {
+    zstd::stream::write::Decoder::new(AtMost { target, left: size })
+}
+
+/// Refuses to write more than `left` bytes.
+struct AtMost<W> {
+    target: W,
+    left: u64,
+}
+
+impl<W: Write> Write for AtMost<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() as u64 > self.left {
+            return Err(std::io::Error::other(
+                "The image is larger than it should be",
+            ));
+        }
+        let written = self.target.write(bytes)?;
+        self.left -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.target.flush()
+    }
 }
 
 /// Fails unless `image` is the one in the manifest; leaves it at its start.
@@ -392,6 +431,23 @@ mod tests {
         assert_eq!(good.stream_position().unwrap(), 0);
         assert!(check_image(&manifest, &mut file("bad", b"an image!")).is_err());
         assert!(check_image(&manifest, &mut file("longer", b"the image and more")).is_err());
+    }
+
+    #[test]
+    fn a_compressed_image_is_unpacked_up_to_its_size() {
+        let image = vec![7; 1 << 20];
+        let packed = zstd::encode_all(&image[..], 0).unwrap();
+
+        let mut unpacked = Vec::new();
+        let mut writer = unpacker(&mut unpacked, image.len() as u64).unwrap();
+        writer.write_all(&packed).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        assert!(unpacked == image);
+
+        let mut writer = unpacker(Vec::new(), image.len() as u64 - 1).unwrap();
+        let written = writer.write_all(&packed).and_then(|()| writer.flush());
+        assert!(written.is_err());
     }
 
     #[test]
