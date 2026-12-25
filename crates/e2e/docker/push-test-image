@@ -2,16 +2,27 @@
 # Builds an image FROM scratch holding a static busybox (busybox-static)
 # and pushes it to a registry over its HTTP API, without docker or skopeo:
 #
-#   push-test-image <registry> <name> <tag> [<user>]
+#   push-test-image <registry> <name> <tag> [<user>] [caddy]
 #
 # With <user>, the image runs as that user (uid 1000), who owns its /data.
+# With `caddy`, it holds Caddy and runs it like the official image.
 set -euo pipefail
-registry=$1 name=$2 tag=$3 user=${4:-}
+registry=$1 name=$2 tag=$3 user=${4:-} program=${5:-}
 work=$(mktemp -d)
 mkdir -p "$work/root/bin"
 cp /bin/busybox "$work/root/bin/busybox"
 # What `busybox httpd` serves at / (it runs in /).
 echo "orchester-test" >"$work/root/index.html"
+cmd='["busybox","httpd","-f","-p","8080"]'
+if [ "$program" = caddy ]; then
+    mkdir -p "$work/root/usr/bin" "$work/root/tmp"
+    cp /usr/bin/caddy "$work/root/usr/bin/caddy"
+    # The libraries it is linked to, where it looks for them.
+    ldd /usr/bin/caddy | grep -o '/[^ ]*' | while read -r library; do
+        install -D "$library" "$work/root$library"
+    done
+    cmd='["caddy","run","--config","/etc/caddy/Caddyfile","--adapter","caddyfile"]'
+fi
 reproducible=(--sort=name --mtime=@0 --numeric-owner -C "$work/root" -f "$work/layer.tar")
 if [ -n "$user" ]; then
     mkdir -p "$work/root/etc" "$work/root/data"
@@ -27,7 +38,7 @@ sha() { sha256sum "$1" | cut -d' ' -f1; }
 diff_id=sha256:$(sha "$work/layer.tar")
 arch=$(dpkg --print-architecture)
 cat >"$work/config.json" <<JSON
-{"architecture":"$arch","os":"linux","config":{"User":"$user","Env":["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],"Cmd":["busybox","httpd","-f","-p","8080"]},"rootfs":{"type":"layers","diff_ids":["$diff_id"]}}
+{"architecture":"$arch","os":"linux","config":{"User":"$user","Env":["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],"Cmd":$cmd},"rootfs":{"type":"layers","diff_ids":["$diff_id"]}}
 JSON
 push_blob() {
     local file=$1 digest=sha256:$(sha "$1") location

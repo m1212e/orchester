@@ -11,6 +11,7 @@ pub mod enroll;
 mod gate;
 mod gossip;
 mod health;
+mod ingress;
 pub mod join;
 mod limit;
 mod net;
@@ -498,6 +499,7 @@ async fn run_until_on(
     tokio::spawn(scheduler::run(node.clone()));
     let reconciling = tokio::spawn(reconciler::run(node.clone()));
     tokio::spawn(net::firewall::keep(node.clone()));
+    tokio::spawn(ingress::keep(node.clone()));
     tokio::spawn(net::wireguard::keep_wireguard(node.clone(), wg_private));
     tokio::spawn(net::path::watch_relays(node.clone()));
     tokio::spawn(net::keep_reachable(node.clone(), reachable_tx));

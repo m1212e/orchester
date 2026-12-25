@@ -269,7 +269,10 @@ impl Cluster for Node {
         // Not a rule of the state: two nodes could take conflicting
         // deployments at the same time. The nodes cope with that.
         let (_, content) = operation.verify()?;
-        if let Some(conflict) = crate::net::ports::conflict(&self.state.snapshot(), &content) {
+        let snapshot = self.state.snapshot();
+        let conflict = crate::net::ports::conflict(&snapshot, &content)
+            .or_else(|| crate::ingress::conflict(&snapshot, &content));
+        if let Some(conflict) = conflict {
             anyhow::bail!("{conflict}");
         }
         self.state.submit(operation).await

@@ -26,11 +26,12 @@ ENTRYPOINT ["builder"]
 # that machine's. Ubuntu 24.04 for its
 # containerd 2.x (docs/findings/S3.md: Debian bookworm's 1.6 has no transfer
 # service, and only 2.x reads hosts.toml for plain-HTTP registries);
-# busybox-static and curl build and push the test image (push-test-image).
+# busybox-static and curl build and push the test images (push-test-image),
+# one of them with caddy.
 FROM ubuntu:24.04 AS machine
 RUN apt-get update \
     && apt-get install -y --no-install-recommends openssh-server openssh-client iproute2 iptables nftables \
-       containerd runc busybox-static curl ca-certificates wireguard-tools \
+       containerd runc busybox-static caddy curl ca-certificates wireguard-tools \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /run/sshd /root/.ssh
 COPY sshd.conf /etc/ssh/sshd_config.d/orchester.conf

@@ -188,6 +188,12 @@ pub enum HelperRequest {
         space: SpacePath,
         credentials: types::RegistryCredentials,
     },
+    /// Writes a file of the container's `VolumeSource::Config`.
+    WriteConfig {
+        id: HelperContainerId,
+        file: String,
+        contents: String,
+    },
 }
 
 /// What a container sees besides its image.
@@ -214,6 +220,8 @@ pub enum VolumeSource {
     Managed,
     /// In this directory of the node, which root has to have allowed.
     HostPath(String),
+    /// A directory with these files, which `WriteConfig` replaces.
+    Config(BTreeMap<String, String>),
 }
 
 /// A volume with data on this node.

@@ -88,6 +88,12 @@ fn mounts(spec: &RunSpec) -> HelperMounts {
                     None => VolumeSource::Managed,
                 },
             })
+            .chain(spec.config.iter().map(|config| HelperVolume {
+                name: "config".to_owned(),
+                target: config.target.clone(),
+                read_only: true,
+                source: VolumeSource::Config(config.files.clone()),
+            }))
             .collect(),
         files: spec
             .files
@@ -113,6 +119,22 @@ impl ContainerRuntime for HelperRuntime {
         Box::pin(self.ask_done(HelperRequest::PullImage {
             image: image.to_owned(),
         }))
+    }
+
+    fn write_config<'a>(
+        &'a self,
+        id: &'a ContainerId,
+        file: &'a str,
+        contents: &'a str,
+    ) -> BoxFuture<'a, Result<(), RuntimeError>> {
+        Box::pin(async move {
+            self.ask_done(HelperRequest::WriteConfig {
+                id: helper_id(id)?,
+                file: file.to_owned(),
+                contents: contents.to_owned(),
+            })
+            .await
+        })
     }
 
     fn pull_private_image<'a>(
@@ -368,6 +390,7 @@ mod tests {
             network: true,
             volumes: Vec::new(),
             files: Default::default(),
+            config: None,
             resolv_conf: Some("nameserver 10.213.1.1\n".into()),
             labels: Default::default(),
         }

@@ -280,6 +280,7 @@ mod tests {
             network: false,
             volumes: Vec::new(),
             files: Default::default(),
+            config: None,
             resolv_conf: None,
             labels: Default::default(),
         }

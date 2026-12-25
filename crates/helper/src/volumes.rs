@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 pub const VOLUMES_DIR: &str = "/var/lib/orchester-volumes";
 /// Where the files of containers lie: `<hash of the container>/<n>`.
 const FILES_DIR: &str = "/var/lib/orchester-helper/files";
+/// Where the files lie that the daemon rewrites: `<hash of the container>/`.
+const CONFIG_DIR: &str = "/var/lib/orchester-helper/config";
 /// The most volumes, and the most files, of one container.
 const MAX_MOUNTS: usize = 64;
 
@@ -77,6 +79,20 @@ pub fn prepare(
             )
             .with_context(|| format!("Could not make the volume {}", volume.name))?,
             VolumeSource::HostPath(path) => allowed(path, allowed_host_paths)?,
+            VolumeSource::Config(files) => {
+                let dir = config_dir(id);
+                // The container before may still have it mounted: the same
+                // directory stays, with other files.
+                std::fs::create_dir_all(&dir)?;
+                std::fs::set_permissions(
+                    Path::new(CONFIG_DIR),
+                    std::fs::Permissions::from_mode(0o700),
+                )?;
+                for (file, contents) in files {
+                    write_config(id, file, contents)?;
+                }
+                dir
+            }
         };
         made.push(bind(
             &source,
@@ -117,13 +133,37 @@ fn bind(source: &Path, target: &str, read_only: bool, options: &[&str]) -> anyho
         .build()?)
 }
 
+fn config_dir(id: &HelperContainerId) -> PathBuf {
+    Path::new(CONFIG_DIR).join(id.hash())
+}
+
+/// Replaces a file in the container's configuration: whoever reads it sees
+/// either the old or the new one.
+pub fn write_config(id: &HelperContainerId, file: &str, contents: &str) -> anyhow::Result<()> {
+    write_whole(&config_dir(id), file, contents)
+}
+
+fn write_whole(dir: &Path, file: &str, contents: &str) -> anyhow::Result<()> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b);
+    anyhow::ensure!(
+        !file.is_empty() && file.len() <= 64 && !file.starts_with('.') && file.bytes().all(plain),
+        "{file:?} is not a plain file name"
+    );
+    let new = dir.join(format!(".{file}.new"));
+    std::fs::write(&new, contents).with_context(|| format!("Could not write {}", new.display()))?;
+    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o444))?;
+    std::fs::rename(&new, dir.join(file))?;
+    Ok(())
+}
+
 fn files_dir(id: &HelperContainerId) -> PathBuf {
     Path::new(FILES_DIR).join(id.hash())
 }
 
 /// Removes the files a container was given.
 pub fn forget_files(id: &HelperContainerId) -> anyhow::Result<()> {
-    remove_dir(&files_dir(id))
+    remove_dir(&files_dir(id))?;
+    remove_dir(&config_dir(id))
 }
 
 fn remove_dir(dir: &Path) -> anyhow::Result<()> {
@@ -399,6 +439,20 @@ mod tests {
         assert!(allowed(&path("srv/data"), &[]).is_err());
         assert!(allowed(&path("srv/none"), &list).is_err());
         assert!(allowed(&path("srv/../srv"), &list).is_err());
+    }
+
+    #[test]
+    fn a_configuration_is_replaced_whole_and_stays_in_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        for contents in ["one", "two"] {
+            write_whole(dir.path(), "Caddyfile", contents).unwrap();
+            let read = std::fs::read_to_string(dir.path().join("Caddyfile")).unwrap();
+            assert_eq!(read, contents);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        for bad in ["", "../x", "a/b", ".hidden"] {
+            assert!(write_whole(dir.path(), bad, "x").is_err(), "{bad}");
+        }
     }
 
     #[test]

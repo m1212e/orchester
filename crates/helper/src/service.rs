@@ -89,6 +89,11 @@ impl Service {
                     .await?;
                 HelperResponse::Done
             }
+            HelperRequest::WriteConfig { id, file, contents } => {
+                containerd::validate_id(&id)?;
+                crate::volumes::write_config(&id, &file, &contents)?;
+                HelperResponse::Done
+            }
             HelperRequest::PullPrivateImage {
                 image,
                 space,

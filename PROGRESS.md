@@ -865,3 +865,10 @@ delete earlier entries. Format:
 - Ruling: Q98.
 - Verified locally: unit tests, clippy, e2e `registry.rs`, `secrets.rs`, `runtime.rs`.
 - Next: HTTP ingress (D15).
+
+## 2026-12-25 — HTTP ingress (D15)
+- `daemon::ingress` writes routes for Caddy and Traefik; `WriteConfig` and `VolumeSource::Config` in the helper.
+- New in `proxy(…)`: `domain` and `path`.
+- Ruling: Q99.
+- Verified locally: unit tests, clippy, e2e `ingress.rs` with Caddy 2.6 over HTTPS (asked during a deployment of the served containers: no request failed). For Traefik only that version 3 loads a configuration of the generated form; no end-to-end test.
+- Next: replicated volumes (D18).

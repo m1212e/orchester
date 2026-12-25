@@ -95,6 +95,14 @@ services:
       interval: 500ms
       retries: 40
 
+  # Pushes registry:5000/caddy:2, for the tests that ask for it.
+  caddy-seed:
+    image: orchester-e2e-machine
+    entrypoint: ["push-test-image", "registry:5000", "caddy", "2", "", "caddy"]
+    environment:
+      NO_PROXY: registry
+      no_proxy: registry
+
   vault-seed:
     image: orchester-e2e-machine
     entrypoint: ["sh", "-c", "echo 'user = e2e:e2e-password' >~/.curlrc && push-test-image vault:5000 team/app 1"]

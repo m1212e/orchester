@@ -61,11 +61,21 @@ pub struct RunSpec {
     pub volumes: Vec<RunVolume>,
     /// The files it finds in place, by path, with their contents.
     pub files: BTreeMap<String, String>,
+    /// A directory whose files the node rewrites while it runs.
+    pub config: Option<RunConfig>,
     /// The container's `/etc/resolv.conf` (D11).
     pub resolv_conf: Option<String>,
     /// Labels the runtime keeps with the container and lists again; keys
     /// start with `orchester.` (D8.5).
     pub labels: BTreeMap<String, String>,
+}
+
+/// A read-only directory at `target`, and the files in it at first
+/// ([`ContainerRuntime::write_config`] replaces them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunConfig {
+    pub target: String,
+    pub files: BTreeMap<String, String>,
 }
 
 /// A volume a container mounts at `target`.
@@ -161,6 +171,17 @@ pub trait ContainerRuntime: Send + Sync + 'static {
         &'a self,
         id: &'a ContainerId,
     ) -> BoxFuture<'a, Result<(), RuntimeError>>;
+
+    /// Writes a file of the container's [`RunConfig`], all at once.
+    fn write_config<'a>(
+        &'a self,
+        id: &'a ContainerId,
+        file: &'a str,
+        contents: &'a str,
+    ) -> BoxFuture<'a, Result<(), RuntimeError>> {
+        let _ = (id, file, contents);
+        Box::pin(async { Ok(()) })
+    }
 
     /// The volumes whose data the runtime keeps.
     fn list_volumes(&self) -> BoxFuture<'_, Result<Vec<RuntimeVolume>, RuntimeError>> {

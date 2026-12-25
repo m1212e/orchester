@@ -237,6 +237,7 @@ fn run_spec(desired: &DesiredReplica) -> RunSpec {
             })
             .collect(),
         files: desired.spec.files.clone(),
+        config: None,
         resolv_conf: None,
         labels: labels(desired),
     }
@@ -677,6 +678,9 @@ async fn bring_up(
         // The values of secrets go only into what the runtime gets.
         spec.env = plain(&texts.env);
         spec.files = plain(&texts.files);
+        crate::ingress::attach(&node, &desired.container, &desired.spec, &mut spec)
+            .await
+            .map_err(|e| StartError::Failed(format!("{e:#}")))?;
         if let Some(network) = &network {
             network.connect(&key).await?;
             spec.network = true;

@@ -99,6 +99,12 @@ impl Cluster {
             .expect_success();
     }
 
+    /// Puts `registry:5000/caddy:2` into the registry.
+    pub fn push_caddy(&self) {
+        self.compose(&["run", "--rm", "caddy-seed"], None)
+            .expect_success();
+    }
+
     /// Runs orchester on the admin's machine, with the root key in its SSH
     /// agent.
     pub fn admin(&self, args: &[&str]) -> Output {
