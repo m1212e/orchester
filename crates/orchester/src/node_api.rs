@@ -50,6 +50,10 @@ pub(crate) trait NodeApi {
     async fn cluster_config(&self) -> anyhow::Result<Option<types::ClusterConfig>>;
     /// Wakes a member (D14.5).
     async fn wake_node(&self, node: [u8; 32]) -> anyhow::Result<()>;
+    /// The last lines of the node's own journal (D19.10).
+    async fn system_logs(&self, unit: Option<String>, lines: u32) -> anyhow::Result<Vec<String>>;
+    /// Hands the node a reset request (D19.10).
+    async fn reset_node(&self, statement: Vec<u8>) -> anyhow::Result<()>;
     /// Hands the node a sleep request (D14.5).
     async fn sleep_node(&self, statement: Vec<u8>) -> anyhow::Result<()>;
     /// The members' power reports (D14.5).
@@ -139,6 +143,14 @@ impl NodeApi for ControlSocket {
 
     async fn wake_node(&self, node: [u8; 32]) -> anyhow::Result<()> {
         control::wake_node(&self.0, node).await
+    }
+
+    async fn system_logs(&self, unit: Option<String>, lines: u32) -> anyhow::Result<Vec<String>> {
+        control::system_logs(&self.0, unit, lines).await
+    }
+
+    async fn reset_node(&self, statement: Vec<u8>) -> anyhow::Result<()> {
+        control::reset_node(&self.0, statement).await
     }
 
     async fn sleep_node(&self, statement: Vec<u8>) -> anyhow::Result<()> {
@@ -316,6 +328,26 @@ impl NodeApi for IrohClient {
     async fn wake_node(&self, node: [u8; 32]) -> anyhow::Result<()> {
         match self.request(&ControlRequest::WakeNode { node }).await? {
             ControlResponse::WakeSent => Ok(()),
+            response => unexpected(response),
+        }
+    }
+
+    async fn system_logs(&self, unit: Option<String>, lines: u32) -> anyhow::Result<Vec<String>> {
+        match self
+            .request(&ControlRequest::SystemLogs { unit, lines })
+            .await?
+        {
+            ControlResponse::SystemLogs { lines } => Ok(lines),
+            response => unexpected(response),
+        }
+    }
+
+    async fn reset_node(&self, statement: Vec<u8>) -> anyhow::Result<()> {
+        match self
+            .request(&ControlRequest::ResetNode { statement })
+            .await?
+        {
+            ControlResponse::ResetSent => Ok(()),
             response => unexpected(response),
         }
     }

@@ -260,6 +260,14 @@ impl Service {
                 blocking(crate::system::restart).await?;
                 HelperResponse::Done
             }
+            HelperRequest::SystemLogs { unit, lines } => HelperResponse::SystemLogs {
+                lines: blocking(move || crate::system::logs(unit.as_deref(), lines)).await?,
+            },
+            HelperRequest::ResetSystem => {
+                let _one = self.system.lock().await;
+                blocking(crate::system::reset).await?;
+                HelperResponse::Done
+            }
             // The connection answers it itself: the socket travels next to
             // the response (`server::connection`).
             HelperRequest::BindPort { .. } => {

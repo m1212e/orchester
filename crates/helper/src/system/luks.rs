@@ -1,7 +1,7 @@
 //! What the header of the encrypted partition says.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 
 /// The first header of LUKS2: 4 KiB binary, then JSON padded with zeros, by
@@ -17,6 +17,23 @@ pub fn sealed_to_a_tpm(device: &Path) -> anyhow::Result<bool> {
     sealed(&header)
 }
 
+/// Both headers and every key slot lie before the data, by default in the
+/// first 16 MiB; a larger header would still lose all its keys' metadata.
+const KEY_AREA_BYTES: usize = 16 * 1024 * 1024;
+
+/// Overwrites the headers and the keys of the LUKS2 partition at `device`.
+/// Nobody can read the data any more, whatever keys they have.
+pub fn destroy_header(device: &Path) -> anyhow::Result<()> {
+    let mut device = File::options().read(true).write(true).open(device)?;
+    let mut magic = [0; 4];
+    device.read_exact(&mut magic)?;
+    anyhow::ensure!(magic == *b"LUKS", "This is not a LUKS partition");
+    device.rewind()?;
+    device.write_all(&vec![0; KEY_AREA_BYTES])?;
+    device.sync_all()?;
+    Ok(())
+}
+
 fn sealed(header: &[u8]) -> anyhow::Result<bool> {
     anyhow::ensure!(
         header.starts_with(b"LUKS\xba\xbe\x00\x02"),
@@ -30,6 +47,21 @@ fn sealed(header: &[u8]) -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_destroyed_header_leaves_no_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let mut content = vec![7; KEY_AREA_BYTES + 512];
+        assert!(std::fs::write(&path, &content).is_ok() && destroy_header(&path).is_err());
+        content[..4].copy_from_slice(b"LUKS");
+        std::fs::write(&path, &content).unwrap();
+
+        destroy_header(&path).unwrap();
+        let left = std::fs::read(&path).unwrap();
+        assert_eq!(left.len(), content.len());
+        assert!(left[..KEY_AREA_BYTES].iter().all(|byte| *byte == 0));
+    }
 
     #[test]
     fn the_header_says_whether_a_tpm_holds_the_key() {

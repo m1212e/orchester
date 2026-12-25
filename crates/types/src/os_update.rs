@@ -54,6 +54,8 @@ pub enum OsState {
     Failed {
         reason: String,
     },
+    /// It destroys its data as soon as it is removed (D19.10).
+    Resetting,
 }
 
 impl std::fmt::Display for OsState {
@@ -65,6 +67,7 @@ impl std::fmt::Display for OsState {
             Self::Installing => write!(f, "installing"),
             Self::Restarting => write!(f, "restarting"),
             Self::Failed { reason } => write!(f, "failed: {reason}"),
+            Self::Resetting => write!(f, "resetting"),
         }
     }
 }

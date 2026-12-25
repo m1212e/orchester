@@ -181,6 +181,14 @@ pub enum HelperRequest {
         egress: BTreeMap<Ipv4Addr, ContainerEgress>,
         published: PublishedPorts,
     },
+    /// The last lines of the journal of one of orchester's units or
+    /// `kernel`, or of all those units, answered with `SystemLogs` (D19.10).
+    SystemLogs {
+        unit: Option<String>,
+        lines: u32,
+    },
+    /// Destroys the header of the encrypted `/var` and powers off (D19.10).
+    ResetSystem,
 }
 
 /// What a container sees besides its image.
@@ -324,6 +332,10 @@ pub enum HelperResponse {
     /// The volumes with data on this node.
     Volumes {
         volumes: Vec<StoredVolume>,
+    },
+    /// Oldest first (D19.10).
+    SystemLogs {
+        lines: Vec<String>,
     },
 }
 

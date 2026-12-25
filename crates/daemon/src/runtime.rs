@@ -372,6 +372,7 @@ mod tests {
             ip: None,
             nft: None,
             host_paths: Vec::new(),
+            journalctl: None,
         };
         let serving = socket.clone();
         let handler = recorder.clone();

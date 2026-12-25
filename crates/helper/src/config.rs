@@ -17,8 +17,8 @@ pub struct HelperConfig {
     /// knew it. Nothing reads it yet.
     #[serde(default)]
     pub root_key: String,
-    /// Where iproute2's `ip` and nftables' `nft` are, on systems that keep
-    /// them elsewhere than in `/usr/sbin` and the like (D19.2).
+    /// Where iproute2's `ip`, nftables' `nft` and systemd's `journalctl`
+    /// are, on systems that keep them elsewhere than in `/usr/sbin` and the like (D19.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -27,6 +27,8 @@ pub struct HelperConfig {
     /// (`host_path`), each with everything below it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_paths: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journalctl: Option<PathBuf>,
 }
 
 impl HelperConfig {
@@ -41,6 +43,7 @@ impl HelperConfig {
             ip: None,
             nft: None,
             host_paths: Vec::new(),
+            journalctl: None,
         })
     }
 
@@ -78,6 +81,7 @@ mod tests {
             ip: Some("/nix/store/x/bin/ip".into()),
             nft: None,
             host_paths: vec!["/srv".into()],
+            journalctl: None,
         };
         std::fs::write(&path, config.render().unwrap()).unwrap();
         assert_eq!(HelperConfig::load(&path).unwrap(), config);

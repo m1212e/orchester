@@ -247,8 +247,9 @@ pub fn access(request: &ControlRequest) -> Access {
         | ControlRequest::PendingNodes
         | ControlRequest::Volumes { .. }
         | ControlRequest::OsUpdates => Access::AnySession,
-        // Costs power on another machine.
-        ControlRequest::WakeNode { .. } => Access::Right {
+        // The journal says a lot about a machine; a wake costs power on
+        // another one.
+        ControlRequest::SystemLogs { .. } | ControlRequest::WakeNode { .. } => Access::Right {
             right: "nodes",
             space: None,
         },
@@ -265,6 +266,7 @@ pub fn access(request: &ControlRequest) -> Access {
         | ControlRequest::SubmitOperation { .. }
         | ControlRequest::RotateRoot { .. }
         | ControlRequest::SleepNode { .. }
+        | ControlRequest::ResetNode { .. }
         | ControlRequest::AdmitNode { .. } => Access::AnySession,
     }
 }
@@ -506,12 +508,9 @@ impl IrohClient {
         cluster_id: ClusterId,
         sign: impl FnOnce(&SessionClaims) -> anyhow::Result<Session>,
     ) -> anyhow::Result<Self> {
-        let endpoint = crate::endpoint_builder(config)
-            .secret_key(iroh::SecretKey::generate())
-            .bind()
-            .await?;
-        match Self::open(&endpoint, node, cluster_id, sign).await {
-            Ok((connection, node)) => Ok(Self {
+        let (endpoint, connection) = dial(config, node).await?;
+        match Self::open(&endpoint, &connection, cluster_id, sign).await {
+            Ok(node) => Ok(Self {
                 endpoint,
                 connection,
                 node,
@@ -525,21 +524,17 @@ impl IrohClient {
 
     async fn open(
         endpoint: &iroh::Endpoint,
-        node: iroh::EndpointAddr,
+        connection: &Connection,
         cluster_id: ClusterId,
         sign: impl FnOnce(&SessionClaims) -> anyhow::Result<Session>,
-    ) -> anyhow::Result<(Connection, NodeInfo)> {
+    ) -> anyhow::Result<NodeInfo> {
         let session = sign(&SessionClaims {
             cluster_id,
             client_id: *endpoint.id().as_bytes(),
             expires_at: now_secs() + CLIENT_SESSION.as_secs(),
         })?;
-        let connection = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(node, ALPN))
-            .await
-            .context("Timed out connecting to the node")?
-            .context("Could not connect to the node")?;
         let answer =
-            tokio::time::timeout(CONNECT_TIMEOUT, exchange(&connection, &session.to_bytes()?))
+            tokio::time::timeout(CONNECT_TIMEOUT, exchange(connection, &session.to_bytes()?))
                 .await
                 .context("Timed out presenting the session")??;
         match answer {
@@ -547,14 +542,11 @@ impl IrohClient {
                 node_id,
                 iroh_port,
                 cluster_id,
-            } => Ok((
-                connection,
-                NodeInfo {
-                    node_id: iroh::PublicKey::from_bytes(&node_id)?,
-                    iroh_port,
-                    cluster_id: cluster_id.map(ClusterId::from_bytes),
-                },
-            )),
+            } => Ok(NodeInfo {
+                node_id: iroh::PublicKey::from_bytes(&node_id)?,
+                iroh_port,
+                cluster_id: cluster_id.map(ClusterId::from_bytes),
+            }),
             ControlResponse::Error { message } => {
                 Err(anyhow::anyhow!(message).context("The node refused the session"))
             }
@@ -582,6 +574,49 @@ impl IrohClient {
         self.connection.close(0u32.into(), b"bye");
         self.endpoint.close().await;
     }
+}
+
+/// Connects to `node` from a fresh endpoint. iroh asks all its addresses at
+/// once and takes the first answer. A private address of the node may belong
+/// to another node where the client is; if that one answers, the addresses are
+/// tried one by one.
+async fn dial(
+    config: &orchester_config::AppConfig,
+    node: iroh::EndpointAddr,
+) -> anyhow::Result<(iroh::Endpoint, Connection)> {
+    let error = match dial_once(config, node.clone()).await {
+        Ok(connected) => return Ok(connected),
+        Err(e) => e,
+    };
+    // Without any answer they were all tried already.
+    if node.addrs.len() > 1 && !error.is::<tokio::time::error::Elapsed>() {
+        for address in node.addrs {
+            let node = iroh::EndpointAddr::from_parts(node.id, [address]);
+            if let Ok(connected) = dial_once(config, node).await {
+                return Ok(connected);
+            }
+        }
+    }
+    Err(error)
+}
+
+/// A fresh endpoint each time: an endpoint remembers a node's addresses.
+async fn dial_once(
+    config: &orchester_config::AppConfig,
+    node: iroh::EndpointAddr,
+) -> anyhow::Result<(iroh::Endpoint, Connection)> {
+    let endpoint = crate::endpoint_builder(config)
+        .secret_key(iroh::SecretKey::generate())
+        .bind()
+        .await?;
+    let connected = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(node, ALPN)).await;
+    let error = match connected {
+        Ok(Ok(connection)) => return Ok((endpoint, connection)),
+        Ok(Err(e)) => anyhow::Error::new(e).context("Could not connect to the node"),
+        Err(e) => anyhow::Error::new(e).context("Timed out connecting to the node"),
+    };
+    endpoint.close().await;
+    Err(error)
 }
 
 /// Sends `bytes` on a new bi stream and reads the answer.
@@ -731,6 +766,10 @@ mod tests {
             Access::AnySession
         );
         assert_eq!(
+            access(&ControlRequest::ResetNode { statement: vec![] }),
+            Access::AnySession
+        );
+        assert_eq!(
             access(&ControlRequest::WakeNode { node: [0; 32] }),
             Access::Right {
                 right: "nodes",
@@ -801,6 +840,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn system_logs_need_the_nodes_right() {
+        let needed = access(&ControlRequest::SystemLogs {
+            unit: None,
+            lines: 200,
+        });
+        let holder = |code: &str| {
+            let (key, token) = delegated(&ROOT_KEY, code);
+            SessionHolder {
+                signer: key.public_key().clone(),
+                token,
+                expires_at: NOW + 600,
+            }
+        };
+        let check = |code: &str| check_access(&needed, &holder(code), ROOT_KEY.public_key(), NOW);
+
+        assert!(check("right(\"nodes\");\nall_spaces(true);").is_ok());
+        assert_eq!(
+            check("right(\"deploy\");\nall_spaces(true);").unwrap_err(),
+            "This request needs the right nodes for all spaces"
+        );
+        assert!(check("right(\"nodes\");\nspace_prefix(\"ci\");").is_err());
+    }
+
     async fn endpoint() -> Endpoint {
         Endpoint::builder(presets::N0)
             .relay_mode(iroh::RelayMode::Disabled)
@@ -869,5 +932,29 @@ mod tests {
         let request = postcard::to_stdvec(&ControlRequest::Nodes).unwrap();
         let nodes = exchange(&connection, &request).await.unwrap();
         assert!(matches!(nodes, ControlResponse::Nodes { ref nodes } if nodes.len() == 1));
+    }
+
+    #[tokio::test]
+    async fn a_client_finds_its_node_though_another_has_the_same_address() {
+        let nodes = [serving_node().await, serving_node().await];
+        let addresses = nodes.each_ref().map(|node| {
+            let port = node.endpoint().bound_sockets()[0].port();
+            iroh::TransportAddr::Ip(([127, 0, 0, 1], port).into())
+        });
+
+        // One of the two answers later than the other.
+        for node in nodes.iter().cycle().take(10) {
+            let id = node.endpoint().id();
+            let client = IrohClient::connect(
+                &orchester_config::AppConfig::default(),
+                iroh::EndpointAddr::from_parts(id, addresses.clone()),
+                CLUSTER,
+                |claims| Ok(Session::sign(&ROOT_KEY, Vec::new(), claims)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(client.node().node_id, id);
+            client.close().await;
+        }
     }
 }
