@@ -489,7 +489,7 @@ impl NodeRegistry {
 
     /// Announces each root rotation that arrives, once its content is here.
     pub(crate) async fn rotation_events(&self) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
-        let events = self.doc.subscribe().await?;
+        let events = self.doc.subscribe().await?.fuse();
         let fetched = self.fetched_events();
         let mut pending = HashSet::new();
         Ok(events
@@ -796,6 +796,7 @@ impl NodeRegistry {
             .doc
             .subscribe()
             .await?
+            .fuse()
             .map(Some)
             .or(self.fetched_events().map(|()| None));
         // Removals synced from other nodes whose content is still
@@ -1368,7 +1369,7 @@ impl NodeRegistry {
         &self,
         prefix: &'static [u8],
     ) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
-        let events = self.doc.subscribe().await?;
+        let events = self.doc.subscribe().await?.fuse();
         let fetched = self.fetched_events();
         let mut pending = std::collections::HashSet::new();
         Ok(events
