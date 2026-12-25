@@ -119,7 +119,12 @@ let edge = container(#{
         port(#{ container: 80, host: 80, expose: true }),
         port(#{ container: 443, host: 443, expose: true }),
     ],
-    volumes: [volume(#{ name: "certificates", mount: "/data" })],
+    volumes: [volume(#{
+        name: "certificates",
+        mount: "/data",
+        mode: VolumeMode::Dynamic,
+        size_gb: 1,
+    })],
     env: #{ BASE_DOMAIN: "example.com", ACME_EMAIL: "admin@example.com" },
 });
 
@@ -147,9 +152,10 @@ Point the DNS records of the names at one or more of your servers.
   `Random` or `Sticky`. Traefik has no `Random`.
 - **Your own Caddyfile**: put it in with `files` at `/etc/caddy/Caddyfile` and
   write `import /etc/orchester/Caddyfile` in it.
-- Use one replica of the proxy: several do not share their certificates. When its
-  server fails, it starts on another one and gets new certificates, or finds them
-  if the volume is `VolumeMode::Dynamic`.
+- Use one replica of the proxy: several do not share their certificates. With the
+  certificates in a replicated volume, as here, the proxy starts on another server
+  within a minute when its own fails. With one or two servers, leave out `mode` and
+  `size_gb`; the proxy then waits for its server.
 
 ## Volumes
 

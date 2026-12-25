@@ -12,7 +12,12 @@ let edge = container(#{
         port(#{ container: 80, host: 80, expose: true }),
         port(#{ container: 443, host: 443, expose: true }),
     ],
-    volumes: [volume(#{ name: "certificates", mount: "/data" })],
+    volumes: [volume(#{
+        name: "certificates",
+        mount: "/data",
+        mode: VolumeMode::Dynamic,
+        size_gb: 1,
+    })],
     env: #{ BASE_DOMAIN: "example.com" },
 });
 

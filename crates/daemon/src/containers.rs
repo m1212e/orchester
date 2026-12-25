@@ -5,7 +5,7 @@
 use iroh::PublicKey;
 use state::Snapshot;
 use std::collections::BTreeMap;
-use types::{Container, ContainerEntry, ContainerPath, Liveness, SpacePath};
+use types::{Container, ContainerEntry, ContainerPath, ContainerStatus, Liveness, SpacePath};
 
 use crate::node_registry::NodeContainers;
 use crate::placement::Placement;
@@ -71,12 +71,12 @@ pub(crate) fn entries(
                             && placement.is_some_and(|p| report.fencing >= p.fencing)
                     })
                 });
+                // What a node said before it died says nothing about now.
+                let dead = node.is_some_and(|node| liveness(node) == Liveness::Dead);
                 let message = match (placement, node) {
                     (None, _) => Some(NOT_PLACED_YET.to_owned()),
                     (Some(_), None) => Some(unplaced_reason(container, replica)),
-                    (Some(placement), Some(node))
-                        if placement.sticky && liveness(node) == Liveness::Dead =>
-                    {
+                    (Some(placement), Some(node)) if placement.sticky && dead => {
                         let name = names
                             .get(&node)
                             .cloned()
@@ -90,7 +90,10 @@ pub(crate) fn entries(
                     replica,
                     node: node.map(|node| *node.as_bytes()),
                     node_name: node.and_then(|node| names.get(&node).cloned()),
-                    status: report.map(|report| report.status),
+                    status: report.map(|report| match dead {
+                        true => ContainerStatus::Unknown,
+                        false => report.status,
+                    }),
                     message,
                     address: report.and_then(|report| report.address),
                     // The node's handle mirrors it (D6.9).
@@ -117,7 +120,7 @@ mod tests {
     use super::*;
     use crate::node_registry::ContainerReport;
     use state::{Deployment, OpHash};
-    use types::{ContainerSpec, ContainerStatus};
+    use types::ContainerSpec;
 
     fn node(seed: u8) -> PublicKey {
         iroh::SecretKey::from_bytes(&[seed; 32]).public()
@@ -252,6 +255,42 @@ mod tests {
         assert_eq!(only("my-app").len(), 1);
         assert_eq!(only("my-app-2").len(), 1);
         assert_eq!(only("other").len(), 0);
+    }
+
+    #[test]
+    fn a_replica_on_a_dead_node_does_not_count_as_running() {
+        let snapshot = snapshot("my-app", "web", 1);
+        let placements = [placement("my-app/web", 0, Some(node(1)), 1)];
+        let reports = BTreeMap::from([(
+            node(1),
+            NodeContainers {
+                node_id: *node(1).as_bytes(),
+                containers: vec![ContainerReport {
+                    container: "my-app/web".parse().unwrap(),
+                    replica: 0,
+                    fencing: 1,
+                    status: ContainerStatus::Running,
+                    message: None,
+                    address: None,
+                }],
+            },
+        )]);
+
+        let status = |liveness: Liveness| {
+            entries(
+                &snapshot,
+                &placements,
+                &reports,
+                &BTreeMap::new(),
+                None,
+                &|_, _| String::new(),
+                &|_| liveness,
+            )[0]
+            .status
+        };
+
+        assert_eq!(status(Liveness::Suspect), Some(ContainerStatus::Running));
+        assert_eq!(status(Liveness::Dead), Some(ContainerStatus::Unknown));
     }
 
     #[test]
