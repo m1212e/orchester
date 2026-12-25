@@ -7,11 +7,11 @@ use crate::rootfs::Rootfs;
 use anyhow::{Context, bail};
 use containerd_client::{
     services::v1::{
-        Container, CreateContainerRequest, CreateTaskRequest, DeleteContainerRequest,
-        DeleteProcessRequest, DeleteTaskRequest, ExecProcessRequest, GetContainerRequest,
-        GetImageRequest, GetRequest, KillRequest, ListContainersRequest, ListNamespacesRequest,
-        ReadContentRequest, StartRequest, StreamInit, TransferOptions, TransferRequest,
-        WaitRequest,
+        CloseIoRequest, Container, CreateContainerRequest, CreateTaskRequest,
+        DeleteContainerRequest, DeleteProcessRequest, DeleteTaskRequest, ExecProcessRequest,
+        GetContainerRequest, GetImageRequest, GetRequest, KillRequest, ListContainersRequest,
+        ListNamespacesRequest, PauseTaskRequest, ReadContentRequest, ResizePtyRequest,
+        ResumeTaskRequest, StartRequest, StreamInit, TransferOptions, TransferRequest, WaitRequest,
         container::Runtime,
         containers_client::ContainersClient,
         content_client::ContentClient,
@@ -82,6 +82,115 @@ pub fn validate_exec(command: &[String]) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// An id for a command that is to run in a container.
+pub fn new_exec_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // An earlier helper with the same process id may have used the same.
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    format!("orchester-exec-{}-{since}-{next}", std::process::id())
+}
+
+/// The named pipes of a command, by path; empty ones are not there.
+#[derive(Debug, Clone, Default)]
+pub struct ExecPipes {
+    pub stdin: String,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// A command that runs in a container.
+pub struct ExecProcess {
+    tasks: TasksClient<Channel>,
+    id: HelperContainerId,
+    namespace: String,
+    container_id: String,
+    exec_id: String,
+}
+
+impl ExecProcess {
+    /// Waits for its end and returns its exit status.
+    pub async fn wait(&self) -> anyhow::Result<u32> {
+        let request = WaitRequest {
+            container_id: self.container_id.clone(),
+            exec_id: self.exec_id.clone(),
+        };
+        let waited = self
+            .tasks
+            .clone()
+            .wait(with_namespace!(request, self.namespace))
+            .await
+            .map_err(|e| failed("wait for the exec in", &self.id, &e))?;
+        Ok(waited.into_inner().exit_status)
+    }
+
+    pub async fn kill(&self) {
+        let request = KillRequest {
+            container_id: self.container_id.clone(),
+            exec_id: self.exec_id.clone(),
+            signal: 9,
+            ..Default::default()
+        };
+        let _ = self
+            .tasks
+            .clone()
+            .kill(with_namespace!(request, self.namespace))
+            .await;
+    }
+
+    /// Lets it read the end of its input.
+    /// Closes its input. Fails only if it ended meanwhile, which `wait`
+    /// tells.
+    pub async fn close_input(&self) {
+        let request = CloseIoRequest {
+            container_id: self.container_id.clone(),
+            exec_id: self.exec_id.clone(),
+            stdin: true,
+        };
+        let closed = self
+            .tasks
+            .clone()
+            .close_io(with_namespace!(request, self.namespace))
+            .await;
+        if let Err(e) = closed {
+            tracing::debug!(id = %self.id, "could not close the input of the exec: {e}");
+        }
+    }
+
+    /// Resizes its terminal, like `close_input`.
+    pub async fn resize(&self, size: types::TerminalSize) {
+        let request = ResizePtyRequest {
+            container_id: self.container_id.clone(),
+            exec_id: self.exec_id.clone(),
+            width: size.columns.into(),
+            height: size.rows.into(),
+        };
+        let resized = self
+            .tasks
+            .clone()
+            .resize_pty(with_namespace!(request, self.namespace))
+            .await;
+        if let Err(e) = resized {
+            tracing::debug!(id = %self.id, "could not resize the terminal of the exec: {e}");
+        }
+    }
+
+    /// Forgets it after its end.
+    pub async fn delete(&self) {
+        let request = DeleteProcessRequest {
+            container_id: self.container_id.clone(),
+            exec_id: self.exec_id.clone(),
+        };
+        let _ = self
+            .tasks
+            .clone()
+            .delete_process(with_namespace!(request, self.namespace))
+            .await;
+    }
 }
 
 /// Checks a container request before any call to containerd.
@@ -546,6 +655,47 @@ impl Containerd {
         Ok(())
     }
 
+    /// Stops every process of the container where it is. Returns whether
+    /// there was one that ran.
+    pub async fn pause(&self, id: &HelperContainerId) -> anyhow::Result<bool> {
+        validate_id(id)?;
+        if !matches!(self.task(id).await?, Some((TaskStatus::Running, _))) {
+            return Ok(false);
+        }
+        let request = PauseTaskRequest {
+            container_id: id.containerd_id(),
+        };
+        TasksClient::new(self.channel.clone())
+            .pause(with_namespace!(request, id.namespace()))
+            .await
+            .map_err(|e| failed("pause", id, &e))?;
+        Ok(true)
+    }
+
+    /// Lets a paused container go on.
+    pub async fn resume(&self, id: &HelperContainerId) -> anyhow::Result<()> {
+        let request = ResumeTaskRequest {
+            container_id: id.containerd_id(),
+        };
+        TasksClient::new(self.channel.clone())
+            .resume(with_namespace!(request, id.namespace()))
+            .await
+            .map_err(|e| failed("resume", id, &e))?;
+        Ok(())
+    }
+
+    /// Lets every container go on that a helper paused and then did not get
+    /// to resume.
+    pub async fn resume_all(&self) -> anyhow::Result<()> {
+        for container in self.list().await? {
+            if let Some((TaskStatus::Paused, _)) = self.task(&container.id).await? {
+                tracing::warn!("{} was left paused", container.id);
+                self.resume(&container.id).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Stops the container's task: SIGTERM, then SIGKILL after `timeout`.
     /// Nothing to do if it has no running task.
     pub async fn stop(&self, id: &HelperContainerId, timeout: Duration) -> anyhow::Result<()> {
@@ -699,6 +849,30 @@ impl Containerd {
     /// input or output, and returns its exit status (D14.4). A command that
     /// runs longer than 10 s is killed and fails.
     pub async fn exec(&self, id: &HelperContainerId, command: &[String]) -> anyhow::Result<u32> {
+        let process = self
+            .start_exec(id, &new_exec_id(), command, None, &ExecPipes::default())
+            .await?;
+        let ran = match tokio::time::timeout(EXEC_TIMEOUT, process.wait()).await {
+            Ok(code) => code,
+            Err(_) => {
+                process.kill().await;
+                Err(anyhow::anyhow!("the command in {id} ran longer than 10 s"))
+            }
+        };
+        process.delete().await;
+        ran
+    }
+
+    /// Starts `command` in the container's running task, as the container's
+    /// own process does. Its input and output go over the named pipes.
+    pub async fn start_exec(
+        &self,
+        id: &HelperContainerId,
+        exec_id: &str,
+        command: &[String],
+        terminal: Option<&types::Terminal>,
+        pipes: &ExecPipes,
+    ) -> anyhow::Result<ExecProcess> {
         validate_id(id)?;
         validate_exec(command)?;
         let namespace = id.namespace();
@@ -724,15 +898,28 @@ impl Containerd {
             .cloned()
             .with_context(|| format!("the runtime spec of {id} has no process"))?;
         process["args"] = serde_json::json!(command);
-        process["terminal"] = serde_json::json!(false);
-        let exec_id = format!("orchester-exec-{}", std::process::id());
-        let exec_id = format!(
-            "{exec_id}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| since.as_nanos())
-        );
-        let mut tasks = TasksClient::new(self.channel.clone());
+        process["terminal"] = serde_json::json!(terminal.is_some());
+        if let Some(terminal) = terminal {
+            process["consoleSize"] = serde_json::json!({
+                "height": terminal.size.rows,
+                "width": terminal.size.columns,
+            });
+            if let Some(env) = process["env"].as_array_mut() {
+                let has_term = |var: &serde_json::Value| {
+                    var.as_str().is_some_and(|var| var.starts_with("TERM="))
+                };
+                env.retain(|var| !has_term(var));
+                env.push(format!("TERM={}", terminal.name).into());
+            }
+        }
+        let running = ExecProcess {
+            tasks: TasksClient::new(self.channel.clone()),
+            id: id.clone(),
+            namespace: namespace.clone(),
+            container_id: key.clone(),
+            exec_id: exec_id.to_owned(),
+        };
+        let mut tasks = running.tasks.clone();
         tasks
             .exec(with_namespace!(
                 ExecProcessRequest {
@@ -741,66 +928,33 @@ impl Containerd {
                         type_url: PROCESS_TYPE.into(),
                         value: serde_json::to_vec(&process)?,
                     }),
-                    exec_id: exec_id.clone(),
-                    ..Default::default()
+                    exec_id: exec_id.to_owned(),
+                    stdin: pipes.stdin.clone(),
+                    stdout: pipes.stdout.clone(),
+                    stderr: pipes.stderr.clone(),
+                    terminal: terminal.is_some(),
                 },
                 namespace
             ))
             .await
             .map_err(|e| failed("exec in", id, &e))?;
-        let ran = async {
-            tasks
-                .start(with_namespace!(
-                    StartRequest {
-                        container_id: key.clone(),
-                        exec_id: exec_id.clone(),
-                    },
-                    namespace
-                ))
-                .await
-                .map_err(|e| failed("start the exec in", id, &e))?;
-            let waited = tokio::time::timeout(
-                EXEC_TIMEOUT,
-                tasks.clone().wait(with_namespace!(
-                    WaitRequest {
-                        container_id: key.clone(),
-                        exec_id: exec_id.clone(),
-                    },
-                    namespace
-                )),
-            )
-            .await;
-            match waited {
-                Ok(Ok(response)) => Ok(response.into_inner().exit_status),
-                Ok(Err(e)) => Err(failed("wait for the exec in", id, &e)),
-                Err(_) => {
-                    let _ = tasks
-                        .clone()
-                        .kill(with_namespace!(
-                            KillRequest {
-                                container_id: key.clone(),
-                                exec_id: exec_id.clone(),
-                                signal: 9,
-                                ..Default::default()
-                            },
-                            namespace
-                        ))
-                        .await;
-                    Err(anyhow::anyhow!("the command in {id} ran longer than 10 s"))
-                }
-            }
-        }
-        .await;
-        let _ = tasks
-            .delete_process(with_namespace!(
-                DeleteProcessRequest {
+        let started = tasks
+            .start(with_namespace!(
+                StartRequest {
                     container_id: key,
-                    exec_id,
+                    exec_id: exec_id.to_owned(),
                 },
                 namespace
             ))
             .await;
-        ran
+        if let Err(e) = started {
+            running.delete().await;
+            return Err(failed("start the exec in", id, &e));
+        }
+        if let Some(terminal) = terminal {
+            running.resize(terminal.size).await;
+        }
+        Ok(running)
     }
 
     /// The task's status and exit status, if the container has a task.

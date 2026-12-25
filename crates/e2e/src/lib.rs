@@ -21,13 +21,19 @@ pub struct Output {
     pub stdout: String,
     pub stderr: String,
     pub success: bool,
+    /// `None` if a signal ended it.
+    pub code: Option<i32>,
 }
 
 impl Output {
-    /// The command's stdout. Panics with its stderr if it failed.
+    /// The command's stdout. Panics with what it said if it failed.
     #[track_caller]
     pub fn expect_success(self) -> String {
-        assert!(self.success, "the command failed:\n{}", self.stderr);
+        assert!(
+            self.success,
+            "the command failed:\n{}\n{}",
+            self.stdout, self.stderr
+        );
         self.stdout
     }
 
@@ -361,6 +367,7 @@ impl Cluster {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             success: output.status.success(),
+            code: output.status.code(),
         }
     }
 }

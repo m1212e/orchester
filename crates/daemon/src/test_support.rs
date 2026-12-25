@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::cluster_id::ClusterId;
+use crate::gossip::links::{self, Links};
 use crate::node_registry::NodeRegistry;
 
 pub(crate) struct TestNode {
@@ -22,6 +23,7 @@ pub(crate) struct TestNode {
     pub(crate) blobs: iroh_blobs::store::mem::MemStore,
     pub(crate) docs: Docs,
     pub(crate) gossip: Gossip,
+    pub(crate) links: Links,
     pub(crate) _router: iroh::protocol::Router,
 }
 
@@ -56,7 +58,16 @@ pub(crate) async fn test_node() -> TestNode {
 pub(crate) async fn test_node_with_lookup(
     lookup: Option<iroh::address_lookup::MemoryLookup>,
 ) -> TestNode {
-    build(lookup, Arc::new(AtomicBool::new(true))).await
+    build(lookup, Arc::new(AtomicBool::new(true)), None).await
+}
+
+/// A test node with the key of another one, as after a restart, which has
+/// nothing else of it.
+pub(crate) async fn test_node_again(
+    key: &SecretKey,
+    lookup: iroh::address_lookup::MemoryLookup,
+) -> TestNode {
+    build(Some(lookup), Arc::new(AtomicBool::new(true)), Some(key)).await
 }
 
 /// A test node that refuses every blob download from it until the
@@ -64,7 +75,7 @@ pub(crate) async fn test_node_with_lookup(
 /// entries but not their content, as when downloads time out under load.
 pub(crate) async fn test_node_serving_blobs_later() -> (TestNode, Arc<AtomicBool>) {
     let serving = Arc::new(AtomicBool::new(false));
-    (build(None, serving.clone()).await, serving)
+    (build(None, serving.clone(), None).await, serving)
 }
 
 /// Serves blobs while `serving` is set; drops the connection otherwise.
@@ -88,6 +99,7 @@ impl ProtocolHandler for SwitchedBlobs {
 async fn build(
     lookup: Option<iroh::address_lookup::MemoryLookup>,
     serving: Arc<AtomicBool>,
+    key: Option<&SecretKey>,
 ) -> TestNode {
     let dir = tempfile::tempdir().unwrap();
     let config = orchester_config::AppConfig {
@@ -95,6 +107,9 @@ async fn build(
         ..Default::default()
     };
     let db = Db::open(&config).unwrap();
+    if let Some(key) = key {
+        db.node_key().set(&key.to_bytes()).unwrap();
+    }
     let key = crate::node_identity::load_or_create(&db).unwrap();
     let builder = match lookup {
         Some(lookup) => {
@@ -102,7 +117,9 @@ async fn build(
         }
         None => iroh::Endpoint::builder(iroh::endpoint::presets::N0),
     };
+    let links = Links::default();
     let endpoint = builder
+        .hooks(links.clone())
         .secret_key(key.clone())
         .relay_mode(iroh::RelayMode::Disabled)
         .bind()
@@ -125,6 +142,8 @@ async fn build(
                 serving,
             },
         )
+        .accept(crate::who::ALPN, crate::who::Here)
+        .accept(links::ALPN, links.clone())
         .accept(iroh_gossip::ALPN, gossip.clone())
         .accept(iroh_docs::ALPN, docs.clone())
         .spawn();
@@ -137,6 +156,7 @@ async fn build(
         blobs,
         docs,
         gossip,
+        links,
         _router: router,
     }
 }

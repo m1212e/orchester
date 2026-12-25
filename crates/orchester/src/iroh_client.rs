@@ -19,6 +19,28 @@ pub async fn connect(
     cluster_id: ClusterId,
     signer: &SigningKey,
 ) -> anyhow::Result<IrohClient> {
+    let node = address(known).await?;
+    IrohClient::connect(config, node, cluster_id, |claims| {
+        root_key::sign_session(signer, claims)
+    })
+    .await
+}
+
+/// [`connect`], for sessions with the node's containers.
+pub async fn connect_for_sessions(
+    config: &AppConfig,
+    known: &KnownNode,
+    cluster_id: ClusterId,
+    signer: &SigningKey,
+) -> anyhow::Result<IrohClient> {
+    let node = address(known).await?;
+    IrohClient::connect_for_sessions(config, node, cluster_id, |claims| {
+        root_key::sign_session(signer, claims)
+    })
+    .await
+}
+
+async fn address(known: &KnownNode) -> anyhow::Result<EndpointAddr> {
     let node_id: iroh::PublicKey = known
         .node_id
         .parse()
@@ -27,11 +49,10 @@ pub async fn connect(
         .await
         .with_context(|| format!("Could not resolve {}", known.host))?
         .collect();
-    let node = EndpointAddr::from_parts(node_id, addrs.into_iter().map(TransportAddr::Ip));
-    IrohClient::connect(config, node, cluster_id, |claims| {
-        root_key::sign_session(signer, claims)
-    })
-    .await
+    Ok(EndpointAddr::from_parts(
+        node_id,
+        addrs.into_iter().map(TransportAddr::Ip),
+    ))
 }
 
 /// Connects to the first node of the cluster file that takes the session,

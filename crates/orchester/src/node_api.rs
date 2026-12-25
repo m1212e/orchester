@@ -1,5 +1,4 @@
-//! The typed calls commands make on a node, over the control socket
-//! (`--local`) or over iroh (`--iroh`), D0.2.
+//! The typed calls commands make on a node, however it is reached (D0.2).
 
 use daemon::client::IrohClient;
 use daemon::control;
@@ -10,6 +9,8 @@ use types::{
     ContainerEntry, ContainerPath, ControlRequest, ControlResponse, DeploymentInfo,
     NodeRegistryEntry, NodeStatusEntry, ObjectKey, OperationStatus, Pin, SpacePath,
 };
+
+use crate::connection::Connection;
 
 /// A node that answers control requests.
 pub(crate) trait NodeApi {
@@ -22,24 +23,21 @@ pub(crate) trait NodeApi {
     /// Sorted by root.
     async fn deployments(&self) -> anyhow::Result<Vec<DeploymentInfo>>;
     async fn remove_node(&self, removal: &AnyRemoval) -> anyhow::Result<iroh::PublicKey>;
-    /// Where the replicas in `space` run (D8.6).
+    /// Where the replicas in `space` run (D8.6), sorted.
     async fn containers(&self, space: Option<SpacePath>) -> anyhow::Result<Vec<ContainerEntry>>;
+    /// How far the replicas of the deployment `root` are, sorted.
+    async fn rollout(&self, root: SpacePath) -> anyhow::Result<Vec<types::RolloutEntry>>;
     /// The operator's pin of a container and the one in `compose.rhai`
     /// (D8.7).
     async fn pin(&self, container: ContainerPath) -> anyhow::Result<(Option<Pin>, Option<Pin>)>;
-    /// The last `lines` lines of a replica the node runs (D8.9).
-    async fn logs(
-        &self,
-        container: ContainerPath,
-        replica: u32,
-        lines: u32,
-    ) -> anyhow::Result<Vec<String>>;
     /// The path the node's overlay traffic takes to each peer (D6.7).
     async fn net_paths(&self) -> anyhow::Result<types::NetPaths>;
     /// The newest generation of the secrets key and its recipient (D10.3).
     async fn secrets_key(&self) -> anyhow::Result<(u32, Option<String>)>;
     /// The secrets in `scope` and below, names only (D10.3).
     async fn secrets(&self, scope: Option<SpacePath>) -> anyhow::Result<Vec<types::SecretEntry>>;
+    /// What a backup of the cluster holds, as JSON.
+    async fn backup(&self) -> anyhow::Result<types::BackupJson>;
     /// The upgrade the cluster state publishes (D12.2).
     async fn upgrade(&self) -> anyhow::Result<Option<types::UpgradeEntry>>;
     /// Each member's version report (D12.4).
@@ -67,106 +65,26 @@ pub(crate) trait NodeApi {
 /// The daemon on this machine, through its control socket.
 pub(crate) struct ControlSocket(pub(crate) PathBuf);
 
-impl NodeApi for ControlSocket {
-    async fn nodes(&self) -> anyhow::Result<Vec<NodeRegistryEntry>> {
-        control::nodes(&self.0).await
-    }
+/// What carries one control request to a node and its answer back.
+pub(crate) trait Ask {
+    async fn request(&self, request: &ControlRequest) -> anyhow::Result<ControlResponse>;
+}
 
-    async fn node_status(&self) -> anyhow::Result<Vec<NodeStatusEntry>> {
-        control::node_status(&self.0).await
+impl Ask for ControlSocket {
+    async fn request(&self, request: &ControlRequest) -> anyhow::Result<ControlResponse> {
+        control::request(&self.0, request).await
     }
+}
 
-    async fn submit_operation(&self, operation: &SignedOperation) -> anyhow::Result<OpHash> {
-        control::submit_operation(&self.0, operation).await
+impl Ask for IrohClient {
+    async fn request(&self, request: &ControlRequest) -> anyhow::Result<ControlResponse> {
+        IrohClient::request(self, request).await
     }
+}
 
-    async fn operation_status(&self, hash: OpHash) -> anyhow::Result<OperationStatus> {
-        control::operation_status(&self.0, hash).await
-    }
-
-    async fn object_version(&self, object: ObjectKey) -> anyhow::Result<(u64, bool)> {
-        control::object_version(&self.0, object).await
-    }
-
-    async fn deployments(&self) -> anyhow::Result<Vec<DeploymentInfo>> {
-        control::deployments(&self.0).await
-    }
-
-    async fn remove_node(&self, removal: &AnyRemoval) -> anyhow::Result<iroh::PublicKey> {
-        control::remove_node_any(&self.0, removal).await
-    }
-
-    async fn containers(&self, space: Option<SpacePath>) -> anyhow::Result<Vec<ContainerEntry>> {
-        control::containers(&self.0, space).await
-    }
-
-    async fn pin(&self, container: ContainerPath) -> anyhow::Result<(Option<Pin>, Option<Pin>)> {
-        control::pin(&self.0, container).await
-    }
-
-    async fn logs(
-        &self,
-        container: ContainerPath,
-        replica: u32,
-        lines: u32,
-    ) -> anyhow::Result<Vec<String>> {
-        control::logs(&self.0, container, replica, lines).await
-    }
-
-    async fn net_paths(&self) -> anyhow::Result<types::NetPaths> {
-        control::net_paths(&self.0).await
-    }
-
-    async fn secrets_key(&self) -> anyhow::Result<(u32, Option<String>)> {
-        control::secrets_key(&self.0).await
-    }
-
-    async fn secrets(&self, scope: Option<SpacePath>) -> anyhow::Result<Vec<types::SecretEntry>> {
-        control::secrets(&self.0, scope).await
-    }
-
-    async fn upgrade(&self) -> anyhow::Result<Option<types::UpgradeEntry>> {
-        control::upgrade(&self.0).await
-    }
-
-    async fn upgrade_status(&self) -> anyhow::Result<Vec<types::VersionEntry>> {
-        control::upgrade_status(&self.0).await
-    }
-
-    async fn os_updates(&self) -> anyhow::Result<types::OsUpdateStatus> {
-        control::os_updates(&self.0).await
-    }
-
-    async fn cluster_config(&self) -> anyhow::Result<Option<types::ClusterConfig>> {
-        control::cluster_config(&self.0).await
-    }
-
-    async fn wake_node(&self, node: [u8; 32]) -> anyhow::Result<()> {
-        control::wake_node(&self.0, node).await
-    }
-
-    async fn system_logs(&self, unit: Option<String>, lines: u32) -> anyhow::Result<Vec<String>> {
-        control::system_logs(&self.0, unit, lines).await
-    }
-
-    async fn reset_node(&self, statement: Vec<u8>) -> anyhow::Result<()> {
-        control::reset_node(&self.0, statement).await
-    }
-
-    async fn sleep_node(&self, statement: Vec<u8>) -> anyhow::Result<()> {
-        control::sleep_node(&self.0, statement).await
-    }
-
-    async fn power_states(&self) -> anyhow::Result<Vec<types::PowerReport>> {
-        control::power_states(&self.0).await
-    }
-
-    async fn pending_nodes(&self) -> anyhow::Result<Vec<types::PendingEntry>> {
-        control::pending_nodes(&self.0).await
-    }
-
-    async fn admit_node(&self, token: String) -> anyhow::Result<()> {
-        control::admit_node(&self.0, token).await.map(|_| ())
+impl Ask for Connection {
+    async fn request(&self, request: &ControlRequest) -> anyhow::Result<ControlResponse> {
+        self.ask(request).await
     }
 }
 
@@ -177,7 +95,7 @@ fn unexpected<T>(response: ControlResponse) -> anyhow::Result<T> {
     }
 }
 
-impl NodeApi for IrohClient {
+impl<T: Ask> NodeApi for T {
     async fn nodes(&self) -> anyhow::Result<Vec<NodeRegistryEntry>> {
         match self.request(&ControlRequest::Nodes).await? {
             ControlResponse::Nodes { nodes } => Ok(nodes),
@@ -244,7 +162,18 @@ impl NodeApi for IrohClient {
 
     async fn containers(&self, space: Option<SpacePath>) -> anyhow::Result<Vec<ContainerEntry>> {
         match self.request(&ControlRequest::Containers { space }).await? {
-            ControlResponse::Containers { containers } => Ok(containers),
+            ControlResponse::Containers { mut containers } => {
+                containers
+                    .sort_by(|a, b| (&a.container, a.replica).cmp(&(&b.container, b.replica)));
+                Ok(containers)
+            }
+            response => unexpected(response),
+        }
+    }
+
+    async fn rollout(&self, root: SpacePath) -> anyhow::Result<Vec<types::RolloutEntry>> {
+        match self.request(&ControlRequest::Rollout { root }).await? {
+            ControlResponse::Rollout { replicas } => Ok(replicas),
             response => unexpected(response),
         }
     }
@@ -252,23 +181,6 @@ impl NodeApi for IrohClient {
     async fn pin(&self, container: ContainerPath) -> anyhow::Result<(Option<Pin>, Option<Pin>)> {
         match self.request(&ControlRequest::Pin { container }).await? {
             ControlResponse::Pin { operator, compose } => Ok((operator, compose)),
-            response => unexpected(response),
-        }
-    }
-
-    async fn logs(
-        &self,
-        container: ContainerPath,
-        replica: u32,
-        lines: u32,
-    ) -> anyhow::Result<Vec<String>> {
-        let request = ControlRequest::Logs {
-            container,
-            replica,
-            lines,
-        };
-        match self.request(&request).await? {
-            ControlResponse::Logs { lines } => Ok(lines),
             response => unexpected(response),
         }
     }
@@ -293,6 +205,13 @@ impl NodeApi for IrohClient {
     async fn secrets(&self, scope: Option<SpacePath>) -> anyhow::Result<Vec<types::SecretEntry>> {
         match self.request(&ControlRequest::Secrets { scope }).await? {
             ControlResponse::Secrets { secrets } => Ok(secrets),
+            response => unexpected(response),
+        }
+    }
+
+    async fn backup(&self) -> anyhow::Result<types::BackupJson> {
+        match self.request(&ControlRequest::Backup).await? {
+            ControlResponse::Backup { backup } => Ok(backup),
             response => unexpected(response),
         }
     }

@@ -7,10 +7,9 @@ use state::{OpHash, Operation, SignedOperation};
 use std::time::{Duration, Instant};
 use types::{ObjectKey, OperationStatus, SpacePath};
 
-use crate::iroh_client;
-use crate::known_nodes;
-use crate::node_api::{ControlSocket, NodeApi};
-use crate::remote::{Remote, TargetArgs, on_any_node};
+use crate::connection::Connection;
+use crate::node_api::NodeApi;
+use crate::remote::TargetArgs;
 use crate::root_key::{self, RootKeyArgs, SigningKey};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -37,39 +36,16 @@ pub async fn submit_as(
     object: ObjectKey,
     build: impl Fn(u64, bool) -> anyhow::Result<Operation>,
 ) -> anyhow::Result<(OpHash, OperationStatus)> {
-    if target.local {
-        let socket = ControlSocket(config.control_socket_path());
-        return submit_on(&socket, root_key, object, build).await;
-    }
-    if target.iroh {
-        let (_, known) = known_nodes::load_in_use(config)?;
-        let client = iroh_client::connect_any(config, &known, None, root_key).await?;
-        let submitted = submit_on(&client, root_key, object, build).await;
-        client.close().await;
-        return submitted;
-    }
-
-    let (_, known) = known_nodes::load_in_use(config)?;
     // The node that answers first is the one the operation goes to.
-    let (node, (seq, live)) = on_any_node(target, &known, None, |remote| {
-        Ok((remote.target().to_owned(), remote.object_version(&object)?))
-    })?;
-    let remote = Remote::new(&node, &target.remote)?;
-    let operation = sign(root_key, &build(seq + 1, live)?)?;
-    let hash = remote.submit_operation(&operation.encode())?;
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        let status = remote.operation_status(hash)?;
-        if let Some(done) = settled(hash, status, deadline)? {
-            return Ok(done);
-        }
-        std::thread::sleep(POLL_INTERVAL);
-    }
+    let connection = Connection::open_as(target, Some(root_key), config).await?;
+    let submitted = submit_on(&connection, root_key, object, build).await;
+    connection.close().await;
+    submitted
 }
 
 /// Reads the version from `node`, signs, submits to it and waits for the
 /// outcome.
-async fn submit_on(
+pub(crate) async fn submit_on(
     node: &impl NodeApi,
     root_key: &SigningKey,
     object: ObjectKey,

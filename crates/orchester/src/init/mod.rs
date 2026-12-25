@@ -1,4 +1,4 @@
-mod service;
+pub(crate) mod service;
 
 use clap::Args;
 use db::Db;
@@ -9,7 +9,9 @@ use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::install::{self, InstallArgs};
 use crate::known_nodes;
+use crate::node_user;
 use crate::remote::{Remote, RemoteArgs};
 use daemon::cluster_id::ClusterId;
 use daemon::node_identity;
@@ -24,11 +26,15 @@ pub struct InitArgs {
     #[arg(
         name = "pubkey",
         long,
+        // `node_user` passes it on again.
+        overrides_with = "pubkey",
         help = "The file with the public key to use as the root key of this cluster (- reads it from stdin)"
     )]
     pub(crate) pubkey: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) remote: RemoteArgs,
+    #[command(flatten)]
+    pub(crate) install: InstallArgs,
 }
 
 pub async fn handle(init_args: &InitArgs, config: &AppConfig) -> anyhow::Result<()> {
@@ -71,6 +77,10 @@ fn init_local(init_args: &InitArgs, config: &AppConfig) -> anyhow::Result<()> {
         }
     };
 
+    if let Some(user) = node_user::instead_of_root()? {
+        return user.set_up(&["--pubkey", "-"], &pubkey.to_openssh()?);
+    }
+
     let db = Db::open(config)?;
 
     let algo = pubkey.key_data().algorithm();
@@ -88,15 +98,19 @@ fn init_local(init_args: &InitArgs, config: &AppConfig) -> anyhow::Result<()> {
 enum Services {
     /// Their services are part of the system (`managed`, §27).
     OfTheSystem,
+    /// Root, who runs this as the node's user (`node_user`).
+    ByRoot,
     /// Nobody: a debug build is started by hand.
     None,
     /// orchester registers both.
     Register,
 }
 
-fn services(config: &AppConfig, debug_build: bool) -> Services {
+fn services(config: &AppConfig, debug_build: bool, part_of_setup: bool) -> Services {
     if config.managed {
         Services::OfTheSystem
+    } else if part_of_setup {
+        Services::ByRoot
     } else if debug_build {
         Services::None
     } else {
@@ -126,8 +140,13 @@ pub(crate) fn finish_setup(db: Db, config: &AppConfig) -> anyhow::Result<()> {
     // The service starts the daemon, which needs the database.
     drop(db);
 
-    match services(config, cfg!(debug_assertions)) {
+    match services(
+        config,
+        cfg!(debug_assertions),
+        node_user::is_part_of_setup(),
+    ) {
         Services::OfTheSystem => tracing::info!("this system brings its own orchester services"),
+        Services::ByRoot => {}
         Services::None => tracing::info!(
             "skipping systemd user service registration in a debug build; \
              start the daemon manually with `orchester daemon`"
@@ -156,9 +175,14 @@ pub(crate) fn finish_setup(db: Db, config: &AppConfig) -> anyhow::Result<()> {
 fn init_remote(init_args: &InitArgs, target: &str, config: &AppConfig) -> anyhow::Result<()> {
     let remote = Remote::new(target, &init_args.remote)?;
     let pubkey = root_key_from_agent(init_args.pubkey.as_deref())?;
+    install::ensure(&remote, &init_args.install)?;
 
     let info = remote.init(&pubkey)?;
-    known_nodes::remember(config, &remote, &info)
+    known_nodes::remember(config, &remote, &info)?;
+    eprintln!(
+        "The cluster is ready. Add servers with `orchester join <server>`, deploy with `orchester deploy <directory>`, and watch it with `orchester status`."
+    );
+    Ok(())
 }
 
 /// The root key the admin works with: the one in the given public key file,
@@ -305,11 +329,12 @@ mod tests {
     #[test]
     fn a_managed_machine_registers_no_service() {
         let mut config = AppConfig::default();
-        assert_eq!(services(&config, false), Services::Register);
+        assert_eq!(services(&config, false, false), Services::Register);
+        assert_eq!(services(&config, false, true), Services::ByRoot);
 
         config.managed = true;
-        assert_eq!(services(&config, false), Services::OfTheSystem);
-        assert_eq!(services(&config, true), Services::OfTheSystem);
+        assert_eq!(services(&config, false, false), Services::OfTheSystem);
+        assert_eq!(services(&config, true, false), Services::OfTheSystem);
     }
 
     #[test]

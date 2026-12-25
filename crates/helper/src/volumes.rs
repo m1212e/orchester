@@ -127,6 +127,23 @@ pub fn prepare(
     Ok(made)
 }
 
+/// The directory with what is in a volume of this container, if it is here.
+pub(crate) fn data_dir(id: &HelperContainerId, name: &str) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(
+        types::is_valid_segment(name),
+        "{name:?} is not the name of a volume"
+    );
+    let dir = match crate::attach::is_replicated(id, name)? {
+        true => crate::attach::files(id, name)?.join("data"),
+        false => container_dir(Path::new(VOLUMES_DIR), id).join(name),
+    };
+    anyhow::ensure!(
+        dir.is_dir(),
+        "There is no data of the volume {name} of {id} on this node"
+    );
+    Ok(dir)
+}
+
 /// Copies the data of a volume that was on this node only until now into its
 /// new, replicated place, which is empty. The old copy stays, for `orchester
 /// volumes remove`.
@@ -187,7 +204,7 @@ pub fn forget_files(id: &HelperContainerId) -> anyhow::Result<()> {
     remove_dir(&config_dir(id))
 }
 
-fn remove_dir(dir: &Path) -> anyhow::Result<()> {
+pub(crate) fn remove_dir(dir: &Path) -> anyhow::Result<()> {
     match std::fs::remove_dir_all(dir) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             Err(e).with_context(|| format!("Could not remove {}", dir.display()))

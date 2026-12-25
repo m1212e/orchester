@@ -260,6 +260,19 @@ impl ContainerRuntime for HelperRuntime {
         })
     }
 
+    fn open_session<'a>(
+        &'a self,
+        id: &'a ContainerId,
+        kind: &'a types::SessionKind,
+    ) -> BoxFuture<'a, Result<std::os::unix::net::UnixStream, RuntimeError>> {
+        Box::pin(async move {
+            helper::client::open_session(&self.socket, helper_id(id)?, kind.clone())
+                .await
+                .and_then(|session| Ok(session.into_std()?))
+                .map_err(|e| RuntimeError::Other(format!("{e:#}")))
+        })
+    }
+
     fn exec<'a>(
         &'a self,
         id: &'a ContainerId,

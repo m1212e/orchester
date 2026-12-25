@@ -92,10 +92,14 @@ impl KnownNodes {
 /// passed with `--cluster-file`.
 pub fn load_in_use(config: &AppConfig) -> anyhow::Result<(PathBuf, KnownNodes)> {
     let path = config.cluster_file_path();
-    if config.ignores_working_dir_cluster_file() {
-        eprintln!("Ignoring ./cluster.toml; pass --cluster-file ./cluster.toml to use it.");
-    }
-    eprintln!("Using cluster file {}", path.display());
+    // A command may need the file more than once.
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        if config.ignores_working_dir_cluster_file() {
+            eprintln!("Ignoring ./cluster.toml; pass --cluster-file ./cluster.toml to use it.");
+        }
+        eprintln!("Using cluster file {}", path.display());
+    });
     let known = KnownNodes::load(&path)?;
     Ok((path, known))
 }

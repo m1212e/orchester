@@ -49,7 +49,13 @@ impl Source {
         self.fetch(&file.name, file.size, target).await
     }
 
-    async fn fetch(&self, name: &str, limit: u64, target: &mut impl Write) -> anyhow::Result<()> {
+    /// Writes the file `name`, of at most `limit` bytes, to `target`.
+    pub async fn fetch(
+        &self,
+        name: &str,
+        limit: u64,
+        target: &mut impl Write,
+    ) -> anyhow::Result<()> {
         let url = format!("{}/{name}", self.base);
         let failed = || format!("Failed to fetch {url}");
         let mut response = self

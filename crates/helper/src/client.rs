@@ -91,14 +91,34 @@ pub async fn bind_port(
     port: u16,
     protocol: crate::protocol::Protocol,
 ) -> anyhow::Result<std::os::fd::OwnedFd> {
-    use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     let request = HelperRequest::BindPort {
         address,
         port,
         protocol,
     };
-    let Responses { stream } = Responses::open(socket, &request).await?;
+    request_socket(socket, &request).await
+}
+
+/// Opens a session with a container and returns the socket that carries it.
+pub async fn open_session(
+    socket: &Path,
+    id: crate::protocol::HelperContainerId,
+    kind: types::SessionKind,
+) -> anyhow::Result<UnixStream> {
+    let session = request_socket(socket, &HelperRequest::Session { id, kind }).await?;
+    let session = std::os::unix::net::UnixStream::from(session);
+    session.set_nonblocking(true)?;
+    Ok(UnixStream::from_std(session)?)
+}
+
+/// Sends a request that is answered with a socket.
+async fn request_socket(
+    socket: &Path,
+    request: &HelperRequest,
+) -> anyhow::Result<std::os::fd::OwnedFd> {
+    use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    let Responses { stream } = Responses::open(socket, request).await?;
     let mut bytes = Vec::new();
     let mut passed: Option<OwnedFd> = None;
     let length = loop {

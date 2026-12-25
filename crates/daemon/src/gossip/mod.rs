@@ -3,9 +3,10 @@
 //! neighbour passed it on.
 
 pub(crate) mod envelope;
+pub(crate) mod links;
 pub(crate) mod messages;
 
-use iroh::{PublicKey, SecretKey};
+use iroh::{Endpoint, PublicKey, SecretKey};
 use iroh_gossip::api::{Event, GossipReceiver, GossipSender};
 use iroh_gossip::net::Gossip;
 use iroh_gossip::proto::TopicId;
@@ -19,6 +20,7 @@ use crate::cluster_id::ClusterId;
 use crate::gate::Members;
 use crate::node_registry::NodeRegistry;
 use envelope::GossipEnvelope;
+use links::Links;
 
 /// The largest gossip frame a node takes: an envelope of at most 64 KiB and
 /// iroh-gossip's own header.
@@ -26,6 +28,9 @@ pub(crate) const MAX_GOSSIP_FRAME: usize = envelope::MAX_MESSAGE_BYTES + 1024;
 /// How long a node waits before asking a peer that is not its neighbour
 /// to join again.
 const ASK_AGAIN_AFTER: Duration = Duration::from_secs(10);
+/// How long a starting node waits for the members to forget the links they
+/// had with it.
+const FIRST_PARTING: Duration = Duration::from_secs(1);
 /// How many opened messages a slow subscriber may fall behind by.
 const DELIVERY_BUFFER: usize = 256;
 
@@ -94,15 +99,16 @@ struct Inner {
     /// neighbour yet is asked again, but not more often than
     /// [`ASK_AGAIN_AFTER`].
     asked: Mutex<BTreeMap<PublicKey, Instant>>,
-    /// The neighbours of each topic: the members with a connection to this
-    /// node on it.
-    neighbours: Arc<Mutex<BTreeMap<Topic, BTreeSet<PublicKey>>>>,
+    endpoint: Endpoint,
+    links: Links,
 }
 
 impl Topics {
     /// Subscribes to every topic, with the listed members as bootstrap.
     pub(crate) async fn join(
         gossip: &Gossip,
+        endpoint: &Endpoint,
+        links: &Links,
         cluster_id: ClusterId,
         key: SecretKey,
         registry: NodeRegistry,
@@ -116,11 +122,13 @@ impl Topics {
                 members.push(id);
             }
         }
-        Self::join_with(gossip, cluster_id, key, registry, members).await
+        Self::join_with(gossip, endpoint, links, cluster_id, key, registry, members).await
     }
 
     async fn join_with<M: Members + Clone>(
         gossip: &Gossip,
+        endpoint: &Endpoint,
+        links: &Links,
         cluster_id: ClusterId,
         key: SecretKey,
         members: M,
@@ -128,7 +136,8 @@ impl Topics {
     ) -> anyhow::Result<Self> {
         let mut senders = BTreeMap::new();
         let mut delivered = BTreeMap::new();
-        let neighbours: Arc<Mutex<BTreeMap<Topic, BTreeSet<PublicKey>>>> = Arc::default();
+        let parted = links.part(endpoint, &bootstrap);
+        let _ = tokio::time::timeout(FIRST_PARTING, parted).await;
         for topic in Topic::ALL {
             let (sender, receiver) = gossip
                 .subscribe(topic.id(cluster_id), bootstrap.clone())
@@ -137,11 +146,12 @@ impl Topics {
             let (deliver, _) = broadcast::channel(DELIVERY_BUFFER);
             tokio::spawn(receive(
                 topic,
+                sender.clone(),
                 receiver,
                 key.public(),
                 members.clone(),
                 deliver.clone(),
-                neighbours.clone(),
+                links.clone(),
             ));
             senders.insert(topic, sender);
             delivered.insert(topic, deliver);
@@ -157,7 +167,8 @@ impl Topics {
                         .map(|id| (id, Instant::now()))
                         .collect(),
                 ),
-                neighbours,
+                endpoint: endpoint.clone(),
+                links: links.clone(),
             }),
         })
     }
@@ -199,17 +210,14 @@ impl Topics {
         if due.is_empty() {
             return;
         }
+        let due = Vec::from_iter(due);
+        self.inner.links.part(&self.inner.endpoint, &due).await;
         for (topic, sender) in &self.inner.senders {
-            let missing: Vec<PublicKey> = {
-                let neighbours = self
-                    .inner
-                    .neighbours
-                    .lock()
-                    .expect("neighbours lock is not poisoned");
-                let empty = BTreeSet::new();
-                let up = neighbours.get(topic).unwrap_or(&empty);
-                due.iter().filter(|id| !up.contains(*id)).copied().collect()
-            };
+            let missing: Vec<PublicKey> = due
+                .iter()
+                .filter(|id| !self.inner.links.is_neighbour(*topic, id))
+                .copied()
+                .collect();
             if missing.is_empty() {
                 continue;
             }
@@ -223,32 +231,28 @@ impl Topics {
 /// Opens the messages of one topic and hands those of other members on.
 async fn receive<M: Members>(
     topic: Topic,
+    gossip: GossipSender,
     mut receiver: GossipReceiver,
     own_id: PublicKey,
     members: M,
     deliver: broadcast::Sender<Delivered>,
-    neighbours: Arc<Mutex<BTreeMap<Topic, BTreeSet<PublicKey>>>>,
+    links: Links,
 ) {
-    let neighbour = |peer: PublicKey, up: bool| {
-        let mut neighbours = neighbours.lock().expect("neighbours lock is not poisoned");
-        let set = neighbours.entry(topic).or_default();
-        if up {
-            set.insert(peer);
-        } else {
-            set.remove(&peer);
-        }
-    };
     while let Some(event) = receiver.next().await {
         let message = match event {
             Ok(Event::Received(message)) => message,
             Ok(Event::NeighborUp(peer)) => {
                 tracing::info!(topic = topic.name(), %peer, "gossip neighbour up");
-                neighbour(peer, true);
+                links.set_neighbour(topic, peer, true);
                 continue;
             }
             Ok(Event::NeighborDown(peer)) => {
                 tracing::debug!(topic = topic.name(), %peer, "gossip neighbour down");
-                neighbour(peer, false);
+                let ended_here = links.is_ending(&peer);
+                links.set_neighbour(topic, peer, false);
+                if ended_here && let Err(e) = gossip.join_peers(vec![peer]).await {
+                    tracing::debug!(topic = topic.name(), %peer, error = %e, "could not join a peer again");
+                }
                 continue;
             }
             Ok(_) => continue,
@@ -286,13 +290,14 @@ async fn receive<M: Members>(
 mod tests {
     use super::*;
     use crate::signed::tests::root_key;
-    use crate::test_support::{TestNode, test_node_with_lookup};
+    use crate::test_support::{TestNode, test_node_again, test_node_with_lookup};
     use iroh::address_lookup::MemoryLookup;
     use std::time::Duration;
 
     /// Two nodes of one cluster, each a member in the other's registry,
     /// that can dial each other by id.
     struct Pair {
+        root: ssh_key::PrivateKey,
         a: TestNode,
         b: TestNode,
         a_lookup: MemoryLookup,
@@ -302,11 +307,32 @@ mod tests {
         b_topics: Topics,
     }
 
+    async fn topics(node: &TestNode, cluster_id: ClusterId, registry: NodeRegistry) -> Topics {
+        Topics::join(
+            &node.gossip,
+            &node.endpoint,
+            &node.links,
+            cluster_id,
+            node.key.clone(),
+            registry,
+        )
+        .await
+        .unwrap()
+    }
+
     async fn pair() -> Pair {
+        pair_with(tokio::runtime::Handle::current()).await
+    }
+
+    /// The pair, with everything of A on `of_a`.
+    async fn pair_with(of_a: tokio::runtime::Handle) -> Pair {
         let key = root_key();
         let a_lookup = MemoryLookup::new();
         let b_lookup = MemoryLookup::new();
-        let a = test_node_with_lookup(Some(a_lookup.clone())).await;
+        let a = of_a
+            .spawn(test_node_with_lookup(Some(a_lookup.clone())))
+            .await
+            .unwrap();
         let b = test_node_with_lookup(Some(b_lookup.clone())).await;
         a_lookup.add_endpoint_info(b.endpoint.addr());
         b_lookup.add_endpoint_info(a.endpoint.addr());
@@ -315,7 +341,13 @@ mod tests {
         let cluster_id = a.found(&key);
         b.db.enter_cluster(key.public_key(), cluster_id.as_bytes(), None)
             .unwrap();
-        let a_registry = a.registry().await;
+        let (a, a_registry) = of_a
+            .spawn(async move {
+                let registry = a.registry().await;
+                (a, registry)
+            })
+            .await
+            .unwrap();
         let b_registry = b.registry().await;
         let token = crate::join::JoinToken::sign(
             &key,
@@ -331,13 +363,16 @@ mod tests {
             .await
             .unwrap();
 
-        let a_topics = Topics::join(&a.gossip, cluster_id, a.key.clone(), a_registry)
+        let (a, a_topics) = of_a
+            .spawn(async move {
+                let topics = topics(&a, cluster_id, a_registry).await;
+                (a, topics)
+            })
             .await
             .unwrap();
-        let b_topics = Topics::join(&b.gossip, cluster_id, b.key.clone(), b_registry)
-            .await
-            .unwrap();
+        let b_topics = topics(&b, cluster_id, b_registry).await;
         Pair {
+            root: key,
             a,
             b,
             a_lookup,
@@ -457,5 +492,76 @@ mod tests {
         .expect("B gets A's message on ops");
 
         assert!(health.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_node_that_restarted_quickly_is_heard_again() {
+        let first = tokio::runtime::Runtime::new().unwrap();
+        let pair = pair_with(first.handle().clone()).await;
+        let mut received = pair.b_topics.subscribe(Topic::Health);
+        let soon = Duration::from_secs(10);
+        deliver(&pair.a_topics, Topic::Health, b"1", &mut received, soon)
+            .await
+            .expect("B hears A");
+
+        // As in a crash, nothing closes its connections.
+        first.shutdown_background();
+        let lookup = MemoryLookup::new();
+        lookup.add_endpoint_info(pair.b.endpoint.addr());
+        let again = test_node_again(&pair.a.key, lookup).await;
+        pair.b_lookup.set_endpoint_info(again.endpoint.addr());
+        again
+            .db
+            .enter_cluster(pair.root.public_key(), pair.cluster_id.as_bytes(), None)
+            .unwrap();
+        let registry = again.registry().await;
+        let token = crate::join::JoinToken::sign(
+            &pair.root,
+            &crate::join::JoinClaims::new(pair.cluster_id, pair.b.id(), Duration::from_secs(60)),
+        );
+        registry.admit(pair.b.id(), &token).await.unwrap();
+        registry
+            .register_as(&again.docs, &pair.b.key, Vec::new())
+            .await
+            .unwrap();
+        while received.try_recv().is_ok() {}
+        let topics = topics(&again, pair.cluster_id, registry).await;
+
+        let heard = deliver(&topics, Topic::Health, b"2", &mut received, soon).await;
+        assert_eq!(*heard.expect("B hears A again").1, b"2");
+    }
+
+    #[tokio::test]
+    async fn a_link_that_only_one_node_sees_ends() {
+        let pair = pair().await;
+        let mut received = pair.a_topics.subscribe(Topic::Health);
+        let soon = Duration::from_secs(10);
+        deliver(&pair.b_topics, Topic::Health, b"1", &mut received, soon)
+            .await
+            .expect("A hears B");
+        let (a, b) = (pair.a.id(), pair.b.id());
+
+        // Both see it, so nothing happens.
+        pair.b.links.part(&pair.b.endpoint, &[a]).await;
+        assert!(pair.a.links.is_neighbour(Topic::Health, &b));
+
+        for topic in Topic::ALL {
+            pair.b.links.set_neighbour(topic, a, false);
+        }
+        pair.b.links.part(&pair.b.endpoint, &[a]).await;
+        let linked_again = async {
+            while !(pair.a.links.is_neighbour(Topic::Health, &b)
+                && pair.b.links.is_neighbour(Topic::Health, &a))
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(soon, linked_again)
+            .await
+            .expect("both see a new link");
+        while received.try_recv().is_ok() {}
+        deliver(&pair.b_topics, Topic::Health, b"2", &mut received, soon)
+            .await
+            .expect("A hears B again");
     }
 }

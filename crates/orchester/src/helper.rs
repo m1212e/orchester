@@ -102,6 +102,9 @@ async fn run() -> anyhow::Result<()> {
     helper::programs::configure(&config);
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let service = helper::service::Service::new(&config);
+    if let Err(e) = service.resume_paused().await {
+        tracing::warn!("could not look for paused containers: {e:#}");
+    }
     tokio::spawn(helper::logs::keep_small(helper::containerd::LOG_DIR.into()));
     tokio::select! {
         served = helper::serve(Path::new(helper::SOCKET), config, service) => served,
@@ -288,6 +291,10 @@ async fn ask_done(request: HelperRequest) -> anyhow::Result<()> {
 /// with root rights where they are at hand, else say how.
 pub(crate) fn install_for_this_user(root_key: String) {
     let user = current_user();
+    if !helper::running_as_root() && answers() {
+        // `scripts/install.sh` installed it.
+        return;
+    }
     let installed = if helper::running_as_root() {
         install(&user, root_key).map_err(|e| format!("{e:#}"))
     } else {
@@ -318,6 +325,14 @@ pub(crate) fn install_for_this_user(root_key: String) {
     }
 }
 
+/// Whether a helper of this version serves this user.
+fn answers() -> bool {
+    let version = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(ask(HelperRequest::Version))
+    });
+    matches!(version, Ok(HelperResponse::Version { version }) if version == ::daemon::VERSION)
+}
+
 fn current_user() -> String {
     helper::config::current_user_name()
         .or_else(|| std::env::var("USER").ok())
@@ -327,6 +342,7 @@ fn current_user() -> String {
 fn run_systemctl(args: &[&str]) -> anyhow::Result<()> {
     // stdout belongs to what `init` and `join` print for the admin's machine.
     let status = Command::new("systemctl")
+        .arg("--quiet")
         .args(args)
         .stdout(std::io::stderr())
         .status()?;

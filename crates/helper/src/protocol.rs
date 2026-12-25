@@ -202,6 +202,12 @@ pub enum HelperRequest {
         file: String,
         contents: String,
     },
+    /// Follows the output of a container or runs a command in it. Answered
+    /// with a `Socket` that carries the session.
+    Session {
+        id: HelperContainerId,
+        kind: types::SessionKind,
+    },
 }
 
 /// What a container sees besides its image.
@@ -455,6 +461,11 @@ impl HelperContainerId {
     /// The containerd id within the namespace: `<name>-<replica>`.
     pub fn containerd_id(&self) -> String {
         format!("{}-{}", self.name, self.replica)
+    }
+
+    /// The path of the container's cgroup, from the root of the cgroups.
+    pub fn cgroup(&self) -> String {
+        format!("/{}/{}", self.namespace(), self.containerd_id())
     }
 
     /// A short hash of the id (16 hex digits) that names what the helper

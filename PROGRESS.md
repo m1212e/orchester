@@ -897,3 +897,16 @@ delete earlier entries. Format:
 - Rulings: Q100, Q101.
 - Verified locally: unit and testkit tests, clippy, a random simulation of the agreement, and e2e `replicated_volumes.rs` (a dead node, a network partition, restarts of daemon and helper, all nodes restarted, a static volume's data taken over), `healing.rs`, `ingress.rs`.
 - Next: CLI and status view.
+
+## 2026-12-25 — CLI, backups, metrics
+- `logs -f`, `exec`, `status` (live view), `deploy` with progress, `--json`, `completions`; `cluster backup|restore`, `volumes backup|restore`; `metrics_listen`.
+- Fixed on the way: members that came back with each other's addresses did not find each other (`daemon::who`, `peers::AddressBook`); a volume's links to other nodes could hang after a partition.
+- Rulings: Q102 to Q106.
+- Verified locally before the merge with main: e2e `sessions.rs`, `progress.rs`, `backup.rs`, `volumes.rs`, `replicated_volumes.rs`.
+
+## 2026-12-25 — Installation and upgrades
+- `scripts/install.sh`; `init` and `join` install over SSH. `cluster upgrade --version` downloads the release and replaces the helpers.
+- Fixed on the way: a node that restarted within seconds was taken for dead for good (`gossip::links`), so an upgrade could stop halfway.
+- Rulings: Q107, Q108.
+- Tried by hand on two fresh Ubuntu 24.04 machines (systemd in containers): `init` and `join` in 40 s, `examples/shop` with images from Docker Hub in 27 s, a reboot, an upgrade of both nodes from a local mirror. There is no release to download from yet.
+- Next: release workflow, README and guides.

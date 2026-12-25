@@ -10,11 +10,12 @@ use std::io::{IsTerminal, Read};
 use types::{ObjectKey, SecretEntry, SecretPath, SpacePath};
 use zeroize::Zeroizing;
 
+use crate::connection::Connection;
 use crate::iroh_client;
 use crate::known_nodes;
 use crate::node_api::{ControlSocket, NodeApi};
 use crate::ops;
-use crate::remote::{Remote, TargetArgs, on_any_node};
+use crate::remote::{TargetArgs, on_any_node};
 use crate::root_key::{RootKeyArgs, SigningKey};
 
 #[derive(Subcommand, Debug)]
@@ -89,6 +90,7 @@ impl KeyState {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn parse(text: &str) -> anyhow::Result<Self> {
         let line = text.trim();
         let parsed = line.split_once(' ').and_then(|(generation, recipient)| {
@@ -185,75 +187,36 @@ pub(crate) fn new_generation(
     ))
 }
 
-/// The node ids in the first column of `nodes` output.
-pub(crate) fn node_ids_of(table: &str) -> Vec<[u8; 32]> {
-    table
-        .lines()
-        .skip(1)
-        .filter_map(|line| line.split_whitespace().next())
-        .filter_map(|id| id.parse::<iroh::PublicKey>().ok())
-        .map(|id| *id.as_bytes())
-        .collect()
-}
-
 /// What `secrets set` needs from a node: the newest secrets key and the
 /// members' node ids.
-async fn cluster_view(
-    target: &TargetArgs,
-    config: &AppConfig,
-    signer: &SigningKey,
-) -> anyhow::Result<(KeyState, Vec<[u8; 32]>)> {
-    async fn from(node: &impl NodeApi) -> anyhow::Result<(KeyState, Vec<[u8; 32]>)> {
-        let (generation, recipient) = node.secrets_key().await?;
-        let members = node.nodes().await?.iter().map(|n| n.node_id).collect();
-        Ok((
-            KeyState {
-                generation,
-                recipient,
-            },
-            members,
-        ))
-    }
-    if target.local {
-        return from(&ControlSocket(config.control_socket_path())).await;
-    }
-    let (_, known) = known_nodes::load_in_use(config)?;
-    if target.iroh {
-        let client = iroh_client::connect_any(config, &known, None, signer).await?;
-        let view = from(&client).await;
-        client.close().await;
-        return view;
-    }
-    on_any_node(target, &known, None, |remote: &Remote| {
-        Ok((remote.secrets_key()?, node_ids_of(&remote.nodes()?)))
-    })
+async fn cluster_view(node: &impl NodeApi) -> anyhow::Result<(KeyState, Vec<[u8; 32]>)> {
+    let (generation, recipient) = node.secrets_key().await?;
+    let members = node.nodes().await?.iter().map(|n| n.node_id).collect();
+    Ok((
+        KeyState {
+            generation,
+            recipient,
+        },
+        members,
+    ))
 }
 
 /// Signs and submits the first generation of the secrets key, wrapped to
 /// the members, and returns it.
 async fn first_generation(
     members: &[[u8; 32]],
-    args: &SecretsArgs,
-    config: &AppConfig,
+    node: &Connection,
     signer: &SigningKey,
 ) -> anyhow::Result<KeyState> {
     let recipient = std::sync::Mutex::new(None);
-    let (_, status) = ops::submit_as(
-        &args.target,
-        config,
-        signer,
-        ObjectKey::SecretsKey,
-        |seq, live| {
-            if live {
-                anyhow::bail!(
-                    "Another secrets key was set at the same time. Run the command again."
-                );
-            }
-            let (operation, new) = new_generation(1, members, seq)?;
-            *recipient.lock().expect("recipient lock is not poisoned") = Some(new);
-            Ok(operation)
-        },
-    )
+    let (_, status) = ops::submit_on(node, signer, ObjectKey::SecretsKey, |seq, live| {
+        if live {
+            anyhow::bail!("Another secrets key was set at the same time. Run the command again.");
+        }
+        let (operation, new) = new_generation(1, members, seq)?;
+        *recipient.lock().expect("recipient lock is not poisoned") = Some(new);
+        Ok(operation)
+    })
     .await?;
     ops::expect_applied(&"The secrets key", status, "secrets key")?;
     Ok(KeyState {
@@ -272,20 +235,29 @@ pub(crate) async fn store(
     config: &AppConfig,
 ) -> anyhow::Result<()> {
     let signer = args.root_key.resolve(config)?;
-    let (mut key, members) = cluster_view(&args.target, config, &signer).await?;
+    let node = Connection::open_as(&args.target, Some(&signer), config).await?;
+    let stored = store_on(&node, &signer, path, value).await;
+    node.close().await;
+    stored
+}
+
+/// [`store`] on a node that is already connected.
+pub(crate) async fn store_on(
+    node: &Connection,
+    signer: &SigningKey,
+    path: &SecretPath,
+    value: &str,
+) -> anyhow::Result<()> {
+    let (mut key, members) = cluster_view(node).await?;
     if key.recipient.is_none() {
-        key = first_generation(&members, args, config, &signer).await?;
+        key = first_generation(&members, node, signer).await?;
     }
-    let (_, status) = ops::submit_as(
-        &args.target,
-        config,
-        &signer,
-        ObjectKey::Secret(path.clone()),
-        |seq, _| secret_operation(path, value.as_bytes(), &key, seq),
-    )
+    let object = ObjectKey::Secret(path.clone());
+    let (_, status) = ops::submit_on(node, signer, object, |seq, _| {
+        secret_operation(path, value.as_bytes(), &key, seq)
+    })
     .await?;
-    ops::expect_applied(path, status, "secret")?;
-    Ok(())
+    ops::expect_applied(path, status, "secret")
 }
 
 /// Deletes the secret `path`, or fails with `missing` if there is none.
@@ -354,7 +326,13 @@ pub(crate) async fn after_removal(
     config: &AppConfig,
     signer: &SigningKey,
 ) -> anyhow::Result<()> {
-    let view = cluster_view(target, config, signer).await;
+    let view = async {
+        let node = Connection::open_as(target, Some(signer), config).await?;
+        let view = cluster_view(&node).await;
+        node.close().await;
+        view
+    }
+    .await;
     if !rotate {
         // Only a hint: the removal itself is done.
         if view.is_ok_and(|(key, _)| key.recipient.is_some()) {

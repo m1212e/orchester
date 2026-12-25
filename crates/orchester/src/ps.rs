@@ -5,10 +5,10 @@ use clap::Args;
 use orchester_config::AppConfig;
 use types::{ContainerEntry, ContainerStatus, SpacePath};
 
-use crate::iroh_client;
-use crate::known_nodes;
-use crate::node_api::{ControlSocket, NodeApi};
-use crate::remote::{TargetArgs, on_any_node};
+use crate::connection::Connection;
+use crate::node_api::NodeApi;
+use crate::output;
+use crate::remote::TargetArgs;
 use crate::root_key::RootKeyArgs;
 
 #[derive(Args, Debug)]
@@ -17,41 +17,60 @@ pub struct PsArgs {
     pub space: Option<SpacePath>,
     #[command(flatten)]
     pub target: TargetArgs,
-    // The full node id in the NODE column, for `logs` over SSH (D8.9).
-    #[arg(long, hide = true)]
+    #[arg(long, help = "Show the full node ids instead of their names")]
     pub ids: bool,
     /// Shows each replica's IPv6 address next to its IPv4 one.
     #[arg(long)]
     pub wide: bool,
+    #[arg(long, help = output::JSON_HELP)]
+    pub json: bool,
     /// Signs the session with --iroh.
     #[command(flatten)]
     pub root_key: RootKeyArgs,
 }
 
 pub async fn handle(args: &PsArgs, config: &AppConfig) -> anyhow::Result<()> {
-    if args.target.local {
-        let containers = ControlSocket(config.control_socket_path())
-            .containers(args.space.clone())
-            .await?;
-        print!("{}", render_table(&containers, args.ids, args.wide));
-        return Ok(());
+    let connection = Connection::open(&args.target, &args.root_key, config).await?;
+    let containers = connection.containers(args.space.clone()).await;
+    connection.close().await;
+    let containers = containers?;
+    if args.json {
+        return output::json(&containers.iter().map(Row::new).collect::<Vec<_>>());
     }
-    if args.target.iroh {
-        let (_, known) = known_nodes::load_in_use(config)?;
-        let signer = args.root_key.resolve(config)?;
-        let client = iroh_client::connect_any(config, &known, None, &signer).await?;
-        let containers = client.containers(args.space.clone()).await;
-        client.close().await;
-        print!("{}", render_table(&containers?, args.ids, args.wide));
-        return Ok(());
-    }
-
-    let (_, known) = known_nodes::load_in_use(config)?;
-    let table = on_any_node(&args.target, &known, None, |remote| {
-        remote.ps(args.space.as_ref(), args.ids, args.wide)
-    })?;
-    print!("{table}");
+    print!("{}", render_table(&containers, args.ids, args.wide));
     Ok(())
+}
+
+/// A replica in the output of `--json`. Fields are only added.
+#[derive(serde::Serialize)]
+struct Row {
+    container: String,
+    replica: u32,
+    node: Option<String>,
+    node_id: Option<String>,
+    status: &'static str,
+    message: Option<String>,
+    address: Option<std::net::Ipv4Addr>,
+    address_v6: Option<std::net::Ipv6Addr>,
+}
+
+impl Row {
+    fn new(entry: &ContainerEntry) -> Self {
+        Self {
+            container: entry.container.to_string(),
+            replica: entry.replica,
+            node: entry.node_name.clone(),
+            node_id: entry.node.map(|node| output::hex(&node)),
+            status: match (entry.node, entry.status) {
+                (None, _) => "unplaced",
+                (_, None) => "pending",
+                (_, Some(status)) => status_name(status),
+            },
+            message: entry.message.clone(),
+            address: entry.address,
+            address_v6: entry.address_v6,
+        }
+    }
 }
 
 /// The replicas as a table, sorted by container path and replica.
@@ -130,7 +149,15 @@ fn status_column(entry: &ContainerEntry) -> String {
     let Some(status) = entry.status else {
         return "pending".to_owned();
     };
-    let status = match status {
+    let status = status_name(status);
+    match message {
+        Some(message) => format!("{status}: {message}"),
+        None => status.to_owned(),
+    }
+}
+
+pub(crate) fn status_name(status: ContainerStatus) -> &'static str {
+    match status {
         ContainerStatus::Running => "Running",
         ContainerStatus::Stopped => "Stopped",
         ContainerStatus::Failed => "Failed",
@@ -138,10 +165,6 @@ fn status_column(entry: &ContainerEntry) -> String {
         ContainerStatus::Starting => "Starting",
         ContainerStatus::Unhealthy => "Unhealthy",
         ContainerStatus::Stopping => "Stopping",
-    };
-    match message {
-        Some(message) => format!("{status}: {message}"),
-        None => status.to_owned(),
     }
 }
 

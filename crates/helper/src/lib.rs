@@ -3,6 +3,7 @@
 //! only the configured user, and offers a narrow set of high-level
 //! requests, never raw access to what runs below it.
 
+mod archive;
 pub mod attach;
 pub mod client;
 pub mod config;
@@ -19,6 +20,7 @@ pub mod rootfs;
 pub mod seccomp;
 pub mod server;
 pub mod service;
+pub mod session;
 pub mod system;
 pub mod volumes;
 pub mod wireguard;

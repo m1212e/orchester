@@ -33,3 +33,8 @@ redb                = "4"
 inherits = "dev"
 debug-assertions = false
 debug = "line-tables-only"
+
+# What the releases ship: small, but with names in a backtrace.
+[profile.release]
+lto = "thin"
+strip = "debuginfo"

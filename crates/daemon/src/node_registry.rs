@@ -1,5 +1,5 @@
 use db::Db;
-use iroh::{EndpointAddr, PublicKey, SecretKey, TransportAddr};
+use iroh::{EndpointAddr, PublicKey, SecretKey};
 use iroh_blobs::api::Store as BlobsStore;
 use iroh_docs::api::protocol::{AddrInfoOptions, ShareMode};
 use iroh_docs::api::{Doc, DocsApi};
@@ -309,6 +309,8 @@ impl NodeRegistry {
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
             }
         })
+        // It may be asked again after its end, when it is one of two.
+        .fuse()
     }
 
     /// Starts syncing with the other nodes in the registry.
@@ -320,20 +322,16 @@ impl NodeRegistry {
         Ok(())
     }
 
-    /// The other members, with the addresses they reported.
+    /// The other members, to be dialed by their id: only the endpoint's
+    /// lookup knows which of the addresses they reported are still theirs.
     pub(crate) async fn peers(&self, own_id: PublicKey) -> anyhow::Result<Vec<EndpointAddr>> {
         Ok(self
             .list_nodes()
             .await?
             .into_iter()
             .filter(|entry| entry.node_id != *own_id.as_bytes())
-            .filter_map(|entry| {
-                let id = PublicKey::from_bytes(&entry.node_id).ok()?;
-                Some(EndpointAddr::from_parts(
-                    id,
-                    entry.addrs.into_iter().map(TransportAddr::Ip),
-                ))
-            })
+            .filter_map(|entry| PublicKey::from_bytes(&entry.node_id).ok())
+            .map(EndpointAddr::new)
             .collect())
     }
 
@@ -491,7 +489,7 @@ impl NodeRegistry {
 
     /// Announces each root rotation that arrives, once its content is here.
     pub(crate) async fn rotation_events(&self) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
-        let events = self.doc.subscribe().await?;
+        let events = self.doc.subscribe().await?.fuse();
         let fetched = self.fetched_events();
         let mut pending = HashSet::new();
         Ok(events
@@ -798,6 +796,7 @@ impl NodeRegistry {
             .doc
             .subscribe()
             .await?
+            .fuse()
             .map(Some)
             .or(self.fetched_events().map(|()| None));
         // Removals synced from other nodes whose content is still
@@ -1370,7 +1369,7 @@ impl NodeRegistry {
         &self,
         prefix: &'static [u8],
     ) -> anyhow::Result<impl Stream<Item = ()> + use<>> {
-        let events = self.doc.subscribe().await?;
+        let events = self.doc.subscribe().await?.fuse();
         let fetched = self.fetched_events();
         let mut pending = std::collections::HashSet::new();
         Ok(events

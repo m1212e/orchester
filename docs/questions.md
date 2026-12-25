@@ -478,3 +478,46 @@ Format:
 - Options: (a) use what the node has, and say what is missing in `ps` when a container needs it; (b) our own FUSE-only file system without a loop device: slower, and not what databases are tested on. I'd pick (a).
 - Decided provisionally: (a).
 - Answer: (Felix)
+
+## Q102 — D17 — Shells and followed logs
+- Context: `logs` showed the last lines once, and there was no way into a container.
+- Options: (a) sessions that stay open: `logs -f` and `exec` go through the node that is asked to the node that runs the replica. Over SSH that is a stream of its own (`orchester session`); over iroh an ALPN of its own, where `exec` needs the `deploy` right for the space of the container, as whoever may deploy there can run anything in it anyway; (b) SSH to the node and `ctr`. I'd pick (a).
+- Decided provisionally: (a).
+- Answer: (Felix)
+
+## Q103 — D3 — When a deployment is done
+- Context: `deploy` ended once the operation was signed; whether anything ran was a matter of asking `ps`.
+- Options: (a) `deploy` waits until every replica runs the new version and is ready, shows how far each is, and fails if one cannot work (`--timeout`, 10 minutes). `--detach` or `ORCHESTER_DETACH` ends at once, as before; (b) the other way around, with `--wait`. I'd pick (a), as a pipeline that ignores a broken deployment is the worse default.
+- Decided provisionally: (a).
+- Answer: (Felix)
+
+## Q104 — D13, D18 — Backups
+- Context: Nothing could be saved outside of the cluster.
+- Options: (a) `cluster backup` writes the live deployments, pins and secrets to one file, encrypted with a passphrase or to a key (age); `cluster restore` signs them again, in this or another cluster, so the root key stays what authorises them. A daemon gives out the clear secrets only through its control socket, that is over SSH. `volumes backup` and `restore` stream a tar archive of a volume. The container is paused meanwhile, so the files fit together; `--live` does not pause it; (b) snapshots of the disks: only for replicated volumes. I'd pick (a).
+- Decided provisionally: (a).
+- Answer: (Felix)
+
+## Q105 — D9 — Metrics
+- Options: (a) the daemon serves Prometheus metrics over HTTP where `metrics_listen` says, and nowhere by default, as they have no password; (b) push to a server. I'd pick (a).
+- Decided provisionally: (a).
+- Answer: (Felix)
+
+## Q106 — D2 — How a member is reached
+- Context: After a power cut nodes came back with each other's addresses. iroh asks all known addresses at once and fails for good if another node answers first, so members stayed apart.
+- Options: (a) the daemon asks each reported address who is there (`orchester/who/1`, which anyone may do and which answers with the handshake alone), and gives iroh only addresses where the member has just answered; (b) wait for a fix in iroh. I'd pick (a).
+- Also: iroh-gossip may ignore a node that restarts within seconds, as it still counts as a neighbour; the others then took it for dead for good. A node without a gossip link to a member now has that member end the old one first (`orchester/gossip-apart/1`, members only). Can go once iroh-gossip handles it.
+- Decided provisionally: (a).
+- Answer: (Felix)
+
+## Q107 — D12 — How orchester gets onto a server
+- Context: `init` and `join` needed a binary, containerd and nftables on the machine, and `sudo orchester helper install` afterwards.
+- Options: (a) `scripts/install.sh` installs the command, and with `--node` what a node needs. `init <server>` and `join <server>` run it over SSH if orchester is missing there (`--no-install` does not). As root it makes a user `orchester`, which the daemon runs as in a system service, so nothing that the network reaches is root; for another user it stays that user's service; (b) packages (deb, rpm). I'd pick (a) for now.
+- Limits: x86_64 and aarch64 with systemd. Tried on Ubuntu 24.04; Debian, Fedora, RHEL, openSUSE and Arch are written from their documentation and not tried yet.
+- Decided provisionally: (a).
+- Answer: (Felix)
+
+## Q108 — D12 — Upgrades and the helper
+- Context: `cluster upgrade` needed the binaries by hand and left the helper, which runs as root, as it was.
+- Options: (a) `cluster upgrade --version 1.2.0` downloads the binaries of the release and checks them against its `SHA256SUMS`; it first replaces the helper of every node over SSH, as a new helper understands an old daemon, then publishes the signed upgrade as before. The daemons still cannot replace what runs as root. `--skip-helpers` leaves them; `ORCHESTER_RELEASES` names a mirror; (b) the helper checks the signature and replaces itself. I'd pick (a).
+- Decided provisionally: (a).
+- Answer: (Felix)

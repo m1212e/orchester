@@ -20,6 +20,8 @@ x-machine: &machine
     ORCHESTER_N0_SERVICES: "false"
     RUST_LOG: ${RUST_LOG:-info,iroh=warn,iroh_docs=warn}
     NO_COLOR: "1"
+    # Most tests look for themselves at what a deployment does.
+    ORCHESTER_DETACH: "true"
     # Where the coverage of every orchester run ends up, next to the unit
     # tests' (see the builder script).
     LLVM_PROFILE_FILE: /target/orchester-e2e-%16m.profraw
@@ -33,6 +35,7 @@ x-node: &node
   environment:
     <<: *environment
     CONTAINERD: "1"
+    ORCHESTER_METRICS_LISTEN: 127.0.0.1:9464
     # e2e machines cannot suspend: the daemon's fake power control writes
     # its markers here and wakes on a magic packet (D14).
     ORCHESTER_FAKE_POWER: /var/lib/orchester-e2e/power

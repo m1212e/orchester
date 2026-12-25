@@ -6,7 +6,7 @@
 
 use iroh::PublicKey;
 use std::collections::BTreeMap;
-use types::ContainerPath;
+use types::{ContainerPath, RolloutProgress};
 
 use crate::node_registry::NodeReport;
 use crate::placement::Placement;
@@ -87,6 +87,30 @@ pub(crate) fn waits_for(
         .collect::<Vec<u32>>();
     changing.sort_unstable();
     (changing.len() >= parallel.max(1) as usize).then(|| changing[0])
+}
+
+/// How far `replica` is with `version`, as its `node` reports it. Pure.
+pub(crate) fn progress_of(
+    container: &ContainerPath,
+    replica: u32,
+    node: Option<PublicKey>,
+    version: Version,
+    reports: &BTreeMap<PublicKey, NodeRollout>,
+) -> RolloutProgress {
+    let reported =
+        node.and_then(|node| reports.get(&node))
+            .and_then(|report| {
+                report.replicas.iter().find(|r| {
+                    r.container == *container && r.replica == replica && r.version == version
+                })
+            })
+            .map(|r| r.progress);
+    match reported {
+        None => RolloutProgress::Waiting,
+        Some(Progress::Started) => RolloutProgress::Started,
+        Some(Progress::Ready) => RolloutProgress::Ready,
+        Some(Progress::Finished) => RolloutProgress::Finished,
+    }
 }
 
 #[cfg(test)]
@@ -202,6 +226,19 @@ mod tests {
         let old = (OLD, Progress::Ready);
 
         assert_eq!(waits(&[old, old, old], 1, Some(0)), [false, false, true]);
+    }
+
+    #[test]
+    fn a_replica_is_ready_once_its_node_reports_the_version() {
+        let (_, reports) = cluster(&[(OLD, Progress::Ready), (NEW, Progress::Ready)]);
+        let container: ContainerPath = "my-app/web".parse().unwrap();
+        let progress =
+            |replica, on| progress_of(&container, replica, Some(node(on)), NEW, &reports);
+
+        assert_eq!(progress(0, 0), RolloutProgress::Waiting);
+        assert_eq!(progress(1, 1), RolloutProgress::Ready);
+        // It moved, and its new node has not reported it.
+        assert_eq!(progress(1, 0), RolloutProgress::Waiting);
     }
 
     #[test]

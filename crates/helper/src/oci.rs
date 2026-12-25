@@ -168,11 +168,7 @@ pub fn runtime_spec(
     oci.set_mounts(Some(all_mounts));
 
     let mut linux = oci.linux().clone().context("default spec without linux")?;
-    linux.set_cgroups_path(Some(PathBuf::from(format!(
-        "/{}/{}",
-        id.namespace(),
-        id.containerd_id()
-    ))));
+    linux.set_cgroups_path(Some(PathBuf::from(id.cgroup())));
     let namespaces: Vec<LinuxNamespace> = NAMESPACES
         .into_iter()
         .map(|typ| {

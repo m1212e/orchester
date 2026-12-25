@@ -2,19 +2,24 @@ use anyhow::Context;
 use clap::Args;
 use ssh_key::PublicKey;
 use std::ffi::OsString;
-use std::io::Write;
+use std::fs::Permissions;
+use std::io::{IsTerminal, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use daemon::node_info::NodeInfo;
 use state::OpHash;
-use types::{ObjectKey, OperationStatus};
 
 use crate::join::Peer;
 use crate::known_nodes::KnownNodes;
 use crate::op;
 
+/// Names a mirror of the releases, for this command and the install script.
+pub const RELEASES_VARIABLE: &str = "ORCHESTER_RELEASES";
+
 /// Which node a command talks to.
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 pub struct TargetArgs {
     #[arg(
         long,
@@ -72,7 +77,7 @@ pub fn on_any_node<T>(
 }
 
 /// How orchester is run on a machine reached over SSH.
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 #[command(next_help_heading = "Remote machine")]
 pub struct RemoteArgs {
     #[arg(
@@ -117,6 +122,104 @@ impl Remote {
         let command = format!("{} op ask --local", self.bin);
         let answer = self.run(&command, Some(&op::encode_hex(request)))?;
         op::decode_hex(&answer, "answer")
+    }
+
+    /// The command that opens a session with a container there and carries
+    /// it on its input and output.
+    pub fn session_command(&self) -> tokio::process::Command {
+        let command = self.command(&format!("{} session", self.bin));
+        let mut command = tokio::process::Command::from(command);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
+
+    /// Whether orchester is there.
+    pub fn has_orchester(&self) -> anyhow::Result<bool> {
+        let probe = format!("command -v {} >/dev/null && echo yes || echo no", self.bin);
+        Ok(self.run(&probe, None)?.trim() == "yes")
+    }
+
+    /// The processor of the machine, as Rust's targets name it.
+    pub fn processor(&self) -> anyhow::Result<String> {
+        Ok(match self.run("uname -m", None)?.trim() {
+            "arm64" => "aarch64".to_owned(),
+            "amd64" => "x86_64".to_owned(),
+            other => other.to_owned(),
+        })
+    }
+
+    /// Runs the install script there: for `what` (`--node` or `--helper`),
+    /// with `binary` or the release `version`.
+    pub fn install(
+        &self,
+        script: &str,
+        what: &str,
+        binary: Option<&Path>,
+        version: &str,
+    ) -> anyhow::Result<()> {
+        // Only this user may change what root will run.
+        let directory = self.run("mktemp -d", None)?.trim().to_owned();
+        anyhow::ensure!(
+            directory.starts_with('/') && !directory.contains(['\'', '\n']),
+            "Unexpected answer to mktemp: `{directory}`"
+        );
+        let installed = || {
+            self.run(&format!("cat > '{directory}/install.sh'"), Some(script))?;
+            let which = match binary {
+                Some(binary) => {
+                    self.upload(binary, &format!("cat > '{directory}/orchester'"))?;
+                    format!("--binary '{directory}/orchester'")
+                }
+                None => format!("--version '{version}'"),
+            };
+            let from = match std::env::var(RELEASES_VARIABLE) {
+                Ok(from) => {
+                    anyhow::ensure!(
+                        !from.contains('\''),
+                        "Invalid {RELEASES_VARIABLE}: `{from}`"
+                    );
+                    format!("{RELEASES_VARIABLE}='{from}' ")
+                }
+                Err(_) => String::new(),
+            };
+            // sudo may ask for a password.
+            let asks = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            let mut ssh = self.ssh(asks);
+            ssh.arg(format!("{from}sh '{directory}/install.sh' {what} {which}"));
+            let status = ssh.status().context("Failed to run ssh")?;
+            anyhow::ensure!(
+                status.success(),
+                "Could not install orchester on {}",
+                self.target
+            );
+            Ok(())
+        };
+        let result = installed();
+        let _ = self.run(&format!("rm -rf '{directory}'"), None);
+        result
+    }
+
+    /// Runs `command` with `file` as its input and returns its output.
+    fn upload(&self, file: &Path, command: &str) -> anyhow::Result<String> {
+        let input =
+            std::fs::File::open(file).with_context(|| format!("Cannot read {}", file.display()))?;
+        let output = self
+            .command(command)
+            .stdin(Stdio::from(input))
+            .stdout(Stdio::piped())
+            .output()
+            .context("Failed to run ssh")?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "`{command}` on {} failed with {}",
+                self.target,
+                output.status
+            );
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     /// Asks the remote node for its id.
@@ -172,29 +275,6 @@ impl Remote {
         self.run(&format!("{} nodes --local", self.bin), None)
     }
 
-    /// Hands an encoded signed operation to the remote node and returns its
-    /// hash.
-    pub fn submit_operation(&self, encoded: &str) -> anyhow::Result<OpHash> {
-        let command = format!("{} op submit --local --op-file -", self.bin);
-        self.run(&command, Some(encoded))?.trim().parse()
-    }
-
-    /// Asks the remote node what became of an operation.
-    pub fn operation_status(&self, hash: OpHash) -> anyhow::Result<OperationStatus> {
-        let command = format!("{} op status --local {hash}", self.bin);
-        op::parse_status(&self.run(&command, None)?)
-    }
-
-    /// Asks the remote node for an object's `seq` and whether it is live.
-    pub fn object_version(&self, object: &ObjectKey) -> anyhow::Result<(u64, bool)> {
-        let command = format!(
-            "{} op version --local {}",
-            self.bin,
-            op::format_object(object)
-        );
-        op::parse_version(&self.run(&command, None)?)
-    }
-
     /// Asks the remote node what a root rotation needs.
     pub fn root_state(&self) -> anyhow::Result<op::RootState> {
         op::RootState::parse(&self.run(&format!("{} op root --local", self.bin), None)?)
@@ -222,66 +302,11 @@ impl Remote {
         self.run(&format!("{} keys list --local", self.bin), None)
     }
 
-    /// Asks the remote node for the deployments, as text.
-    pub fn deployments(&self) -> anyhow::Result<String> {
-        self.run(&format!("{} deployments --local", self.bin), None)
-    }
-
-    /// Asks the remote node where the replicas in `space` run, as text;
-    /// with the full node ids if `ids`.
-    pub fn ps(
-        &self,
-        space: Option<&types::SpacePath>,
-        ids: bool,
-        wide: bool,
-    ) -> anyhow::Result<String> {
-        let space = space.map_or_else(String::new, |space| format!(" {space}"));
-        let ids = if ids { " --ids" } else { "" };
-        let wide = if wide { " --wide" } else { "" };
-        self.run(&format!("{} ps --local{ids}{wide}{space}", self.bin), None)
-    }
-
-    /// Asks the remote node for the last lines of a replica it runs, as
-    /// text.
-    pub fn logs(
-        &self,
-        container: &types::ContainerPath,
-        replica: u32,
-        lines: u32,
-    ) -> anyhow::Result<String> {
-        let command = format!(
-            "{} logs --local {container} --replica {replica} --lines {lines}",
-            self.bin
-        );
-        self.run(&command, None)
-    }
-
-    /// Asks the remote node for the newest generation of the secrets key.
-    pub fn secrets_key(&self) -> anyhow::Result<crate::secrets::KeyState> {
-        let command = format!("{} op secrets-key --local", self.bin);
-        crate::secrets::KeyState::parse(&self.run(&command, None)?)
-    }
-
     /// Streams `file` into the remote node's blob store and returns the
     /// hash it stored it under (D12.2).
-    pub fn add_blob(&self, file: &std::path::Path) -> anyhow::Result<[u8; 32]> {
-        let input =
-            std::fs::File::open(file).with_context(|| format!("Cannot read {}", file.display()))?;
-        let command = format!("{} blob add --local --file -", self.bin);
-        let output = Command::new(&self.ssh)
-            .args(["--", &self.target, &command])
-            .stdin(Stdio::from(input))
-            .stdout(Stdio::piped())
-            .output()
-            .context("Failed to run ssh")?;
-        if !output.status.success() {
-            anyhow::bail!(
-                "`{command}` on {} failed with {}",
-                self.target,
-                output.status
-            );
-        }
-        let hash: OpHash = String::from_utf8_lossy(&output.stdout).trim().parse()?;
+    pub fn add_blob(&self, file: &Path) -> anyhow::Result<[u8; 32]> {
+        let stored = self.upload(file, &format!("{} blob add --local --file -", self.bin))?;
+        let hash: OpHash = stored.trim().parse()?;
         Ok(hash.0)
     }
 
@@ -369,11 +394,39 @@ impl Remote {
         configured.unwrap_or_else(|| host_of(&self.target).to_owned())
     }
 
+    /// The ssh that runs `command` in the remote shell.
+    fn command(&self, command: &str) -> Command {
+        let mut ssh = self.ssh(false);
+        ssh.arg(command);
+        ssh
+    }
+
+    /// The ssh to the machine, without a command yet.
+    fn ssh(&self, terminal: bool) -> Command {
+        let mut ssh = Command::new(&self.ssh);
+        if terminal {
+            ssh.arg("-t");
+        }
+        // Another program than OpenSSH may not know its options.
+        if self.ssh == "ssh"
+            && let Some(sockets) = shared_connections()
+        {
+            ssh.args(["-o", "ControlMaster=auto", "-o", "ControlPersist=60"])
+                // A connection to a machine that is gone must not be used
+                // for long.
+                .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"])
+                .arg("-o")
+                .arg(format!("ControlPath={}/%C", sockets.display()));
+        }
+        ssh.args(["--", &self.target]);
+        ssh
+    }
+
     /// Runs a command in the remote shell and returns its stdout. The
     /// remote's stderr goes to our own.
     fn run(&self, command: &str, stdin: Option<&str>) -> anyhow::Result<String> {
-        let mut child = Command::new(&self.ssh)
-            .args(["--", &self.target, command])
+        let mut child = self
+            .command(command)
             .stdin(if stdin.is_some() {
                 Stdio::piped()
             } else {
@@ -400,6 +453,30 @@ impl Remote {
 
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
+}
+
+/// The directory with the sockets through which one SSH connection carries
+/// many commands: a command asks a node several times, and each connection
+/// of its own would take a while. `None` where that does not work.
+fn shared_connections() -> Option<PathBuf> {
+    // What ssh adds to the directory: a hash, and a suffix while it connects.
+    const NAME: usize = 1 + 40 + 1 + 16;
+    // The longest path of a socket, on macOS.
+    const LONGEST: usize = 103;
+
+    let directory = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(runtime) => PathBuf::from(runtime).join("orchester-ssh"),
+        None => dirs::home_dir()?.join(".orchester/ssh"),
+    };
+    let text = directory.to_str()?;
+    // ssh would expand these.
+    if text.len() + NAME > LONGEST || text.contains(['%', '$', '"', ' ']) {
+        return None;
+    }
+    std::fs::create_dir_all(&directory).ok()?;
+    // Whoever can open a socket can run commands on the machine.
+    std::fs::set_permissions(&directory, Permissions::from_mode(0o700)).ok()?;
+    Some(directory)
 }
 
 fn host_of(target: &str) -> &str {
