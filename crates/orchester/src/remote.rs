@@ -2,7 +2,10 @@ use anyhow::Context;
 use clap::Args;
 use ssh_key::PublicKey;
 use std::ffi::OsString;
+use std::fs::Permissions;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use daemon::node_info::NodeInfo;
@@ -121,9 +124,9 @@ impl Remote {
     /// The command that opens a session with a container there and carries
     /// it on its input and output.
     pub fn session_command(&self) -> tokio::process::Command {
-        let mut command = tokio::process::Command::new(&self.ssh);
+        let command = self.command(&format!("{} session", self.bin));
+        let mut command = tokio::process::Command::from(command);
         command
-            .args(["--", &self.target, &format!("{} session", self.bin)])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true);
@@ -215,8 +218,8 @@ impl Remote {
         let input =
             std::fs::File::open(file).with_context(|| format!("Cannot read {}", file.display()))?;
         let command = format!("{} blob add --local --file -", self.bin);
-        let output = Command::new(&self.ssh)
-            .args(["--", &self.target, &command])
+        let output = self
+            .command(&command)
             .stdin(Stdio::from(input))
             .stdout(Stdio::piped())
             .output()
@@ -316,11 +319,29 @@ impl Remote {
         configured.unwrap_or_else(|| host_of(&self.target).to_owned())
     }
 
+    /// The ssh that runs `command` in the remote shell.
+    fn command(&self, command: &str) -> Command {
+        let mut ssh = Command::new(&self.ssh);
+        // Another program than OpenSSH may not know its options.
+        if self.ssh == "ssh"
+            && let Some(sockets) = shared_connections()
+        {
+            ssh.args(["-o", "ControlMaster=auto", "-o", "ControlPersist=60"])
+                // A connection to a machine that is gone must not be used
+                // for long.
+                .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"])
+                .arg("-o")
+                .arg(format!("ControlPath={}/%C", sockets.display()));
+        }
+        ssh.args(["--", &self.target, command]);
+        ssh
+    }
+
     /// Runs a command in the remote shell and returns its stdout. The
     /// remote's stderr goes to our own.
     fn run(&self, command: &str, stdin: Option<&str>) -> anyhow::Result<String> {
-        let mut child = Command::new(&self.ssh)
-            .args(["--", &self.target, command])
+        let mut child = self
+            .command(command)
             .stdin(if stdin.is_some() {
                 Stdio::piped()
             } else {
@@ -347,6 +368,30 @@ impl Remote {
 
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
+}
+
+/// The directory with the sockets through which one SSH connection carries
+/// many commands: a command asks a node several times, and each connection
+/// of its own would take a while. `None` where that does not work.
+fn shared_connections() -> Option<PathBuf> {
+    // What ssh adds to the directory: a hash, and a suffix while it connects.
+    const NAME: usize = 1 + 40 + 1 + 16;
+    // The longest path of a socket, on macOS.
+    const LONGEST: usize = 103;
+
+    let directory = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(runtime) => PathBuf::from(runtime).join("orchester-ssh"),
+        None => dirs::home_dir()?.join(".orchester/ssh"),
+    };
+    let text = directory.to_str()?;
+    // ssh would expand these.
+    if text.len() + NAME > LONGEST || text.contains(['%', '$', '"', ' ']) {
+        return None;
+    }
+    std::fs::create_dir_all(&directory).ok()?;
+    // Whoever can open a socket can run commands on the machine.
+    std::fs::set_permissions(&directory, Permissions::from_mode(0o700)).ok()?;
+    Some(directory)
 }
 
 fn host_of(target: &str) -> &str {

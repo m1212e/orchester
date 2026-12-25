@@ -45,8 +45,6 @@ pub struct LogsArgs {
 }
 
 pub async fn handle(args: &LogsArgs, config: &AppConfig) -> anyhow::Result<()> {
-    let replicas = replicas(args, config).await?;
-    let several = replicas.len() > 1;
     let (print, mut printed) = mpsc::channel::<Vec<u8>>(64);
     let printer = tokio::task::spawn_blocking(move || {
         let mut stdout = std::io::stdout();
@@ -63,30 +61,53 @@ pub async fn handle(args: &LogsArgs, config: &AppConfig) -> anyhow::Result<()> {
     });
 
     if args.follow {
-        let mut following = tokio::task::JoinSet::new();
-        for entry in replicas {
-            let (args, config) = (args.clone(), config.clone());
-            let lines = Lines::new(several.then(|| prefix(&entry)), print.clone());
-            following.spawn(async move { follow(&args, &config, entry, lines).await });
-        }
-        drop(print);
-        while let Some(ended) = following.join_next().await {
-            ended??;
-        }
+        follow_all(args, config, print).await?;
     } else {
-        for entry in &replicas {
-            let mut lines = Lines::new(several.then(|| prefix(entry)), print.clone());
-            let shown = show(args, config, entry, args.lines, &mut lines).await;
-            lines.end().await;
-            match shown {
-                // The others may still have something to say.
-                Err(e) if several => eprintln!("{}: {e:#}", prefix(entry).trim_end()),
-                shown => shown?,
-            }
-        }
-        drop(print);
+        show_all(args, config, print).await?;
     }
     printer.await?;
+    Ok(())
+}
+
+/// Passes on the last lines of the replicas, one after the other.
+async fn show_all(
+    args: &LogsArgs,
+    config: &AppConfig,
+    print: mpsc::Sender<Vec<u8>>,
+) -> anyhow::Result<()> {
+    let replicas = replicas(args, config).await?;
+    let several = replicas.len() > 1;
+    for entry in &replicas {
+        let mut lines = Lines::new(several.then(|| prefix(entry)), print.clone());
+        let shown = show(args, config, entry, args.lines, &mut lines).await;
+        lines.end().await;
+        match shown {
+            // The others may still have something to say.
+            Err(e) if several => eprintln!("{}: {e:#}", prefix(entry).trim_end()),
+            shown => shown?,
+        }
+    }
+    Ok(())
+}
+
+/// Passes on what the replicas write, until they are gone for good.
+pub(crate) async fn follow_all(
+    args: &LogsArgs,
+    config: &AppConfig,
+    print: mpsc::Sender<Vec<u8>>,
+) -> anyhow::Result<()> {
+    let replicas = replicas(args, config).await?;
+    let several = replicas.len() > 1;
+    let mut following = tokio::task::JoinSet::new();
+    for entry in replicas {
+        let (args, config) = (args.clone(), config.clone());
+        let lines = Lines::new(several.then(|| prefix(&entry)), print.clone());
+        following.spawn(async move { follow(&args, &config, entry, lines).await });
+    }
+    drop(print);
+    while let Some(ended) = following.join_next().await {
+        ended??;
+    }
     Ok(())
 }
 

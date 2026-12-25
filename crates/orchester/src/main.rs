@@ -66,6 +66,7 @@ use crate::redeploy::RedeployArgs;
 use crate::registry::RegistryCommand;
 use crate::root_key_cmd::RootKeyCommand;
 use crate::secrets::SecretsCommand;
+use crate::status::StatusArgs;
 use crate::token::TokenCommand;
 use crate::undeploy::UndeployArgs;
 use crate::validate::ValidateArgs;
@@ -268,8 +269,11 @@ enum Commands {
         #[command(flatten)]
         redeploy_args: RedeployArgs,
     },
-    /// open the terminal UI showing the cluster.
-    Status,
+    /// watch the cluster in the terminal: its nodes, containers and logs.
+    Status {
+        #[command(flatten)]
+        status_args: StatusArgs,
+    },
     /// show the logs of a container, and follow them with -f.
     Logs {
         #[command(flatten)]
@@ -425,7 +429,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Validate { validate_args } => validate::handle(validate_args)?,
         Commands::Undeploy { undeploy_args } => undeploy::handle(undeploy_args, &config).await?,
         Commands::Redeploy { redeploy_args } => redeploy::handle(redeploy_args, &config).await?,
-        Commands::Status => status::handle().await?,
+        Commands::Status { status_args } => status::handle(status_args, &config).await?,
         Commands::Logs { logs_args } => logs::handle(logs_args, &config).await?,
         Commands::Exec { exec_args } => exec::handle(exec_args, &config).await?,
         Commands::Session => exec::carry(&config).await?,

@@ -75,3 +75,31 @@ fn deploy_ends_once_everything_works_or_says_what_does_not() {
         .expect_success();
     assert!(shown.contains("my-app/web  2/2 ready"), "{shown}");
 }
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn status_shows_the_live_cluster_and_the_logs_of_a_container() {
+    let cluster = Cluster::start("status", 2);
+    cluster.init();
+    cluster.join(2);
+    let compose = r#"let web = container(#{
+        image: "registry:5000/orchester-test:1",
+        command: ["busybox", "sh", "-c", "echo hello from the log; busybox sleep 1000"],
+        replicas: 2,
+        stop_seconds: 1,
+    });"#;
+    deploy(&cluster, compose, "").expect_success();
+
+    // `script` gives it a terminal; what it draws ends up in a file.
+    let watch = "stty rows 40 cols 120; exec orchester status";
+    let run = format!("(sleep 6; printf q) | script -qec '{watch}' /tmp/drawn > /dev/null");
+    cluster
+        .exec("admin", &["sh", "-c", &run], None)
+        .expect_success();
+    let drawn = cluster
+        .exec("admin", &["cat", "/tmp/drawn"], None)
+        .expect_success();
+    for text in ["Nodes", "node1", "node2", "my-app", "Running", "hello"] {
+        assert!(drawn.contains(text), "{text} is missing:\n{drawn}");
+    }
+}
