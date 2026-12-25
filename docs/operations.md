@@ -59,8 +59,10 @@ secrets:
 orchester node remove <id> --rotate-secrets-key
 ```
 
-Known limit: a server that was broken into can also fill the disks of the others,
-until you remove it, as there is no limit yet on what a member reports.
+Until you remove it, such a server can also do harm to the others: it takes part in
+keeping replicated volumes, so it can change their data, and it can fill disks, as
+there is no limit yet on what a member reports. It cannot deploy, let servers in, or
+open a shell in containers of other servers.
 
 ## Upgrades
 
