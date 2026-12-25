@@ -35,8 +35,12 @@ cluster. Keep a copy offline: without it you cannot change the cluster any more.
 Give others, and your CI, keys of their own that can do less:
 
 ```bash
-orchester keys add ci --pubkey ci.pub --allow deploy --space shop
+orchester keys add ci --pubkey ci.pub --allow deploy,host-access --space shop
 ```
+
+`host-access` is for deployments that use ports or directories of the servers, or a
+proxy. Whoever has it can listen on any free port of every server; without it a key
+deploys only what other containers reach.
 
 That writes `ci.biscuit`, a token for this key. With both, a pipeline deploys:
 
@@ -67,8 +71,10 @@ orchester cluster upgrade --rollback
 ```
 
 Servers are upgraded one after the other, and containers go on meanwhile. A server
-on which the new version does not start goes back to the old one. Upgrade the
-command on your machine first, by installing it again.
+on which the new version does not start goes back to the old one. Where the
+containers' network cannot use WireGuard, connections between servers are
+interrupted for a few seconds while one restarts its daemon. Upgrade the command on
+your machine first, by installing it again.
 
 ## Backups
 
