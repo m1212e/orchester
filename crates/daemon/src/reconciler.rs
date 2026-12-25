@@ -237,6 +237,7 @@ fn run_spec(desired: &DesiredReplica) -> RunSpec {
             })
             .collect(),
         files: desired.spec.files.clone(),
+        config: None,
         resolv_conf: None,
         labels: labels(desired),
     }
@@ -638,7 +639,16 @@ async fn bring_up(
                     .acquire()
                     .await
                     .expect("the semaphore is never closed");
-                tokio::time::timeout(PULL_WITHIN, node.runtime.pull_image(&desired.spec.image))
+                let image = &desired.spec.image;
+                let pull = match &texts.credentials {
+                    Some(credentials) => node.runtime.pull_private_image(
+                        image,
+                        &desired.container.space,
+                        credentials,
+                    ),
+                    None => node.runtime.pull_image(image),
+                };
+                tokio::time::timeout(PULL_WITHIN, pull)
                     .await
                     .map_err(|_| {
                         RuntimeError::Other(format!(
@@ -647,6 +657,7 @@ async fn bring_up(
                             PULL_WITHIN.as_secs() / 60
                         ))
                     })?
+                    .map_err(|e| with_hint(e, image, texts.credentials.is_some()))
             };
             tokio::select! {
                 pulled = pull => pulled?,
@@ -667,6 +678,9 @@ async fn bring_up(
         // The values of secrets go only into what the runtime gets.
         spec.env = plain(&texts.env);
         spec.files = plain(&texts.files);
+        crate::ingress::attach(&node, &desired.container, &desired.spec, &mut spec)
+            .await
+            .map_err(|e| StartError::Failed(format!("{e:#}")))?;
         if let Some(network) = &network {
             network.connect(&key).await?;
             spec.network = true;
@@ -702,9 +716,28 @@ async fn bring_up(
     }
 }
 
-/// A container's environment and files with their secret placeholders
-/// resolved.
+/// Says how to log in, if a pull failed because nobody did.
+fn with_hint(error: RuntimeError, image: &str, logged_in: bool) -> RuntimeError {
+    let text = error.to_string();
+    let refused = ["401", "403", "authorization failed", "access denied"]
+        .iter()
+        .any(|sign| text.contains(sign));
+    if !refused {
+        return error;
+    }
+    let registry = types::registry_of(image);
+    RuntimeError::Other(match logged_in {
+        true => format!(
+            "{text}. Does the account of `orchester registry login {registry}` have access?"
+        ),
+        false => format!("{text}. If it is private: `orchester registry login {registry}`"),
+    })
+}
+
+/// What a container needs from the secrets: its environment and files with
+/// their placeholders resolved, and what its image is pulled with.
 struct Texts {
+    credentials: Option<types::RegistryCredentials>,
     env: BTreeMap<String, zeroize::Zeroizing<String>>,
     files: BTreeMap<String, zeroize::Zeroizing<String>>,
 }
@@ -1440,15 +1473,25 @@ impl Reconciler {
         let secrets = &self.node.secrets;
         // A secret the snapshot holds that this node cannot decrypt (yet).
         let undecryptable = std::cell::Cell::new(false);
-        let resolve = |texts| {
-            crate::placeholders::resolve(texts, &desired.container.space, |path| {
-                let value = secrets.decrypt(snapshot.secrets.get(path)?).ok();
-                undecryptable.set(undecryptable.get() || value.is_none());
-                value
-            })
+        let decrypt = |path: &types::SecretPath| {
+            let value = secrets.decrypt(snapshot.secrets.get(path)?).ok();
+            undecryptable.set(undecryptable.get() || value.is_none());
+            value
         };
-        let resolved = resolve(&desired.spec.env)
-            .and_then(|env| resolve(&desired.spec.files).map(|files| Texts { env, files }));
+        let resolve =
+            |texts| crate::placeholders::resolve(texts, &desired.container.space, decrypt);
+        let resolved = resolve(&desired.spec.env).and_then(|env| {
+            let files = resolve(&desired.spec.files)?;
+            Ok(Texts {
+                credentials: crate::placeholders::credentials_for(
+                    &desired.spec.image,
+                    &desired.container.space,
+                    decrypt,
+                ),
+                env,
+                files,
+            })
+        });
         resolved.map_err(|e| match e {
             crate::placeholders::PlaceholderError::Unknown { name } if undecryptable.get() => {
                 format!("this node cannot decrypt secret {name} yet")

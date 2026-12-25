@@ -10,7 +10,8 @@ use containerd_client::{
         Container, CreateContainerRequest, CreateTaskRequest, DeleteContainerRequest,
         DeleteProcessRequest, DeleteTaskRequest, ExecProcessRequest, GetContainerRequest,
         GetImageRequest, GetRequest, KillRequest, ListContainersRequest, ListNamespacesRequest,
-        ReadContentRequest, StartRequest, TransferOptions, TransferRequest, WaitRequest,
+        ReadContentRequest, StartRequest, StreamInit, TransferOptions, TransferRequest,
+        WaitRequest,
         container::Runtime,
         containers_client::ContainersClient,
         content_client::ContentClient,
@@ -20,6 +21,7 @@ use containerd_client::{
             MountsRequest, PrepareSnapshotRequest, RemoveSnapshotRequest,
             snapshots_client::SnapshotsClient,
         },
+        streaming_client::StreamingClient,
         tasks_client::TasksClient,
         transfer_client::TransferClient,
     },
@@ -27,20 +29,24 @@ use containerd_client::{
     tonic::{Code, Request, Status, transport::Channel},
     types::{
         Mount, Platform,
-        transfer::{ImageStore, OciRegistry, RegistryResolver, UnpackConfiguration},
+        transfer::{
+            AuthRequest, AuthResponse, AuthType, ImageStore, OciRegistry, RegistryResolver,
+            UnpackConfiguration,
+        },
         v1::Status as TaskStatus,
     },
     with_namespace,
 };
 use oci_spec::image::{ImageConfiguration, ImageIndex, ImageManifest};
 use oci_spec::runtime::Spec;
+use prost::Message;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use types::ContainerStatus;
+use types::{ContainerStatus, RegistryCredentials};
 
 /// containerd's socket.
 pub const SOCKET: &str = "/run/containerd/containerd.sock";
@@ -166,6 +172,26 @@ pub fn log_path(id: &HelperContainerId) -> PathBuf {
         .join(format!("{}.log", id.containerd_id()))
 }
 
+/// What `host` gets when it asks who pulls: the credentials if they are for
+/// it, else nothing. A mirror does not learn them.
+fn login(host: &str, credentials: &RegistryCredentials) -> AuthResponse {
+    if types::canonical(host) != credentials.registry {
+        return AuthResponse::default();
+    }
+    AuthResponse {
+        auth_type: AuthType::Credentials.into(),
+        username: credentials.username.clone(),
+        secret: credentials.password.clone(),
+        expire_at: None,
+    }
+}
+
+fn random_id() -> anyhow::Result<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/uuid")
+        .context("Could not make an id for the stream")?;
+    Ok(format!("orchester-{}", id.trim()))
+}
+
 fn platform() -> Platform {
     Platform {
         os: "linux".into(),
@@ -198,12 +224,80 @@ impl Containerd {
 
     /// Pulls and unpacks an image into `namespace`.
     pub async fn pull(&self, namespace: &str, image: &str) -> anyhow::Result<()> {
+        self.pull_with(namespace, image, String::new()).await
+    }
+
+    /// Pulls and unpacks an image into `namespace`, and logs in with
+    /// `credentials` if its registry asks to.
+    pub async fn pull_private(
+        &self,
+        namespace: &str,
+        image: &str,
+        credentials: &RegistryCredentials,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            types::registry_of(image) == credentials.registry,
+            "the credentials for {} are not for {image}",
+            credentials.registry
+        );
+        let stream = random_id()?;
+        let answering = self
+            .answer_logins(namespace, &stream, credentials.clone())
+            .await?;
+        let pulled = self.pull_with(namespace, image, stream).await;
+        answering.abort();
+        pulled
+    }
+
+    /// Opens the stream `id`, on which containerd asks for credentials
+    /// while it pulls, and answers there until the task is aborted.
+    async fn answer_logins(
+        &self,
+        namespace: &str,
+        id: &str,
+        credentials: RegistryCredentials,
+    ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+        let (answers, outgoing) = tokio::sync::mpsc::channel(4);
+        answers
+            .send(to_any(&StreamInit { id: id.to_owned() }))
+            .await?;
+        let outgoing = tokio_stream::wrappers::ReceiverStream::new(outgoing);
+        let mut questions = StreamingClient::new(self.channel.clone())
+            .stream(with_namespace!(outgoing, namespace))
+            .await
+            .map_err(|e| anyhow::anyhow!("containerd takes no credentials: {}", e.message()))?
+            .into_inner();
+        // The first message says that the stream is there.
+        questions
+            .message()
+            .await?
+            .context("containerd closed the stream for credentials")?;
+        Ok(tokio::spawn(async move {
+            while let Ok(Some(question)) = questions.message().await {
+                let answer = match AuthRequest::decode(question.value.as_slice()) {
+                    Ok(question) => login(&question.host, &credentials),
+                    Err(_) => AuthResponse::default(),
+                };
+                if answers.send(to_any(&answer)).await.is_err() {
+                    return;
+                }
+            }
+        }))
+    }
+
+    async fn pull_with(
+        &self,
+        namespace: &str,
+        image: &str,
+        auth_stream: String,
+    ) -> anyhow::Result<()> {
         validate_image(image)?;
         let image = normalize_image(image);
         let source = OciRegistry {
             reference: image.clone(),
             resolver: Some(RegistryResolver {
                 host_dir: HOSTS_DIR.into(),
+                auth_stream,
                 ..Default::default()
             }),
         };
@@ -946,6 +1040,20 @@ mod tests {
             normalize_image("localhost/x@sha256:00"),
             "localhost/x@sha256:00"
         );
+    }
+
+    #[test]
+    fn credentials_go_only_to_the_registry_they_are_for() {
+        let credentials = |registry: &str| RegistryCredentials {
+            registry: registry.into(),
+            username: "me".into(),
+            password: "hush".into(),
+        };
+        let gets = |host: &str, registry: &str| login(host, &credentials(registry)).secret;
+
+        assert_eq!(gets("ghcr.io", "ghcr.io"), "hush");
+        assert_eq!(gets("registry-1.docker.io", "docker.io"), "hush");
+        assert_eq!(gets("mirror.example", "ghcr.io"), "");
     }
 
     #[test]

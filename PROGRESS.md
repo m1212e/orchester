@@ -872,3 +872,18 @@ delete earlier entries. Format:
 - `node journal` and `node reset`. The reset is announced first and carried out by the node once it sees its removal.
 - `IrohClient` tries a node's addresses one by one when another node answers at one of them: two nodes behind different routers can have the same private address. The daemons' own connections still have this weakness.
 - D19.11 is left of phase D19. It is supervised and needs keys that only Felix can make.
+
+## 2026-12-25 — Private registries
+- `orchester registry login|list|logout`; `types::registry`, `placeholders::credentials_for`, and `PullPrivateImage` in the helper, which answers containerd's question for credentials on a stream.
+- `ps` says how to log in when a pull was refused.
+- Needs the new helper: `sudo orchester helper install` once per node.
+- Ruling: Q98.
+- Verified locally: unit tests, clippy, e2e `registry.rs`, `secrets.rs`, `runtime.rs`.
+- Next: HTTP ingress (D15).
+
+## 2026-12-25 — HTTP ingress (D15)
+- `daemon::ingress` writes routes for Caddy and Traefik; `WriteConfig` and `VolumeSource::Config` in the helper.
+- New in `proxy(…)`: `domain` and `path`.
+- Ruling: Q99.
+- Verified locally: unit tests, clippy, e2e `ingress.rs` with Caddy 2.6 over HTTPS (asked during a deployment of the served containers: no request failed). For Traefik only that version 3 loads a configuration of the generated form; no end-to-end test.
+- Next: replicated volumes (D18).

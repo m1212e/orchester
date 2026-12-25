@@ -447,3 +447,19 @@ Format:
 - Also: `restart: Restart::OnFailure` or `Never` for jobs. A job that was interrupted runs again, one that ended does not, except on another node after its own is lost. `share_node: true` lets replicas share a node when no other has room; without it the rule stays that they never do. Changing `replicas`, `pin`, `proxy`, `health_check` and the like restarts nothing.
 - Decided provisionally: (a).
 - Answer: (Felix)
+
+## Q98 — D7 — Images from private registries
+- Context: Nodes could pull only images that everyone can.
+- Options: (a) `orchester registry login <registry> [--space <space>]` stores the credentials as a secret of the space (or the cluster), encrypted like the others, under a reserved name that no container can read. A node uses those of the nearest space of the container, and hands them to containerd for this registry's host only, so a mirror does not learn them; (b) credentials in the `config.toml` of every node. I'd pick (a).
+- Open: Registries whose passwords expire after hours (AWS ECR) need a `registry login` from a scheduled job.
+- Decided provisionally: (a).
+- Answer: (Felix)
+
+## Q99 — D15 — How a proxy learns what it serves
+- Context: §11 wants Caddy configured over its admin API and Traefik over its HTTP provider. Caddy's admin API asks for no password, so opening it beyond the container would let every container that reaches the proxy take it over.
+- Options: (a) The node writes the configuration into a directory that the proxy sees at `/etc/orchester`, read-only, and runs `caddy reload` in the container; Traefik watches the directory. Without a Caddyfile (or, for Traefik, a `command`) of the user, the proxy starts with that configuration; a Caddyfile of the user can `import /etc/orchester/Caddyfile`; (b) as §11 says. I'd pick (a).
+- Routes: A container with `proxy` is served by the nearest proxy in its space or above, under `subdomain` of the proxy's `BASE_DOMAIN` or a whole `domain`, optionally only below a `path`. The proxy gets the addresses of the replicas that are ready. A deployment that wants a name another container has is refused.
+- Settings in the proxy's `env`: `BASE_DOMAIN`, `HTTPS` (`auto` for Let's Encrypt, `internal`, `off`), `ACME_EMAIL`. Certificates live in `/data`, which should be a volume.
+- Limits: Several replicas of a proxy do not share certificates, so use one with `expose: true`, which every node leads to. A request that reaches the proxy through another node shows that node's address as the client. Traefik has no `Random` and needs 3.4 for `LeastConnections`.
+- Decided provisionally: (a).
+- Answer: (Felix)

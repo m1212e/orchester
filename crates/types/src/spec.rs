@@ -196,6 +196,27 @@ impl ContainerSpec {
         ))
     }
 
+    /// Checks what a proxy's environment tells orchester.
+    fn validate_backend(&self) -> Result<(), String> {
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b"@.-_+".contains(&b);
+        for (name, value) in &self.env {
+            let expected = match name.as_str() {
+                "BASE_DOMAIN" if !is_domain_pattern(value) || value.contains('*') => {
+                    "a domain such as `example.com`"
+                }
+                "HTTPS" if !["auto", "internal", "off"].contains(&value.as_str()) => {
+                    "`auto`, `internal` or `off`"
+                }
+                "ACME_EMAIL" if !value.contains('@') || !value.bytes().all(plain) => {
+                    "an email address"
+                }
+                _ => continue,
+            };
+            return Err(format!("{name} of a proxy is {expected}, not `{value}`"));
+        }
+        Ok(())
+    }
+
     /// Checks what the types cannot: the number of replicas, the volumes,
     /// the files and the egress domains.
     pub fn validate(&self) -> Result<(), String> {
@@ -244,6 +265,12 @@ impl ContainerSpec {
         }
         if self.parallel_updates == 0 {
             return Err("parallel_updates is at least 1".to_owned());
+        }
+        if self.backend.is_some() {
+            self.validate_backend()?;
+        }
+        if let Some(proxy) = &self.proxy {
+            proxy.validate().map_err(|e| format!("proxy: {e}"))?;
         }
         self.health()?;
         self.egress.validate()
@@ -565,12 +592,55 @@ pub enum Pin {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProxyConfig {
-    pub subdomain: String,
+    /// The label (or labels) in front of the proxy's `BASE_DOMAIN`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subdomain: Option<String>,
+    /// The whole name instead, e.g. `shop.example.com`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// Only requests for this path and what is below it, e.g. `/api`; the
+    /// container sees the path as it was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     pub port: u16,
     #[serde(default, skip_serializing_if = "is_default")]
     pub strategy: LoadBalance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_check: Option<HealthCheck>,
+}
+
+impl ProxyConfig {
+    /// Checks what ends up in the proxy's configuration.
+    fn validate(&self) -> Result<(), String> {
+        let name = match (&self.subdomain, &self.domain) {
+            (Some(_), Some(_)) => return Err("write either `subdomain` or `domain`".to_owned()),
+            (None, None) => return Err("write a `subdomain` or a `domain`".to_owned()),
+            (Some(subdomain), None) => format!("{subdomain}.example.com"),
+            (None, Some(domain)) => domain.clone(),
+        };
+        if !is_domain_pattern(&name) || name.contains('*') {
+            return Err(format!(
+                "`{}` is not a domain",
+                self.subdomain
+                    .as_ref()
+                    .or(self.domain.as_ref())
+                    .unwrap_or(&name)
+            ));
+        }
+        if self.port == 0 {
+            return Err("a port is a number from 1 to 65535".to_owned());
+        }
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b"/-_.~".contains(&b);
+        if !path.starts_with('/') || path.ends_with('/') || !path.bytes().all(plain) {
+            return Err(format!(
+                "`{path}`: write a path such as `/api`, without a `/` at the end"
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -752,7 +822,9 @@ mod tests {
             }),
             pin: Some(Pin::Node("node-4".to_owned())),
             proxy: Some(ProxyConfig {
-                subdomain: "db".to_owned(),
+                subdomain: Some("db".to_owned()),
+                domain: None,
+                path: Some("/sql".to_owned()),
                 port: 5432,
                 strategy: LoadBalance::Sticky,
                 health_check: Some(http_check("/health")),
@@ -861,6 +933,36 @@ mod tests {
                 path: "/health".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn a_proxied_container_needs_a_plain_name_and_path() {
+        let with = |subdomain: Option<&str>, domain: Option<&str>, path: Option<&str>| {
+            let mut spec = spec();
+            let proxy = spec.proxy.as_mut().unwrap();
+            proxy.subdomain = subdomain.map(str::to_owned);
+            proxy.domain = domain.map(str::to_owned);
+            proxy.path = path.map(str::to_owned);
+            spec.validate()
+        };
+
+        with(Some("api.v2"), None, None).unwrap();
+        with(None, Some("shop.example.com"), Some("/api/v1")).unwrap();
+        for (subdomain, domain, path) in [
+            (None, None, None),
+            (Some("api"), Some("shop.example.com"), None),
+            (Some("a b"), None, None),
+            (Some("*"), None, None),
+            (None, Some("x.com {\n}"), None),
+            (Some("api"), None, Some("api")),
+            (Some("api"), None, Some("/")),
+            (Some("api"), None, Some("/a`b")),
+        ] {
+            assert!(
+                with(subdomain, domain, path).is_err(),
+                "{subdomain:?} {domain:?} {path:?}"
+            );
+        }
     }
 
     #[test]

@@ -11,9 +11,20 @@ use zeroize::Zeroizing;
 /// secret and the place, never a value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PlaceholderError {
-    NotVisible { name: String, space: SpacePath },
-    Unknown { name: String },
-    Malformed { at: usize },
+    NotVisible {
+        name: String,
+        space: SpacePath,
+    },
+    Unknown {
+        name: String,
+    },
+    Malformed {
+        at: usize,
+    },
+    /// It holds credentials for a registry, which are for the node only.
+    Registry {
+        name: String,
+    },
 }
 
 impl std::fmt::Display for PlaceholderError {
@@ -23,6 +34,9 @@ impl std::fmt::Display for PlaceholderError {
                 write!(f, "secret {name} is not visible from {space}")
             }
             Self::Unknown { name } => write!(f, "unknown secret {name}"),
+            Self::Registry { name } => {
+                write!(f, "secret {name} is for pulling images, not for containers")
+            }
             Self::Malformed { at } => write!(f, "malformed secret placeholder at byte {at}"),
         }
     }
@@ -64,6 +78,11 @@ fn resolve_one(
             let end = inner.find('}').ok_or_else(malformed)?;
             let name = &inner[..end];
             let path: SecretPath = name.parse().map_err(|_| malformed())?;
+            if types::is_registry_secret(&path.name) {
+                return Err(PlaceholderError::Registry {
+                    name: name.to_owned(),
+                });
+            }
             out.push_str(&lookup_visible(&path, name, space, lookup)?);
             at = start + OPEN.len() + end + 1;
         } else {
@@ -73,6 +92,22 @@ fn resolve_one(
     }
     out.push_str(&text[at..]);
     Ok(out)
+}
+
+/// What to log in with to the registry `image` comes from, for a container
+/// in `space`: the credentials set for the nearest of its space, the
+/// ancestors and the cluster.
+pub(crate) fn credentials_for(
+    image: &str,
+    space: &SpacePath,
+    lookup: impl Fn(&SecretPath) -> Option<Zeroizing<String>>,
+) -> Option<types::RegistryCredentials> {
+    let registry = types::registry_of(image);
+    let name = types::registry_secret_name(registry).ok()?;
+    let path = name.parse().ok()?;
+    let text = lookup_visible(&path, &name, space, &lookup).ok()?;
+    let credentials: types::RegistryCredentials = serde_json::from_str(&text).ok()?;
+    (credentials.registry == registry).then_some(credentials)
 }
 
 /// The value of the secret `path` (typed as `name`) as a container in
@@ -285,6 +320,34 @@ mod tests {
             resolved("$${secret:nothing", "my-app", &known),
             Ok("${secret:nothing".into())
         );
+    }
+
+    #[test]
+    fn credentials_of_registries_come_from_the_nearest_space_and_only_for_pulls() {
+        let secret = |username: &str| {
+            format!(r#"{{"registry":"ghcr.io","username":"{username}","password":"p"}}"#)
+        };
+        let (cluster, app) = (secret("cluster"), secret("app"));
+        let known = [
+            ("__registry_ghcr_io", cluster.as_str()),
+            ("my-app/__registry_ghcr_io", app.as_str()),
+        ];
+        let user = |image: &str, space: &str| {
+            let lookup = |path: &SecretPath| {
+                let path = path.to_string();
+                let (_, value) = known.iter().find(|(name, _)| *name == path)?;
+                Some(Zeroizing::new((*value).to_owned()))
+            };
+            credentials_for(image, &space.parse().unwrap(), lookup).map(|c| c.username)
+        };
+
+        assert_eq!(user("ghcr.io/me/app", "my-app/api").as_deref(), Some("app"));
+        assert_eq!(user("ghcr.io/me/app", "other").as_deref(), Some("cluster"));
+        assert_eq!(user("quay.io/me/app", "my-app"), None);
+        assert!(matches!(
+            resolved("${secret:__registry_ghcr_io}", "my-app", &known),
+            Err(PlaceholderError::Registry { .. })
+        ));
     }
 
     #[test]

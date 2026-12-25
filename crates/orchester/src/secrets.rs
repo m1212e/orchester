@@ -53,11 +53,20 @@ pub struct SecretsArgs {
 pub async fn handle(command: &SecretsCommand, config: &AppConfig) -> anyhow::Result<()> {
     match command {
         SecretsCommand::Set { path, common } => {
-            let value = read_value(path)?;
-            set(path, &value, common, config).await
+            if types::is_registry_secret(&path.name) {
+                anyhow::bail!("Use `orchester registry login` for the credentials of a registry");
+            }
+            let value = read_value(&format!("Value of {path}"))?;
+            store(path, &value, common, config).await?;
+            println!("Set secret {path}");
+            Ok(())
         }
         SecretsCommand::List { scope, common } => list(scope.as_ref(), common, config).await,
-        SecretsCommand::Delete { path, common } => delete(path, common, config).await,
+        SecretsCommand::Delete { path, common } => {
+            forget(path, &format!("No secret named {path}"), common, config).await?;
+            println!("Deleted secret {path}");
+            Ok(())
+        }
     }
 }
 
@@ -92,12 +101,12 @@ impl KeyState {
     }
 }
 
-/// The value of a secret: without echo from a terminal, else stdin with
+/// The value of a secret, which `what` names: without echo from a terminal, else stdin with
 /// one trailing newline stripped.
-fn read_value(path: &SecretPath) -> anyhow::Result<Zeroizing<String>> {
+pub(crate) fn read_value(what: &str) -> anyhow::Result<Zeroizing<String>> {
     let value = if std::io::stdin().is_terminal() {
         Zeroizing::new(
-            inquire::Password::new(&format!("Value of {path}:"))
+            inquire::Password::new(&format!("{what}:"))
                 .without_confirmation()
                 .prompt()
                 .context("Could not read the value")?,
@@ -111,7 +120,7 @@ fn read_value(path: &SecretPath) -> anyhow::Result<Zeroizing<String>> {
     };
     if value.len() > state::MAX_SECRET_VALUE {
         anyhow::bail!(
-            "The value of {path} is larger than {} KiB",
+            "{what}: it is larger than {} KiB",
             state::MAX_SECRET_VALUE / 1024
         );
     }
@@ -255,7 +264,8 @@ async fn first_generation(
     })
 }
 
-async fn set(
+/// Encrypts `value` to the cluster and submits it as the secret `path`.
+pub(crate) async fn store(
     path: &SecretPath,
     value: &Zeroizing<String>,
     args: &SecretsArgs,
@@ -275,11 +285,16 @@ async fn set(
     )
     .await?;
     ops::expect_applied(path, status, "secret")?;
-    println!("Set secret {path}");
     Ok(())
 }
 
-async fn delete(path: &SecretPath, args: &SecretsArgs, config: &AppConfig) -> anyhow::Result<()> {
+/// Deletes the secret `path`, or fails with `missing` if there is none.
+pub(crate) async fn forget(
+    path: &SecretPath,
+    missing: &str,
+    args: &SecretsArgs,
+    config: &AppConfig,
+) -> anyhow::Result<()> {
     let (_, status) = ops::submit(
         &args.target,
         config,
@@ -287,7 +302,7 @@ async fn delete(path: &SecretPath, args: &SecretsArgs, config: &AppConfig) -> an
         ObjectKey::Secret(path.clone()),
         |seq, live| {
             if !live {
-                anyhow::bail!("No secret named {path}");
+                anyhow::bail!("{missing}");
             }
             Ok(Operation::DeleteSecret {
                 path: path.clone(),
@@ -297,7 +312,6 @@ async fn delete(path: &SecretPath, args: &SecretsArgs, config: &AppConfig) -> an
     )
     .await?;
     ops::expect_applied(path, status, "deletion")?;
-    println!("Deleted secret {path}");
     Ok(())
 }
 
@@ -434,8 +448,10 @@ pub(crate) fn parse_table(table: &str) -> anyhow::Result<Vec<(SecretPath, u32)>>
 
 /// `SECRET  GENERATION`, sorted by path.
 pub(crate) fn render(secrets: &[SecretEntry]) -> String {
+    // Those for registries have a list of their own.
     let mut rows: Vec<(String, u32)> = secrets
         .iter()
+        .filter(|secret| !types::is_registry_secret(&secret.path.name))
         .map(|secret| (secret.path.to_string(), secret.generation))
         .collect();
     rows.sort();
