@@ -44,6 +44,8 @@ pub(crate) trait NodeApi {
     async fn upgrade(&self) -> anyhow::Result<Option<types::UpgradeEntry>>;
     /// Each member's version report (D12.4).
     async fn upgrade_status(&self) -> anyhow::Result<Vec<types::VersionEntry>>;
+    /// How orchester-os updates itself (D19.8).
+    async fn os_updates(&self) -> anyhow::Result<types::OsUpdateStatus>;
     /// The applied cluster config (D14.3).
     async fn cluster_config(&self) -> anyhow::Result<Option<types::ClusterConfig>>;
     /// Wakes a member (D14.5).
@@ -125,6 +127,10 @@ impl NodeApi for ControlSocket {
 
     async fn upgrade_status(&self) -> anyhow::Result<Vec<types::VersionEntry>> {
         control::upgrade_status(&self.0).await
+    }
+
+    async fn os_updates(&self) -> anyhow::Result<types::OsUpdateStatus> {
+        control::os_updates(&self.0).await
     }
 
     async fn cluster_config(&self) -> anyhow::Result<Option<types::ClusterConfig>> {
@@ -282,6 +288,13 @@ impl NodeApi for IrohClient {
     async fn upgrade(&self) -> anyhow::Result<Option<types::UpgradeEntry>> {
         match self.request(&ControlRequest::Upgrade).await? {
             ControlResponse::Upgrade { upgrade } => Ok(upgrade),
+            response => unexpected(response),
+        }
+    }
+
+    async fn os_updates(&self) -> anyhow::Result<types::OsUpdateStatus> {
+        match self.request(&ControlRequest::OsUpdates).await? {
+            ControlResponse::OsUpdates { status } => Ok(status),
             response => unexpected(response),
         }
     }

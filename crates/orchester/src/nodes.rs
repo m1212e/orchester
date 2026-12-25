@@ -57,13 +57,18 @@ async fn table_of(node: &impl NodeApi) -> anyhow::Result<String> {
                 Ok(reports) if !reports.is_empty() => Some(reports),
                 _ => None,
             };
-            Ok(match (paths, power) {
-                (paths, Some(reports)) => {
-                    render_with_power(&nodes, paths.as_ref(), &reports, now_ms())
-                }
-                (Some(paths), None) => render_with_paths(&nodes, &paths),
-                (None, None) => render_status(&nodes),
-            })
+            // Likewise OS (D19.8).
+            let os = match node.os_updates().await {
+                Ok(status) if !status.nodes.is_empty() => Some(status),
+                _ => None,
+            };
+            Ok(render_known(
+                &nodes,
+                paths.as_ref(),
+                power.as_deref(),
+                os.as_ref(),
+                now_ms(),
+            ))
         }
         Err(status_error) => match node.nodes().await {
             Ok(nodes) => Ok(render(&nodes)),
@@ -124,6 +129,7 @@ fn render(nodes: &[NodeRegistryEntry]) -> String {
 }
 
 /// The nodes with names and liveness as a table, sorted by node id.
+#[cfg(test)]
 fn render_status(nodes: &[NodeStatusEntry]) -> String {
     render_rows(nodes)
 }
@@ -155,19 +161,43 @@ pub(crate) fn power_text(report: Option<&types::PowerReport>, now_ms: u64) -> St
     }
 }
 
-/// [`render_status`], or [`render_with_paths`], with a POWER column after
-/// STATUS (D14.5).
+/// The nodes with a column for each thing that is known: POWER after
+/// STATUS (D14.5), then NET (D6.7) and OS (D19.8) last.
+fn render_known(
+    nodes: &[NodeStatusEntry],
+    paths: Option<&types::NetPaths>,
+    reports: Option<&[types::PowerReport]>,
+    os: Option<&types::OsUpdateStatus>,
+    now_ms: u64,
+) -> String {
+    let power = reports.map(|reports| {
+        move |id: &[u8; 32]| power_text(reports.iter().find(|r| r.node_id == *id), now_ms)
+    });
+    let net = paths.map(net_of);
+    let os = os.map(|status| move |id: &[u8; 32]| crate::cluster::os_text(status, id));
+    let mut last: Vec<(&str, TextOf<'_>)> = Vec::new();
+    if let Some(net) = &net {
+        last.push(("NET", net));
+    }
+    if let Some(os) = &os {
+        last.push(("OS", os));
+    }
+    render_rows_full(
+        nodes,
+        &last,
+        power.as_ref().map(|power| power as TextOf<'_>),
+    )
+}
+
+/// [`render_known`] without the OS column.
+#[cfg(test)]
 fn render_with_power(
     nodes: &[NodeStatusEntry],
     paths: Option<&types::NetPaths>,
     reports: &[types::PowerReport],
     now_ms: u64,
 ) -> String {
-    let power = |id: &[u8; 32]| power_text(reports.iter().find(|r| r.node_id == *id), now_ms);
-    match paths {
-        Some(paths) => render_rows_full(nodes, Some(&net_of(paths)), Some(&power)),
-        None => render_rows_full(nodes, None, Some(&power)),
-    }
+    render_known(nodes, paths, Some(reports), None, now_ms)
 }
 
 /// The NET column's text for each node id (D6.7).
@@ -192,25 +222,23 @@ fn net_of(paths: &types::NetPaths) -> impl Fn(&[u8; 32]) -> String + '_ {
 
 /// [`render_status`] with a NET column last (D6.7): the path the asked
 /// node's overlay traffic takes to each node.
+#[cfg(test)]
 fn render_with_paths(nodes: &[NodeStatusEntry], paths: &types::NetPaths) -> String {
-    render_rows_with(nodes, Some(&net_of(paths)))
+    render_known(nodes, Some(paths), None, None, 0)
 }
 
 fn render_rows(nodes: &[impl NodeRow]) -> String {
-    render_rows_with(nodes, None)
+    render_rows_full(nodes, &[], None)
 }
 
-/// The NET column's text for a node id.
-type NetOf<'a> = &'a dyn Fn(&[u8; 32]) -> String;
+/// A column's text for a node id.
+type TextOf<'a> = &'a dyn Fn(&[u8; 32]) -> String;
 
-fn render_rows_with(nodes: &[impl NodeRow], net: Option<NetOf<'_>>) -> String {
-    render_rows_full(nodes, net, None)
-}
-
+/// `last`: the columns after CAPABILITIES, by header.
 fn render_rows_full(
     nodes: &[impl NodeRow],
-    net: Option<NetOf<'_>>,
-    power: Option<NetOf<'_>>,
+    last: &[(&str, TextOf<'_>)],
+    power: Option<TextOf<'_>>,
 ) -> String {
     let list = |items: Vec<String>| {
         if items.is_empty() {
@@ -219,11 +247,10 @@ fn render_rows_full(
             items.join(",")
         }
     };
-    let mut rows: Vec<(String, String, String, String, String, String)> = nodes
+    let mut rows: Vec<(String, String, String, String, Vec<String>)> = nodes
         .iter()
         .map(|node| {
             let entry = node.entry();
-            let path = net.map(|net| net(&entry.node_id)).unwrap_or_default();
             let status = match power {
                 Some(power) => format!("{:<7}  {:<10}", node.status(), power(&entry.node_id)),
                 None => node.status(),
@@ -231,13 +258,14 @@ fn render_rows_full(
             let id = iroh::PublicKey::from_bytes(&entry.node_id)
                 .map_or_else(|_| "(invalid node id)".to_owned(), |id| id.to_string());
             let addrs = entry.addrs.iter().map(ToString::to_string).collect();
+            let mut columns = vec![list(entry.capabilities.clone())];
+            columns.extend(last.iter().map(|(_, text)| text(&entry.node_id)));
             (
                 id,
                 node.name().unwrap_or("-").to_owned(),
                 status,
                 list(addrs),
-                list(entry.capabilities.clone()),
-                path,
+                columns,
             )
         })
         .collect();
@@ -247,31 +275,41 @@ fn render_rows_full(
         Some(_) => format!("{:<7}  {:<10}", "STATUS", "POWER"),
         None => "STATUS".to_owned(),
     };
-    let mut table = format!(
-        "{:<64}  {:<16}  {:<7}  {:<30}  CAPABILITIES",
-        "NODE ID", "NAME", status_header, "ADDRESSES"
-    );
-    // NET starts after the longest capabilities.
-    let width = rows
-        .iter()
-        .map(|row| row.4.len())
-        .chain([14])
-        .max()
-        .unwrap_or(14);
-    if net.is_some() {
-        table.push_str(&format!("{:<1$}NET", "", width + 2 - "CAPABILITIES".len()));
-    }
-    table.push('\n');
-    for (id, name, status, addrs, capabilities, path) in rows {
-        let line = if net.is_some() {
-            format!(
-                "{id:<64}  {name:<16}  {status:<7}  {addrs:<30}  {capabilities:<width$}  {path}"
-            )
-        } else {
-            format!("{id:<64}  {name:<16}  {status:<7}  {addrs:<30}  {capabilities}")
-        };
+    let headers: Vec<String> = std::iter::once("CAPABILITIES")
+        .chain(last.iter().map(|(header, _)| *header))
+        .map(str::to_owned)
+        .collect();
+    // Each of the last columns starts after the longest text before it.
+    let widths: Vec<usize> = (0..headers.len())
+        .map(|column| {
+            let texts = rows.iter().map(|row| row.4[column].len());
+            let least = if column == 0 {
+                14
+            } else {
+                headers[column].len()
+            };
+            texts.chain([least]).max().unwrap_or(least)
+        })
+        .collect();
+    let last_columns = |texts: &[String]| -> String {
+        let padded = texts.iter().zip(&widths);
+        let padded: Vec<String> = padded
+            .map(|(text, width)| format!("{text:<width$}"))
+            .collect();
+        padded.join("  ")
+    };
+    let mut table = String::new();
+    let mut line = |id: &str, name: &str, status: &str, addrs: &str, columns: &[String]| {
+        let line = format!(
+            "{id:<64}  {name:<16}  {status:<7}  {addrs:<30}  {}",
+            last_columns(columns)
+        );
         table.push_str(line.trim_end());
         table.push('\n');
+    };
+    line("NODE ID", "NAME", &status_header, "ADDRESSES", &headers);
+    for (id, name, status, addrs, columns) in &rows {
+        line(id, name, status, addrs, columns);
     }
     table
 }

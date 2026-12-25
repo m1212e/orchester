@@ -23,6 +23,8 @@ pub enum ObjectKey {
     Upgrade,
     /// The cluster's config (D14.3).
     ClusterConfig,
+    /// When the nodes update their orchester-os (D19.8).
+    OsUpdates,
 }
 
 /// Whether a node takes containers (D8.8). A node no operation names is

@@ -3,6 +3,7 @@
 mod control;
 mod enroll;
 mod error;
+mod os_update;
 mod power;
 mod runtime;
 mod secret_path;
@@ -13,6 +14,7 @@ mod state;
 pub use control::*;
 pub use enroll::*;
 pub use error::*;
+pub use os_update::*;
 pub use power::*;
 pub use runtime::*;
 pub use secret_path::*;

@@ -18,6 +18,7 @@ mod node;
 pub mod node_identity;
 pub mod node_info;
 mod node_registry;
+mod os_update;
 pub mod peer;
 mod peers;
 mod placeholders;
@@ -46,7 +47,12 @@ use iroh::{
     endpoint::{BindOpts, Builder, Connection, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
-use iroh_blobs::{ALPN as BLOBS_ALPN, BlobsProtocol, store::fs::FsStore};
+use iroh_blobs::{
+    ALPN as BLOBS_ALPN, BlobsProtocol,
+    store::GcConfig,
+    store::fs::{FsStore, options::Options},
+};
+use iroh_docs::engine::ProtectCallbackHandler;
 use iroh_docs::{ALPN as DOCS_ALPN, protocol::Docs};
 use iroh_gossip::{ALPN as GOSSIP_ALPN, net::Gossip};
 use n0_future::StreamExt;
@@ -87,6 +93,8 @@ const ALPN: &[u8] = b"orchester/peer/0";
 /// How many requests each open protocol (joining, removal notices) serves
 /// at once. Anyone can connect to them, so they must not tie up the node.
 const MAX_OPEN_REQUESTS: usize = 32;
+/// How often blobs nothing needs any more are deleted.
+const BLOB_GC_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// An endpoint builder that uses number 0's public relays and address
 /// lookup only if the config allows it.
@@ -204,12 +212,29 @@ async fn run_until_on(
 
     tracing::info!(node_id = %endpoint.id(), "starting orchester daemon");
 
-    let blobs = FsStore::load(config.iroh_blobs_path()).await?;
+    let mut blob_options = Options::new(&config.iroh_blobs_path());
+    // The files of old releases of orchester-os would fill the disk (D19.8).
+    let protect_documents = if config.managed {
+        let (handler, add_protected) = ProtectCallbackHandler::new();
+        blob_options.gc = Some(GcConfig {
+            interval: BLOB_GC_EVERY,
+            add_protected: Some(add_protected),
+        });
+        Some(handler)
+    } else {
+        None
+    };
+    let blobs =
+        FsStore::load_with_opts(config.iroh_blobs_path().join("blobs.db"), blob_options).await?;
     let gossip = Gossip::builder()
         .max_message_size(gossip::MAX_GOSSIP_FRAME)
         .spawn(endpoint.clone());
     std::fs::create_dir_all(config.iroh_docs_path())?;
-    let docs = Docs::persistent(config.iroh_docs_path())
+    let mut docs = Docs::persistent(config.iroh_docs_path());
+    if let Some(handler) = protect_documents {
+        docs = docs.protect_handler(handler);
+    }
+    let docs = docs
         .spawn(endpoint.clone(), (*blobs).clone(), gossip.clone())
         .await?;
 
@@ -432,7 +457,13 @@ async fn run_until_on(
     // After the first sync, so the node sees the published upgrade and the
     // others' reports (D12.3).
     // A managed system is replaced as a whole, with the binary in it (§27).
-    if !config.managed {
+    if config.managed {
+        tokio::spawn(os_update::run(node.clone(), config.os_update_path()));
+        tokio::spawn(os_update::check_releases(
+            node.clone(),
+            config.os_update_path(),
+        ));
+    } else {
         tokio::spawn(upgrade::run(node.clone()));
     }
     // After the first sync, so a joining node claims against the subnets

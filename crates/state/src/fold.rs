@@ -25,6 +25,7 @@ pub(crate) enum ObjectId {
     Secret(SecretPath),
     Upgrade,
     ClusterConfig,
+    OsUpdates,
 }
 
 impl ObjectId {
@@ -39,6 +40,7 @@ impl ObjectId {
             Self::Secret(path) => ObjectKey::Secret(path),
             Self::Upgrade => ObjectKey::Upgrade,
             Self::ClusterConfig => ObjectKey::ClusterConfig,
+            Self::OsUpdates => ObjectKey::OsUpdates,
         }
     }
 }
@@ -63,6 +65,7 @@ pub(crate) fn object_of(operation: &Operation) -> ObjectId {
         }
         Operation::Upgrade { .. } => ObjectId::Upgrade,
         Operation::ApplyClusterConfig { .. } => ObjectId::ClusterConfig,
+        Operation::SetOsUpdates { .. } => ObjectId::OsUpdates,
     }
 }
 
@@ -81,7 +84,8 @@ pub(crate) fn seq_of(operation: &Operation) -> u64 {
         | Operation::SetSecret { seq, .. }
         | Operation::DeleteSecret { seq, .. }
         | Operation::Upgrade { seq, .. }
-        | Operation::ApplyClusterConfig { seq, .. } => *seq,
+        | Operation::ApplyClusterConfig { seq, .. }
+        | Operation::SetOsUpdates { seq, .. } => *seq,
     }
 }
 
@@ -294,6 +298,10 @@ fn validate(operation: &Operation) -> Result<(), String> {
             }
             Ok(())
         }
+        Operation::SetOsUpdates { policy, .. } => match policy {
+            Some(policy) => policy.check(),
+            None => Ok(()),
+        },
     }
 }
 
@@ -500,6 +508,7 @@ fn current_version(snapshot: &Snapshot, object: &ObjectId) -> Option<OpHash> {
             .cluster_config
             .as_ref()
             .map(|config| config.version),
+        ObjectId::OsUpdates => snapshot.os_updates.as_ref().map(|info| info.version),
     }
 }
 
@@ -695,6 +704,14 @@ fn apply(snapshot: &mut Snapshot, candidate: &Candidate) -> Outcome {
         Operation::ApplyClusterConfig { config, .. } => {
             snapshot.cluster_config = Some(crate::ClusterConfigInfo {
                 config: config.clone(),
+                seq,
+                version: hash,
+            });
+            Outcome::Applied
+        }
+        Operation::SetOsUpdates { policy, .. } => {
+            snapshot.os_updates = Some(crate::OsUpdatesInfo {
+                policy: policy.clone(),
                 seq,
                 version: hash,
             });
@@ -1737,6 +1754,52 @@ pub(crate) mod tests {
         assert_eq!(upgrade.op, allowed.hash());
         assert_eq!(upgrade.binaries.len(), 1);
         assert_eq!(upgrade.binaries[0].size, 1000);
+    }
+
+    fn os_updates(window: Option<(u16, u16)>, seq: u64) -> Operation {
+        Operation::SetOsUpdates {
+            policy: Some(types::OsUpdatePolicy {
+                window,
+                soak_secs: 24 * 60 * 60,
+                strict_window: false,
+                source: "https://releases.example".into(),
+            }),
+            seq,
+        }
+    }
+
+    #[test]
+    fn os_updates_need_the_upgrade_right() {
+        use crate::auth::tests::{clock, mint};
+        let root_signer = Signer::new();
+        let k = Signer::new().key;
+        let token = |code| mint(&root_signer.key, &k, code);
+        let all = token("right(\"upgrade\");\nall_spaces(true);");
+        let scoped = token("right(\"upgrade\");\nspace_prefix(\"my-app\");");
+        let deployer = token("right(\"deploy\");\nall_spaces(true);");
+        let night = Some((120, 300));
+        let allowed = sign_with(&k, &os_updates(night, 1), all.clone(), clock(1));
+        let only_a_space = sign_with(&k, &os_updates(None, 2), scoped, clock(2));
+        let other_right = sign_with(&k, &os_updates(None, 2), deployer, clock(3));
+        let no_time_of_day = sign_with(&k, &os_updates(Some((0, 1440)), 2), all, clock(4));
+
+        let mut ops = vec![&allowed, &only_a_space, &other_right, &no_time_of_day];
+        let snapshot = fold(&set(&ops), &root_signer.authority());
+        assert_eq!(snapshot.outcomes[&allowed.hash()], Outcome::Applied);
+        for refused in &ops[1..] {
+            invalid(&snapshot, refused);
+        }
+        let policy = snapshot.os_updates.unwrap().policy.unwrap();
+        assert_eq!(policy.window, night);
+
+        let off = Operation::SetOsUpdates {
+            policy: None,
+            seq: 3,
+        };
+        let off = root_signer.sign(off, 5);
+        ops.push(&off);
+        let snapshot = fold(&set(&ops), &root_signer.authority());
+        assert_eq!(snapshot.os_updates.unwrap().policy, None);
     }
 
     #[test]

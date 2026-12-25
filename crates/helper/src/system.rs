@@ -244,12 +244,22 @@ fn uki_version(name: &str) -> Option<&str> {
     Some(name.split_once('+').map_or(name, |(version, _)| version))
 }
 
+/// Whether systemd-boot still counts the starts of `version`: it goes back
+/// to the one before if they fail. The file name says so and not the variable
+/// `LoaderBootCountPath`, which stays until the next start.
+fn is_counted(ukis: &[(String, String)], version: &str) -> bool {
+    ukis.iter()
+        .any(|(name, of)| of == version && name.contains('+'))
+}
+
 /// What the node reports about its system.
 pub fn status() -> anyhow::Result<HelperResponse> {
     let version = running_version()?;
     let slots = slots::Slots::find()?;
     let esp = disk::MountedEsp::new(&slots.disk)?;
-    let other = ukis(&esp.path().join(UKI_DIR))?
+    let ukis = ukis(&esp.path().join(UKI_DIR))?;
+    let counting = is_counted(&ukis, &version);
+    let other = ukis
         .into_iter()
         .map(|(_, other)| other)
         .find(|other| *other != version);
@@ -259,7 +269,7 @@ pub fn status() -> anyhow::Result<HelperResponse> {
     Ok(HelperResponse::SystemStatus {
         version,
         other,
-        counting: efi::counting(),
+        counting,
         tpm: efi::measured(),
         secure_boot: efi::secure_boot(),
         encrypted: luks::sealed_to_a_tpm(&state)?,
@@ -452,5 +462,20 @@ mod tests {
         assert_eq!(uki_version("orchester-os_1.2.3+2-1.efi"), Some("1.2.3"));
         assert_eq!(uki_version("orchester-os_1.2.3.efi"), Some("1.2.3"));
         assert_eq!(uki_version("windows.efi"), None);
+    }
+
+    #[test]
+    fn a_version_is_counted_until_it_is_marked_good() {
+        let ukis = |names: &[&str]| -> Vec<(String, String)> {
+            names
+                .iter()
+                .map(|name| ((*name).to_owned(), uki_version(name).unwrap().to_owned()))
+                .collect()
+        };
+        let trial = ukis(&["orchester-os_1.0.0.efi", "orchester-os_2.0.0+2-1.efi"]);
+        assert!(is_counted(&trial, "2.0.0"));
+        assert!(!is_counted(&trial, "1.0.0"));
+        let good = ukis(&["orchester-os_1.0.0.efi", "orchester-os_2.0.0.efi"]);
+        assert!(!is_counted(&good, "2.0.0"));
     }
 }
