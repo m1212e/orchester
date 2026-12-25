@@ -6,6 +6,7 @@ mod daemon;
 mod deploy;
 mod deployments;
 mod discover;
+mod exec;
 mod helper;
 mod id;
 mod image;
@@ -22,6 +23,7 @@ mod nodes;
 mod op;
 mod ops;
 mod os;
+mod output;
 mod pin;
 mod ps;
 mod redeploy;
@@ -46,6 +48,7 @@ use crate::daemon::DaemonArgs;
 use crate::deploy::DeployArgs;
 use crate::deployments::DeploymentsArgs;
 use crate::discover::DiscoverArgs;
+use crate::exec::ExecArgs;
 use crate::helper::HelperArgs;
 use crate::image::ImageCommand;
 use crate::init::InitArgs;
@@ -266,10 +269,15 @@ enum Commands {
     },
     /// open the terminal UI showing the cluster.
     Status,
-    /// show the logs of a container.
+    /// show the logs of a container, and follow them with -f.
     Logs {
         #[command(flatten)]
         logs_args: LogsArgs,
+    },
+    /// run a command or a shell in a container.
+    Exec {
+        #[command(flatten)]
+        exec_args: ExecArgs,
     },
     /// pin containers to nodes.
     Pin {
@@ -339,6 +347,9 @@ enum Commands {
     /// read the config and reach the running daemon (D12.4).
     #[command(hide = true)]
     SelfCheck,
+    /// carry a session of `logs` or `exec` over SSH.
+    #[command(hide = true)]
+    Session,
     /// serve a replicated volume; only the helper runs this.
     #[command(hide = true)]
     VolumeServer { fuse: i32 },
@@ -407,6 +418,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::Redeploy { redeploy_args } => redeploy::handle(redeploy_args, &config).await?,
         Commands::Status => status::handle().await?,
         Commands::Logs { logs_args } => logs::handle(logs_args, &config).await?,
+        Commands::Exec { exec_args } => exec::handle(exec_args, &config).await?,
+        Commands::Session => exec::carry(&config).await?,
         Commands::Pin { command } => pin::handle(command, &config).await?,
         Commands::Registry { command } => registry::handle(command, &config).await?,
         Commands::Volumes { command } => volumes::handle(command, &config).await?,

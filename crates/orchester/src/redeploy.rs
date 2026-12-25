@@ -1,12 +1,12 @@
 use clap::Args;
-use daemon::control;
 use orchester_config::AppConfig;
 use state::Operation;
 use types::{ObjectKey, SpacePath};
 
-use crate::known_nodes;
+use crate::connection::Connection;
+use crate::node_api::NodeApi;
 use crate::ops;
-use crate::remote::{TargetArgs, on_any_node};
+use crate::remote::TargetArgs;
 use crate::root_key::RootKeyArgs;
 
 #[derive(Args, Debug)]
@@ -44,46 +44,14 @@ pub async fn handle(args: &RedeployArgs, config: &AppConfig) -> anyhow::Result<(
     Ok(())
 }
 
-/// The deployment's restart count, as the node that applied the redeploy
-/// lists it (the first node that answers, like `ops::submit` picks it).
+/// The deployment's restart count, as a node lists it.
 async fn restarts(args: &RedeployArgs, config: &AppConfig, root: &SpacePath) -> Option<u32> {
-    if args.target.local {
-        let deployments = control::deployments(&config.control_socket_path())
-            .await
-            .ok()?;
-        return deployments
-            .iter()
-            .find(|deployment| deployment.root == *root)
-            .map(|deployment| deployment.restarts);
-    }
-    let (_, known) = known_nodes::load_in_use(config).ok()?;
-    let table = on_any_node(&args.target, &known, None, |remote| remote.deployments()).ok()?;
-    restarts_in(&table, root)
-}
-
-/// The RESTARTS column of `root` in a `deployments` table.
-fn restarts_in(table: &str, root: &SpacePath) -> Option<u32> {
-    table.lines().skip(1).find_map(|line| {
-        let columns: Vec<&str> = line.split_whitespace().collect();
-        match columns.as_slice() {
-            [name, _, _, restarts] if *name == root.as_str() => restarts.parse().ok(),
-            _ => None,
-        }
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_the_restarts_of_a_deployment_from_the_table() {
-        let table = "ROOT  VERSION  CONTAINERS  RESTARTS\n\
-                     my-app  01020304  2  3\n\
-                     my-app-2  05060708  1  7\n";
-
-        assert_eq!(restarts_in(table, &"my-app".parse().unwrap()), Some(3));
-        assert_eq!(restarts_in(table, &"my-app-2".parse().unwrap()), Some(7));
-        assert_eq!(restarts_in(table, &"other".parse().unwrap()), None);
-    }
+    let connection = Connection::open(&args.target, &args.root_key, config)
+        .await
+        .ok()?;
+    let deployments = connection.deployments().await;
+    connection.close().await;
+    let deployments = deployments.ok()?;
+    let deployment = deployments.iter().find(|d| d.root == *root)?;
+    Some(deployment.restarts)
 }

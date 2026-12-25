@@ -92,6 +92,13 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
         replica: u32,
         lines: u32,
     ) -> impl Future<Output = anyhow::Result<Vec<String>>> + Send;
+    /// Opens a session with a replica this node runs.
+    fn open_session(
+        &self,
+        request: &types::SessionRequest,
+    ) -> impl Future<Output = anyhow::Result<UnixStream>> + Send {
+        async move { anyhow::bail!("{} does not run here", request.container) }
+    }
     /// The volumes that hold data in `space` and below, or everywhere.
     fn volumes(
         &self,
@@ -137,6 +144,42 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = anyhow::Result<Vec<types::PendingEntry>>> + Send;
     /// Makes the node of a join token a member (D19.3).
     fn admit_node(&self, token: &str) -> impl Future<Output = anyhow::Result<PublicKey>> + Send;
+}
+
+impl Node {
+    /// The id of a replica that this node's runtime has. The error says
+    /// where it is.
+    async fn running_here(
+        &self,
+        container: &ContainerPath,
+        replica: u32,
+    ) -> anyhow::Result<types::ContainerId> {
+        let id = types::ContainerId::of(&container.space, &container.name, replica);
+        let runs_here = self
+            .runtime
+            .list_containers()
+            .await
+            .map_err(|e| anyhow::anyhow!("Could not list the containers: {e}"))?
+            .iter()
+            .any(|running| running.id == id);
+        if !runs_here {
+            let placed = match self.placements.get(container, replica).await? {
+                Some(placement) => placement.node_id(),
+                None => None,
+            };
+            let elsewhere = match placed {
+                Some(node) => {
+                    let name = self.registry.names().await?.remove(&node);
+                    format!("it runs on {}", name.unwrap_or_else(|| node.to_string()))
+                }
+                None => "it is not placed on any node".to_owned(),
+            };
+            anyhow::bail!(
+                "Replica {replica} of {container} does not run on this node; {elsewhere}"
+            );
+        }
+        Ok(id)
+    }
 }
 
 impl Cluster for Node {
@@ -488,30 +531,7 @@ impl Cluster for Node {
     ) -> anyhow::Result<Vec<String>> {
         use n0_future::StreamExt;
 
-        let id = types::ContainerId::of(&container.space, &container.name, replica);
-        let runs_here = self
-            .runtime
-            .list_containers()
-            .await
-            .map_err(|e| anyhow::anyhow!("Could not list the containers: {e}"))?
-            .iter()
-            .any(|running| running.id == id);
-        if !runs_here {
-            let placed = match self.placements.get(container, replica).await? {
-                Some(placement) => placement.node_id(),
-                None => None,
-            };
-            let elsewhere = match placed {
-                Some(node) => {
-                    let name = self.registry.names().await?.remove(&node);
-                    format!("it runs on {}", name.unwrap_or_else(|| node.to_string()))
-                }
-                None => "it is not placed on any node".to_owned(),
-            };
-            anyhow::bail!(
-                "Replica {replica} of {container} does not run on this node; {elsewhere}"
-            );
-        }
+        let id = self.running_here(container, replica).await?;
         let mut stream = self
             .runtime
             .stream_logs(&id)
@@ -527,6 +547,19 @@ impl Cluster for Node {
             }
         }
         Ok(tail.into())
+    }
+
+    async fn open_session(&self, request: &types::SessionRequest) -> anyhow::Result<UnixStream> {
+        let id = self
+            .running_here(&request.container, request.replica)
+            .await?;
+        let session = self
+            .runtime
+            .open_session(&id, &request.kind)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        session.set_nonblocking(true)?;
+        Ok(UnixStream::from_std(session)?)
     }
 
     fn pin(&self, container: &ContainerPath) -> (Option<Pin>, Option<Pin>) {

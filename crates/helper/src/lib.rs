@@ -19,6 +19,7 @@ pub mod rootfs;
 pub mod seccomp;
 pub mod server;
 pub mod service;
+pub mod session;
 pub mod system;
 pub mod volumes;
 pub mod wireguard;

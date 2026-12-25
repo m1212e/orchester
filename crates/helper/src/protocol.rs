@@ -194,6 +194,12 @@ pub enum HelperRequest {
         file: String,
         contents: String,
     },
+    /// Follows the output of a container or runs a command in it. Answered
+    /// with a `Socket` that carries the session.
+    Session {
+        id: HelperContainerId,
+        kind: types::SessionKind,
+    },
 }
 
 /// What a container sees besides its image.

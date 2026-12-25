@@ -205,6 +205,21 @@ pub trait ContainerRuntime: Send + Sync + 'static {
         })
     }
 
+    /// Opens a session with the container: its output, or a command in it.
+    /// The socket carries [`crate::ToSession`] and [`crate::FromSession`].
+    fn open_session<'a>(
+        &'a self,
+        id: &'a ContainerId,
+        kind: &'a crate::SessionKind,
+    ) -> BoxFuture<'a, Result<std::os::unix::net::UnixStream, RuntimeError>> {
+        let _ = (id, kind);
+        Box::pin(async {
+            Err(RuntimeError::Unavailable(
+                "this runtime has no sessions with containers".to_owned(),
+            ))
+        })
+    }
+
     /// Runs `command` in the running container and returns its exit status
     /// (D14.4: a busy check). Runtimes that cannot fail.
     fn exec<'a>(

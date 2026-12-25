@@ -7,6 +7,7 @@ use std::io::IsTerminal;
 use types::{ContainerPath, ControlRequest, ControlResponse, SpacePath, VolumeCopy, VolumeEntry};
 
 use crate::connection::{Connection, unexpected};
+use crate::output;
 use crate::remote::TargetArgs;
 use crate::root_key::RootKeyArgs;
 
@@ -16,6 +17,8 @@ pub enum VolumesCommand {
     List {
         #[arg(help = "Only the volumes in this space and the spaces below it")]
         space: Option<SpacePath>,
+        #[arg(long, help = output::JSON_HELP)]
+        json: bool,
         #[command(flatten)]
         common: VolumesArgs,
     },
@@ -51,8 +54,16 @@ pub struct VolumesArgs {
 
 pub async fn handle(command: &VolumesCommand, config: &AppConfig) -> anyhow::Result<()> {
     match command {
-        VolumesCommand::List { space, common } => {
-            print!("{}", render(&volumes(space.clone(), common, config).await?));
+        VolumesCommand::List {
+            space,
+            json,
+            common,
+        } => {
+            let volumes = volumes(space.clone(), common, config).await?;
+            if *json {
+                return output::json(&volumes.iter().map(row).collect::<Vec<_>>());
+            }
+            print!("{}", render(&volumes));
             Ok(())
         }
         VolumesCommand::Remove {
@@ -161,11 +172,20 @@ fn confirm(what: &str) -> anyhow::Result<()> {
 }
 
 fn id_of(entry: &VolumeEntry) -> String {
-    entry
-        .node
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    output::hex(&entry.node)
+}
+
+/// A volume in the output of `--json`.
+fn row(entry: &VolumeEntry) -> serde_json::Value {
+    serde_json::json!({
+        "container": entry.container.to_string(),
+        "replica": entry.replica,
+        "name": entry.name,
+        "node": entry.node_name,
+        "node_id": id_of(entry),
+        "copy": copy_column(entry.copy),
+        "used": entry.in_use,
+    })
 }
 
 fn node_column(entry: &VolumeEntry) -> String {

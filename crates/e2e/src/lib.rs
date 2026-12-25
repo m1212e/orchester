@@ -21,6 +21,8 @@ pub struct Output {
     pub stdout: String,
     pub stderr: String,
     pub success: bool,
+    /// `None` if a signal ended it.
+    pub code: Option<i32>,
 }
 
 impl Output {
@@ -361,6 +363,7 @@ impl Cluster {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             success: output.status.success(),
+            code: output.status.code(),
         }
     }
 }

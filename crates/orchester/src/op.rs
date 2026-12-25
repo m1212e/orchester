@@ -323,6 +323,7 @@ pub(crate) fn format_status(status: &OperationStatus) -> String {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_status(line: &str) -> anyhow::Result<OperationStatus> {
     let line = line.trim_end_matches(['\n', '\r']);
     let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
@@ -341,6 +342,7 @@ pub(crate) fn parse_status(line: &str) -> anyhow::Result<OperationStatus> {
 }
 
 /// An object as `<kind>:<name>`, e.g. `deployment:my-app`.
+#[cfg(test)]
 pub(crate) fn format_object(object: &ObjectKey) -> String {
     match object {
         ObjectKey::Deployment(root) => format!("deployment:{root}"),
@@ -384,6 +386,7 @@ fn format_version(seq: u64, live: bool) -> String {
     format!("{seq} {}", if live { "live" } else { "gone" })
 }
 
+#[cfg(test)]
 pub(crate) fn parse_version(line: &str) -> anyhow::Result<(u64, bool)> {
     let line = line.trim();
     let parsed = line.split_once(' ').and_then(|(seq, state)| {

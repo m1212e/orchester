@@ -7,12 +7,14 @@ use daemon::client::IrohClient;
 use daemon::control;
 use orchester_config::AppConfig;
 use std::path::PathBuf;
-use types::{ControlRequest, ControlResponse};
+use tokio::io::{AsyncRead, AsyncWrite};
+use types::{ControlRequest, ControlResponse, SessionRequest};
+use volume::wire;
 
 use crate::iroh_client;
 use crate::known_nodes::{self, KnownNodes};
 use crate::remote::{Remote, TargetArgs, on_any_node};
-use crate::root_key::RootKeyArgs;
+use crate::root_key::{RootKeyArgs, SigningKey};
 
 pub(crate) enum Connection {
     Local(PathBuf),
@@ -28,13 +30,25 @@ impl Connection {
         root_key: &RootKeyArgs,
         config: &AppConfig,
     ) -> anyhow::Result<Self> {
+        // Only --iroh needs a key.
+        let signer = target.iroh.then(|| root_key.resolve(config)).transpose()?;
+        Self::open_as(target, signer.as_ref(), config).await
+    }
+
+    /// [`open`](Self::open) with a key that is already picked, which --iroh
+    /// needs.
+    pub(crate) async fn open_as(
+        target: &TargetArgs,
+        signer: Option<&SigningKey>,
+        config: &AppConfig,
+    ) -> anyhow::Result<Self> {
         if target.local {
             return Ok(Self::Local(config.control_socket_path()));
         }
         let (_, known) = known_nodes::load_in_use(config)?;
         if target.iroh {
-            let signer = root_key.resolve(config)?;
-            let client = iroh_client::connect_any(config, &known, None, &signer).await?;
+            let signer = signer.context("--iroh needs a key to sign with")?;
+            let client = iroh_client::connect_any(config, &known, None, signer).await?;
             return Ok(Self::Iroh(Box::new(client)));
         }
         let name = on_any_node(target, &known, None, |remote| {
@@ -64,11 +78,9 @@ impl Connection {
         let (_, known) = known_nodes::load_in_use(config)?;
         let entry = known_node(&known, &node.to_string())?;
         if target.iroh {
-            let cluster_id = known.cluster_id()?.context(
-                "The cluster file names no cluster. Add a node with `orchester discover`.",
-            )?;
             let signer = root_key.resolve(config)?;
-            let client = iroh_client::connect(config, entry, cluster_id, &signer).await?;
+            let client =
+                iroh_client::connect(config, entry, known_cluster(&known)?, &signer).await?;
             return Ok(Self::Iroh(Box::new(client)));
         }
         let ssh = entry.ssh.as_deref().with_context(|| {
@@ -97,6 +109,95 @@ impl Connection {
             client.close().await;
         }
     }
+}
+
+/// A session with a container, on whatever carries it.
+pub(crate) struct Session {
+    pub(crate) from: Box<dyn AsyncRead + Send + Unpin>,
+    pub(crate) to: Box<dyn AsyncWrite + Send + Unpin>,
+    carrier: Carrier,
+}
+
+/// What has to live as long as the session.
+enum Carrier {
+    Socket,
+    Ssh { _process: tokio::process::Child },
+    Iroh(Box<IrohClient>),
+}
+
+impl Session {
+    /// Opens a session with a replica on `node`, the node it runs on.
+    pub(crate) async fn open(
+        node: &[u8; 32],
+        request: &SessionRequest,
+        target: &TargetArgs,
+        root_key: &RootKeyArgs,
+        config: &AppConfig,
+    ) -> anyhow::Result<Self> {
+        if target.iroh {
+            let (_, known) = known_nodes::load_in_use(config)?;
+            let id = iroh::PublicKey::from_bytes(node)?.to_string();
+            let signer = root_key.resolve(config)?;
+            let entry = known_node(&known, &id)?;
+            let client =
+                iroh_client::connect_for_sessions(config, entry, known_cluster(&known)?, &signer)
+                    .await?;
+            let (to, from) = client.open_session(request).await?;
+            return Ok(Self {
+                from: Box::new(from),
+                to: Box::new(to),
+                carrier: Carrier::Iroh(Box::new(client)),
+            });
+        }
+        let mut session = match Connection::open_node(node, target, root_key, config).await? {
+            Connection::Ssh(remote) => {
+                let mut process = remote
+                    .session_command()
+                    .spawn()
+                    .context("Failed to run ssh")?;
+                Self {
+                    from: Box::new(process.stdout.take().context("ssh has no output")?),
+                    to: Box::new(process.stdin.take().context("ssh has no input")?),
+                    carrier: Carrier::Ssh { _process: process },
+                }
+            }
+            _ => {
+                let (from, to) = connect_here(config).await?.into_split();
+                Self {
+                    from: Box::new(from),
+                    to: Box::new(to),
+                    carrier: Carrier::Socket,
+                }
+            }
+        };
+        wire::send(&mut session.to, request).await?;
+        Ok(session)
+    }
+
+    pub(crate) async fn close(self) {
+        if let Carrier::Iroh(client) = self.carrier {
+            client.close().await;
+        }
+    }
+}
+
+/// Connects to the daemon on this machine for a session.
+pub(crate) async fn connect_here(config: &AppConfig) -> anyhow::Result<tokio::net::UnixStream> {
+    let socket = config.session_socket_path();
+    tokio::net::UnixStream::connect(&socket)
+        .await
+        .with_context(|| {
+            format!(
+                "Could not reach the orchester daemon at {}. Is it running?",
+                socket.display()
+            )
+        })
+}
+
+fn known_cluster(known: &KnownNodes) -> anyhow::Result<daemon::cluster_id::ClusterId> {
+    known
+        .cluster_id()?
+        .context("The cluster file names no cluster. Add a node with `orchester discover`.")
 }
 
 /// The node of the cluster file with this id.

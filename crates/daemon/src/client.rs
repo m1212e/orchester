@@ -42,6 +42,8 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a client may take to send a request once it opened its stream.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a running session's key is checked again.
+const CHECK_SESSIONS: Duration = Duration::from_secs(30);
 /// How many clients a node serves at once.
 const MAX_CLIENTS: usize = 32;
 
@@ -332,6 +334,8 @@ pub(crate) struct ClientProtocol<C> {
     pub(crate) info: NodeInfo,
     pub(crate) cluster: C,
     pub(crate) limit: ConnectionLimit,
+    /// Its streams are sessions with containers, not requests.
+    pub(crate) sessions: bool,
 }
 
 impl<C> ClientProtocol<C> {
@@ -340,6 +344,15 @@ impl<C> ClientProtocol<C> {
             info,
             cluster,
             limit: ConnectionLimit::new(MAX_CLIENTS),
+            sessions: false,
+        }
+    }
+
+    /// Serves `orchester/session/0`.
+    pub(crate) fn for_sessions(info: NodeInfo, cluster: C) -> Self {
+        Self {
+            sessions: true,
+            ..Self::new(info, cluster)
         }
     }
 }
@@ -433,6 +446,51 @@ impl<C: SessionAuthority> ClientProtocol<C> {
         write_response(&mut send, &response).await
     }
 
+    /// Runs one session with a container on its own stream, as long as the
+    /// client's key may.
+    async fn serve_session(
+        &self,
+        holder: &SessionHolder,
+        mut send: SendStream,
+        mut recv: RecvStream,
+    ) -> anyhow::Result<()> {
+        let request = crate::sessions::receive_request(&mut recv).await?;
+        self.cluster.ready().await;
+        let root = self.cluster.root_chain().current;
+        let now = now_secs();
+        let allowed = (now <= holder.expires_at)
+            .then_some(())
+            .ok_or_else(|| "The session has expired".to_owned())
+            .and_then(|()| self.check_holder(holder))
+            .and_then(|()| check_access(&crate::sessions::access(&request), holder, &root, now));
+        if let Err(message) = allowed {
+            crate::sessions::refuse(&mut send, message).await?;
+        } else {
+            let revoked = async {
+                loop {
+                    tokio::time::sleep(CHECK_SESSIONS).await;
+                    if let Err(message) = self.check_holder(holder) {
+                        return message;
+                    }
+                }
+            };
+            let session = crate::sessions::run(&self.cluster, &request, &mut recv, &mut send);
+            tokio::select! {
+                ended = session => ended?,
+                message = revoked => tracing::info!("ended a session: {message}"),
+            }
+        }
+        send.finish()?;
+        // Dropping the stream would discard what is still on its way.
+        let _ = send.stopped().await;
+        Ok(())
+    }
+
+    fn check_holder(&self, holder: &SessionHolder) -> Result<(), String> {
+        let root = self.cluster.root_chain().current;
+        holder.still_valid(&root, &self.cluster.revoked(), now_secs())
+    }
+
     async fn serve(&self, connection: &Connection) {
         let holder = match self.open_session(connection).await {
             Ok(holder) => holder,
@@ -447,7 +505,8 @@ impl<C: SessionAuthority> ClientProtocol<C> {
         tokio::pin!(expiry);
         loop {
             tokio::select! {
-                _ = &mut expiry => {
+                // A session with a container may go on; no other begins.
+                _ = &mut expiry, if !self.sessions => {
                     connection.close(4u32.into(), b"session expired");
                     return;
                 }
@@ -456,7 +515,11 @@ impl<C: SessionAuthority> ClientProtocol<C> {
                         let this = self.clone();
                         let holder = holder.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = this.serve_request(&holder, send, recv).await {
+                            let served = match this.sessions {
+                                true => this.serve_session(&holder, send, recv).await,
+                                false => this.serve_request(&holder, send, recv).await,
+                            };
+                            if let Err(e) = served {
                                 tracing::debug!(error = %e, "client request failed");
                             }
                         });
@@ -506,11 +569,32 @@ impl IrohClient {
         cluster_id: ClusterId,
         sign: impl FnOnce(&SessionClaims) -> anyhow::Result<Session>,
     ) -> anyhow::Result<Self> {
+        Self::connect_to(ALPN, config, node, cluster_id, sign).await
+    }
+
+    /// [`connect`](Self::connect), for [`open_session`](Self::open_session)
+    /// instead of requests.
+    pub async fn connect_for_sessions(
+        config: &orchester_config::AppConfig,
+        node: iroh::EndpointAddr,
+        cluster_id: ClusterId,
+        sign: impl FnOnce(&SessionClaims) -> anyhow::Result<Session>,
+    ) -> anyhow::Result<Self> {
+        Self::connect_to(crate::sessions::ALPN, config, node, cluster_id, sign).await
+    }
+
+    async fn connect_to(
+        alpn: &[u8],
+        config: &orchester_config::AppConfig,
+        node: iroh::EndpointAddr,
+        cluster_id: ClusterId,
+        sign: impl FnOnce(&SessionClaims) -> anyhow::Result<Session>,
+    ) -> anyhow::Result<Self> {
         let endpoint = crate::endpoint_builder(config)
             .secret_key(iroh::SecretKey::generate())
             .bind()
             .await?;
-        match Self::open(&endpoint, node, cluster_id, sign).await {
+        match Self::open(alpn, &endpoint, node, cluster_id, sign).await {
             Ok((connection, node)) => Ok(Self {
                 endpoint,
                 connection,
@@ -524,6 +608,7 @@ impl IrohClient {
     }
 
     async fn open(
+        alpn: &[u8],
         endpoint: &iroh::Endpoint,
         node: iroh::EndpointAddr,
         cluster_id: ClusterId,
@@ -534,7 +619,7 @@ impl IrohClient {
             client_id: *endpoint.id().as_bytes(),
             expires_at: now_secs() + CLIENT_SESSION.as_secs(),
         })?;
-        let connection = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(node, ALPN))
+        let connection = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(node, alpn))
             .await
             .context("Timed out connecting to the node")?
             .context("Could not connect to the node")?;
@@ -575,6 +660,16 @@ impl IrohClient {
         )
         .await
         .context("Timed out waiting for the node's answer")?
+    }
+
+    /// Opens a session with a container on its own stream.
+    pub async fn open_session(
+        &self,
+        request: &types::SessionRequest,
+    ) -> anyhow::Result<(SendStream, RecvStream)> {
+        let (mut send, recv) = self.connection.open_bi().await?;
+        volume::wire::send(&mut send, request).await?;
+        Ok((send, recv))
     }
 
     /// Closes the connection and the endpoint.

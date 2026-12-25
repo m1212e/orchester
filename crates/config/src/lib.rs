@@ -185,6 +185,12 @@ impl AppConfig {
         Path::new(&self.data_dir).join("daemon.sock")
     }
 
+    /// Where the daemon serves sessions with containers: logs that are
+    /// followed, and commands.
+    pub fn session_socket_path(&self) -> PathBuf {
+        Path::new(&self.data_dir).join("sessions.sock")
+    }
+
     /// The nodes the CLI on this machine knows how to reach: the configured
     /// `cluster_file`, else `cluster.toml` in the client directory. A
     /// `cluster.toml` in the working directory is only used when passed with

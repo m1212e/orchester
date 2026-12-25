@@ -36,6 +36,7 @@ pub mod rotation;
 pub mod runtime;
 mod scheduler;
 mod secrets;
+pub mod sessions;
 pub mod signed;
 #[cfg(test)]
 mod test_support;
@@ -185,7 +186,13 @@ async fn run_until_on(
     // Joining is how a node becomes a member, and a removed node can only
     // be told over an open protocol, so only those are open to everyone;
     // clients prove themselves with a session (D0.1).
-    let gate = MembershipGate::new(&[join::ALPN, enroll::ALPN, removal::ALPN, client::ALPN]);
+    let gate = MembershipGate::new(&[
+        join::ALPN,
+        enroll::ALPN,
+        removal::ALPN,
+        client::ALPN,
+        sessions::ALPN,
+    ]);
 
     // The members' reported addresses, so every member is dialable by its
     // id alone (D2.1).
@@ -374,6 +381,7 @@ async fn run_until_on(
         cluster_id: Some(cluster_id),
     };
     let _control = ControlServer::start(&config.control_socket_path(), info.clone(), node.clone())?;
+    let _sessions = sessions::SessionServer::start(&config.session_socket_path(), node.clone())?;
     let addresses = own_addresses(&endpoint, v6_prefix);
     node_registry
         .register(endpoint.id(), Vec::new(), addresses.clone())
@@ -433,7 +441,14 @@ async fn run_until_on(
                 limit: ConnectionLimit::new(MAX_OPEN_REQUESTS),
             },
         )
-        .accept(client::ALPN, ClientProtocol::new(info, node.clone()))
+        .accept(
+            client::ALPN,
+            ClientProtocol::new(info.clone(), node.clone()),
+        )
+        .accept(
+            sessions::ALPN,
+            ClientProtocol::for_sessions(info, node.clone()),
+        )
         .accept(ALPN, PeerProtocol)
         .accept(net::forward::ALPN, net_protocol.clone())
         .accept(replication::ALPN, volume_protocol.clone())

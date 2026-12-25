@@ -61,6 +61,15 @@ impl Handler for Service {
         };
         let _ = responses.send(response).await;
     }
+
+    async fn session(
+        &self,
+        id: HelperContainerId,
+        kind: types::SessionKind,
+    ) -> anyhow::Result<tokio::net::UnixStream> {
+        let containerd = Containerd::connect(&self.containerd).await?;
+        crate::session::open(containerd, id, kind).await
+    }
 }
 
 impl Service {
@@ -336,8 +345,8 @@ impl Service {
             }
             // The connection answers it itself: the socket travels next to
             // the response (`server::connection`).
-            HelperRequest::BindPort { .. } => {
-                anyhow::bail!("BindPort is answered on the connection, not by a handler")
+            HelperRequest::BindPort { .. } | HelperRequest::Session { .. } => {
+                anyhow::bail!("sockets are answered on the connection, not by a handler")
             }
         })
     }

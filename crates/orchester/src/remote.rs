@@ -7,14 +7,13 @@ use std::process::{Command, Stdio};
 
 use daemon::node_info::NodeInfo;
 use state::OpHash;
-use types::{ObjectKey, OperationStatus};
 
 use crate::join::Peer;
 use crate::known_nodes::KnownNodes;
 use crate::op;
 
 /// Which node a command talks to.
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 pub struct TargetArgs {
     #[arg(
         long,
@@ -72,7 +71,7 @@ pub fn on_any_node<T>(
 }
 
 /// How orchester is run on a machine reached over SSH.
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 #[command(next_help_heading = "Remote machine")]
 pub struct RemoteArgs {
     #[arg(
@@ -117,6 +116,18 @@ impl Remote {
         let command = format!("{} op ask --local", self.bin);
         let answer = self.run(&command, Some(&op::encode_hex(request)))?;
         op::decode_hex(&answer, "answer")
+    }
+
+    /// The command that opens a session with a container there and carries
+    /// it on its input and output.
+    pub fn session_command(&self) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(&self.ssh);
+        command
+            .args(["--", &self.target, &format!("{} session", self.bin)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        command
     }
 
     /// Asks the remote node for its id.
@@ -165,29 +176,6 @@ impl Remote {
         self.run(&format!("{} nodes --local", self.bin), None)
     }
 
-    /// Hands an encoded signed operation to the remote node and returns its
-    /// hash.
-    pub fn submit_operation(&self, encoded: &str) -> anyhow::Result<OpHash> {
-        let command = format!("{} op submit --local --op-file -", self.bin);
-        self.run(&command, Some(encoded))?.trim().parse()
-    }
-
-    /// Asks the remote node what became of an operation.
-    pub fn operation_status(&self, hash: OpHash) -> anyhow::Result<OperationStatus> {
-        let command = format!("{} op status --local {hash}", self.bin);
-        op::parse_status(&self.run(&command, None)?)
-    }
-
-    /// Asks the remote node for an object's `seq` and whether it is live.
-    pub fn object_version(&self, object: &ObjectKey) -> anyhow::Result<(u64, bool)> {
-        let command = format!(
-            "{} op version --local {}",
-            self.bin,
-            op::format_object(object)
-        );
-        op::parse_version(&self.run(&command, None)?)
-    }
-
     /// Asks the remote node what a root rotation needs.
     pub fn root_state(&self) -> anyhow::Result<op::RootState> {
         op::RootState::parse(&self.run(&format!("{} op root --local", self.bin), None)?)
@@ -213,40 +201,6 @@ impl Remote {
     /// Asks the remote node for the delegated keys, as text.
     pub fn keys(&self) -> anyhow::Result<String> {
         self.run(&format!("{} keys list --local", self.bin), None)
-    }
-
-    /// Asks the remote node for the deployments, as text.
-    pub fn deployments(&self) -> anyhow::Result<String> {
-        self.run(&format!("{} deployments --local", self.bin), None)
-    }
-
-    /// Asks the remote node where the replicas in `space` run, as text;
-    /// with the full node ids if `ids`.
-    pub fn ps(
-        &self,
-        space: Option<&types::SpacePath>,
-        ids: bool,
-        wide: bool,
-    ) -> anyhow::Result<String> {
-        let space = space.map_or_else(String::new, |space| format!(" {space}"));
-        let ids = if ids { " --ids" } else { "" };
-        let wide = if wide { " --wide" } else { "" };
-        self.run(&format!("{} ps --local{ids}{wide}{space}", self.bin), None)
-    }
-
-    /// Asks the remote node for the last lines of a replica it runs, as
-    /// text.
-    pub fn logs(
-        &self,
-        container: &types::ContainerPath,
-        replica: u32,
-        lines: u32,
-    ) -> anyhow::Result<String> {
-        let command = format!(
-            "{} logs --local {container} --replica {replica} --lines {lines}",
-            self.bin
-        );
-        self.run(&command, None)
     }
 
     /// Asks the remote node for the newest generation of the secrets key.
