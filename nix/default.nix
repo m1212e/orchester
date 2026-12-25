@@ -29,7 +29,7 @@ let
 in
 {
   inherit orchester;
-  inherit (os.config.system.build) image;
+  inherit (os.config.system.build) image toplevel;
   # What an update needs: both store partitions, their root hash and the UKI.
   inherit system-parts;
   # Programs for the one who makes a release: create the keys, and sign with

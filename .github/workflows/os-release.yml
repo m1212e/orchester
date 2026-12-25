@@ -1,0 +1,57 @@
+# Releases a new version of orchester-os: push a tag `os-v<version>` of a commit
+# on main whose nix/os/version is that version (docs/releasing.md).
+name: os-release
+
+on:
+  push:
+    tags: ["os-v*"]
+
+permissions:
+  contents: read
+
+concurrency: os-release
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          pin() { sed -En 's|.*/nixos-([0-9.]+)\.[0-9a-f]+/.*|\1|p'; }
+          newest() { sort -V | tail -1; }
+          version=$(cat nix/os/version)
+          [ "$GITHUB_REF_NAME" = "os-v$version" ] || fail "nix/os/version is $version"
+          git merge-base --is-ancestor HEAD origin/main || fail "The commit is not on main"
+
+          last=$(gh release list --json tagName --limit 100 \
+            --jq '.[].tagName | select(startswith("os-v"))' | newest)
+          [ -n "$last" ] || exit 0
+          [ "$(printf '%s\n' "$last" "$GITHUB_REF_NAME" | newest)" != "$last" ] ||
+            fail "$last is out already; nodes only install newer versions"
+          # The daily releases move only the packages of their own tags.
+          ours=$(pin < nix/nixpkgs.nix)
+          theirs=$(git show "$last:nix/nixpkgs.nix" | pin)
+          [ "$(printf '%s\n' "$ours" "$theirs" | newest)" = "$ours" ] ||
+            fail "$last has newer packages ($theirs): take over its nix/nixpkgs.nix"
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: "experimental-features = nix-command"
+      - run: nix build -f nix tests -L --no-link
+
+  publish:
+    needs: test
+    permissions:
+      contents: write
+    uses: ./.github/workflows/os-publish.yml
+    with:
+      ref: ${{ github.sha }}
+      environment: os-release
+    secrets: inherit

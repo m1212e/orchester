@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Decide whether newer system packages are worth a release of orchester-os.
+
+    scripts/os-packages <old scan> <new scan> --released <time> [--unchanged]
+
+The scans are what `vulnix --json` says about the last release and about the
+same code with the newest packages. Prints lines for $GITHUB_OUTPUT (orchester.md
+D19.11):
+
+- `release`: true for a security release, or a week after the last release if
+  the packages changed (`--unchanged`: they did not)
+- `security`: the new build closes a CVE of CVSS 7 or higher
+- `fixed`: the CVEs it closes, worst first
+- `unfixed`: CVEs of CVSS 9 or higher that it still has 3 days after they
+  were published
+"""
+
+import argparse
+import json
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+SERIOUS = 7.0
+CRITICAL = 9.0
+FIX_WITHIN = timedelta(days=3)
+RELEASE_EVERY = timedelta(days=7)
+NVD = "https://services.nvd.nist.gov/rest/json/cves/2.0?cveId="
+
+
+def scores(scan):
+    """Every CVE of a scan with its CVSS score, 0 if it has none yet."""
+    found = {}
+    for package in scan:
+        for cve in package["affected_by"]:
+            score = package["cvssv3_basescore"].get(cve, 0.0)
+            found[cve] = max(score, found.get(cve, 0.0))
+    return found
+
+
+def worst_first(cves):
+    return sorted(cves, key=lambda cve: (-cves[cve], cve))
+
+
+def decide(old, new, released, now, changed):
+    old, new = scores(old), scores(new)
+    fixed = {cve: score for cve, score in old.items() if cve not in new}
+    security = any(score >= SERIOUS for score in fixed.values())
+    return {
+        "release": security or (changed and now - released >= RELEASE_EVERY),
+        "security": security,
+        "fixed": worst_first(fixed),
+        "critical": worst_first({c: s for c, s in new.items() if s >= CRITICAL}),
+    }
+
+
+def published(cve):
+    with urllib.request.urlopen(NVD + cve, timeout=60) as answer:
+        entry = json.load(answer)["vulnerabilities"][0]["cve"]
+    return datetime.fromisoformat(entry["published"]).replace(tzinfo=timezone.utc)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("old", type=argparse.FileType())
+    parser.add_argument("new", type=argparse.FileType())
+    parser.add_argument("--released", type=datetime.fromisoformat, required=True)
+    parser.add_argument("--unchanged", action="store_true")
+    args = parser.parse_args()
+
+    now = datetime.now(timezone.utc)
+    decision = decide(
+        json.load(args.old), json.load(args.new), args.released, now, not args.unchanged
+    )
+    unfixed = [c for c in decision["critical"] if now - published(c) >= FIX_WITHIN]
+    print(f"release={str(decision['release']).lower()}")
+    print(f"security={str(decision['security']).lower()}")
+    print(f"fixed={' '.join(decision['fixed'])}")
+    print(f"unfixed={' '.join(unfixed)}")
+
+
+if __name__ == "__main__":
+    main()
