@@ -910,3 +910,14 @@ delete earlier entries. Format:
 - Rulings: Q107, Q108.
 - Tried by hand on two fresh Ubuntu 24.04 machines (systemd in containers): `init` and `join` in 40 s, `examples/shop` with images from Docker Hub in 27 s, a reboot, an upgrade of both nodes from a local mirror. There is no release to download from yet.
 - Next: release workflow, README and guides.
+
+## 2026-12-25 — Documentation, dependencies, macOS
+- `README.md`, `docs/compose.md`, `docs/operations.md`; a test evaluates every Rhai block in them.
+- All dependencies updated: `cargo audit` found 11 known vulnerabilities. One is left, in code that only nightly compilers build (`.cargo/audit.toml`).
+- Pitfall: iroh stays below 1.2, as `noq` 1.3 broke `RecvStream::read_to_end` on a stream that was read to its end, so iroh-docs reports successful syncs as failed and joins time out.
+- A joining node tries a failed first sync again.
+- The CLI type-checks for macOS; what only a node does is left out there.
+- Fixed: a replica that was bound to its node once (its volume was static, or it had `Pin::Auto`) stayed on it when it died; `ps` showed replicas on dead nodes as running; the example's proxy did not survive its node.
+- Ruling: Q109.
+- Tried by hand on three fresh Ubuntu 24.04 machines (systemd in containers), following the README: a node with a replicated database was cut off, and the database answered with all data after 37 s; 240 of 240 requests to another service were answered meanwhile.
+- Next: release workflow; R4.

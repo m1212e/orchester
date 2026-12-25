@@ -93,7 +93,13 @@ pub async fn handle(args: &HelperArgs) -> anyhow::Result<()> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+async fn run() -> anyhow::Result<()> {
+    anyhow::bail!("The helper runs on Linux only")
+}
+
 /// Runs the helper service.
+#[cfg(target_os = "linux")]
 async fn run() -> anyhow::Result<()> {
     if !helper::running_as_root() {
         anyhow::bail!("orchester helper must run as root");

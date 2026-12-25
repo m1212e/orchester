@@ -521,3 +521,9 @@ Format:
 - Options: (a) `cluster upgrade --version 1.2.0` downloads the binaries of the release and checks them against its `SHA256SUMS`; it first replaces the helper of every node over SSH, as a new helper understands an old daemon, then publishes the signed upgrade as before. The daemons still cannot replace what runs as root. `--skip-helpers` leaves them; `ORCHESTER_RELEASES` names a mirror; (b) the helper checks the signature and replaces itself. I'd pick (a).
 - Decided provisionally: (a).
 - Answer: (Felix)
+
+## Q109 — D12 — macOS
+- Context: People who deploy often use a Mac, but only Linux machines can be nodes.
+- Options: (a) release the command for macOS as well, without what only a node does; `init` and `daemon` there say that a node needs Linux; (b) Linux only. I'd pick (a). Windows works through WSL.
+- Decided provisionally: (a).
+- Answer: (Felix)

@@ -25,7 +25,8 @@ tracing-subscriber  = { version = "0.3", features = ["env-filter"] }
 thiserror           = "2"
 anyhow              = "1"
 clap                = { version = "4", features = ["derive", "env"] }
-ssh-key             = "0"
+ssh-key             = "0.7"
+rand                = "0.10"
 redb                = "4"
 # The dev profile, but taking the paths of a release build (see
 # `cfg!(debug_assertions)`). The Docker cluster in crates/e2e runs it.

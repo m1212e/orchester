@@ -24,6 +24,7 @@ mod node_user;
 mod nodes;
 mod op;
 mod ops;
+#[cfg(target_os = "linux")]
 mod os;
 mod output;
 mod pin;
@@ -39,6 +40,7 @@ mod status;
 mod token;
 mod undeploy;
 mod validate;
+#[cfg(target_os = "linux")]
 mod volume_server;
 mod volumes;
 
@@ -62,6 +64,7 @@ use crate::logs::LogsArgs;
 use crate::node::NodeCommand;
 use crate::nodes::NodesArgs;
 use crate::op::OpCommand;
+#[cfg(target_os = "linux")]
 use crate::os::OsCommand;
 use crate::pin::PinCommand;
 use crate::ps::PsArgs;
@@ -118,8 +121,10 @@ impl Cli {
             // Says each query it answers.
             "hickory_server",
         ];
-        // They repeat for as long as a node has no way to the internet.
-        let repeated = "iroh::net_report=error,iroh::address_lookup=error";
+        // They repeat for as long as a node has no way to the internet, or
+        // another node is off, which the daemon says itself.
+        let repeated = "iroh::net_report=error,iroh::address_lookup=error,\
+                        iroh::socket::remote_map=error,iroh_docs::engine::live=error";
         names
             .iter()
             .fold(format!("{level},{repeated}"), |all, name| {
@@ -137,9 +142,10 @@ impl Cli {
                 false,
                 Commands::Helper {
                     helper_args: HelperArgs { command: None },
-                }
-                | Commands::Os { .. },
+                },
             ) => "info",
+            #[cfg(target_os = "linux")]
+            (false, Commands::Os { .. }) => "info",
             (false, _) => "warn",
         }
     }
@@ -389,6 +395,7 @@ enum Commands {
     },
     /// what the services of the node image run.
     #[command(hide = true)]
+    #[cfg(target_os = "linux")]
     Os {
         #[command(subcommand)]
         command: OsCommand,
@@ -402,6 +409,7 @@ enum Commands {
     Session,
     /// serve a replicated volume; only the helper runs this.
     #[command(hide = true)]
+    #[cfg(target_os = "linux")]
     VolumeServer { fuse: i32 },
 }
 
@@ -437,8 +445,21 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     // It runs without a configuration or a home, for the helper.
+    #[cfg(target_os = "linux")]
     if let Commands::VolumeServer { fuse } = cli.command {
         return volume_server::handle(fuse).await;
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    if cli.acts_on_this_node(std::env::args_os())
+        || matches!(
+            &cli.command,
+            Commands::Init { init_args } if init_args.target.is_none()
+        )
+    {
+        anyhow::bail!(
+            "Only Linux machines can be nodes. From here, name one: `orchester init root@<server>`."
+        );
     }
 
     if cli.acts_on_this_node(std::env::args_os())
@@ -494,9 +515,12 @@ async fn main() -> anyhow::Result<()> {
         Commands::Op { command } => op::handle(command, &config).await?,
         Commands::Blob { command } => blob::handle(command, &config).await?,
         Commands::Image { command } => image::handle(command, &config).await?,
+        #[cfg(target_os = "linux")]
         Commands::Os { command } => os::handle(command, &config).await?,
         // Both ran before the configuration was read.
-        Commands::VolumeServer { .. } | Commands::Completions { .. } => {}
+        #[cfg(target_os = "linux")]
+        Commands::VolumeServer { .. } => {}
+        Commands::Completions { .. } => {}
         Commands::SelfCheck => self_check(&config).await?,
     }
 

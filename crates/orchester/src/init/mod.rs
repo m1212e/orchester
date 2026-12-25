@@ -309,7 +309,7 @@ fn pick_key(keys: Vec<PublicKey>) -> anyhow::Result<PublicKey> {
 pub(crate) fn describe_key(key: &PublicKey) -> String {
     let algo = key.algorithm();
     let fingerprint = key.fingerprint(HashAlg::Sha256);
-    match key.comment() {
+    match key.comment().as_str_lossy() {
         "" => format!("{algo} {fingerprint}"),
         comment => format!("{algo} {fingerprint} ({comment})"),
     }
@@ -354,14 +354,9 @@ mod tests {
     }
 
     fn rsa_key() -> PublicKey {
-        let number = Mpint::from_positive_bytes(&[3]).unwrap();
-        PublicKey::new(
-            KeyData::Rsa(RsaPublicKey {
-                e: number.clone(),
-                n: number,
-            }),
-            "",
-        )
+        let number = Mpint::from_bytes(&[3]).unwrap();
+        let key = RsaPublicKey::new(number.clone(), number).unwrap();
+        PublicKey::new(KeyData::Rsa(key), "")
     }
 
     #[test]

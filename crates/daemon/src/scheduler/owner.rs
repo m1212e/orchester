@@ -139,10 +139,7 @@ pub(crate) fn plan(
                 // Pinned: on its node while that is a member, whatever its
                 // liveness, since it cannot go anywhere else.
                 Some(pinned) => node == pinned && members.contains(&node),
-                None => {
-                    let sticky_kept = existing[&replica].sticky || keeps_data;
-                    members.contains(&node) && (liveness(node) != Liveness::Dead || sticky_kept)
-                }
+                None => members.contains(&node) && (liveness(node) != Liveness::Dead || sticky),
             };
             // Two owners may have given one port of a node to two containers:
             // the first by name keeps it.
@@ -866,6 +863,34 @@ mod tests {
         );
 
         assert_eq!(written, Vec::new());
+    }
+
+    /// Its volume was static and is replicated now, or its pin was cleared.
+    #[test]
+    fn a_replica_that_was_sticky_once_leaves_a_dead_node() {
+        let (members, own) = members();
+        let dead = *members.iter().find(|m| **m != own).unwrap();
+        let placements = vec![Placement {
+            sticky: true,
+            ..placed(0, dead, 3, own)
+        }];
+
+        let written = plan(
+            &snapshot(1),
+            &placements,
+            &dead_one(dead),
+            &capacity(&members),
+            &members,
+            own,
+            true,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &Homes::default(),
+        );
+
+        assert_eq!(written.len(), 1);
+        assert_ne!(written[0].node_id(), Some(dead));
+        assert!(!written[0].sticky);
     }
 
     #[test]

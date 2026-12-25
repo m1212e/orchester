@@ -10,11 +10,13 @@
 //! before it can finish no flush any more, as the new one does not answer
 //! it and the set cannot shrink without the majority.
 
+#[cfg(target_os = "linux")]
 mod disk;
 pub mod local;
 pub mod primary;
 pub mod register;
 pub mod replica;
+#[cfg(target_os = "linux")]
 pub mod serve;
 pub mod state;
 pub mod store;

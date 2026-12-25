@@ -2,6 +2,7 @@
 //! (docs/findings/S3.md), in the namespace of each container's space.
 
 use crate::oci::{self, ImageConfig};
+pub use crate::protocol::validate_id;
 use crate::protocol::{HelperContainer, HelperContainerId, HelperContainerSpec, HelperMounts};
 use crate::rootfs::Rootfs;
 use anyhow::{Context, bail};
@@ -221,21 +222,6 @@ pub fn validate(id: &HelperContainerId, spec: &HelperContainerSpec) -> anyhow::R
             "label {key:?} does not start with `orchester.`"
         );
     }
-    Ok(())
-}
-
-/// Checks a container id: a namespace of orchester's own and a name that
-/// is one segment of a space path.
-pub fn validate_id(id: &HelperContainerId) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        id.namespace().starts_with("orchester-"),
-        "not an orchester namespace"
-    );
-    anyhow::ensure!(
-        types::is_valid_segment(&id.name),
-        "{:?} is not a valid container name",
-        id.name
-    );
     Ok(())
 }
 

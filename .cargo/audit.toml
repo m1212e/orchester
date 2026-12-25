@@ -1,0 +1,8 @@
+# What `cargo audit` finds and does not concern orchester. Say why, and
+# remove an entry once its crate is gone.
+[advisories]
+ignore = [
+    # curve25519-dalek 4 uses its AVX-512 code only when built with a nightly
+    # compiler. wireguard-control still depends on it.
+    "RUSTSEC-2026-0620",
+]

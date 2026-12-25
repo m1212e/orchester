@@ -63,6 +63,12 @@ pub(crate) trait PacketDevice: Send + Sync + 'static {
 pub(crate) struct TunDevice(tun_rs::AsyncDevice);
 
 impl TunDevice {
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn open() -> std::io::Result<Self> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn open() -> std::io::Result<Self> {
         let device = tun_rs::DeviceBuilder::new()
             .name(helper::net::TUN)
