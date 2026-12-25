@@ -247,8 +247,9 @@ pub fn access(request: &ControlRequest) -> Access {
         | ControlRequest::PendingNodes
         | ControlRequest::Volumes { .. }
         | ControlRequest::OsUpdates => Access::AnySession,
-        // Costs power on another machine.
-        ControlRequest::WakeNode { .. } => Access::Right {
+        // The journal says a lot about a machine; a wake costs power on
+        // another one.
+        ControlRequest::SystemLogs { .. } | ControlRequest::WakeNode { .. } => Access::Right {
             right: "nodes",
             space: None,
         },
@@ -265,6 +266,7 @@ pub fn access(request: &ControlRequest) -> Access {
         | ControlRequest::SubmitOperation { .. }
         | ControlRequest::RotateRoot { .. }
         | ControlRequest::SleepNode { .. }
+        | ControlRequest::ResetNode { .. }
         | ControlRequest::AdmitNode { .. } => Access::AnySession,
     }
 }
@@ -731,6 +733,10 @@ mod tests {
             Access::AnySession
         );
         assert_eq!(
+            access(&ControlRequest::ResetNode { statement: vec![] }),
+            Access::AnySession
+        );
+        assert_eq!(
             access(&ControlRequest::WakeNode { node: [0; 32] }),
             Access::Right {
                 right: "nodes",
@@ -799,6 +805,30 @@ mod tests {
             check_access(&all, &granted, root, NOW).unwrap_err(),
             "This request needs the right deploy for all spaces"
         );
+    }
+
+    #[test]
+    fn system_logs_need_the_nodes_right() {
+        let needed = access(&ControlRequest::SystemLogs {
+            unit: None,
+            lines: 200,
+        });
+        let holder = |code: &str| {
+            let (key, token) = delegated(&ROOT_KEY, code);
+            SessionHolder {
+                signer: key.public_key().clone(),
+                token,
+                expires_at: NOW + 600,
+            }
+        };
+        let check = |code: &str| check_access(&needed, &holder(code), ROOT_KEY.public_key(), NOW);
+
+        assert!(check("right(\"nodes\");\nall_spaces(true);").is_ok());
+        assert_eq!(
+            check("right(\"deploy\");\nall_spaces(true);").unwrap_err(),
+            "This request needs the right nodes for all spaces"
+        );
+        assert!(check("right(\"nodes\");\nspace_prefix(\"ci\");").is_err());
     }
 
     async fn endpoint() -> Endpoint {

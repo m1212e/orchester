@@ -10,10 +10,15 @@ const DIRS: &[&str] = &["/usr/sbin", "/sbin", "/usr/bin", "/bin"];
 
 static IP: OnceLock<PathBuf> = OnceLock::new();
 static NFT: OnceLock<PathBuf> = OnceLock::new();
+static JOURNALCTL: OnceLock<PathBuf> = OnceLock::new();
 
 /// Uses the paths in `config` from now on. Called once, at the start.
 pub fn configure(config: &HelperConfig) {
-    for (cell, path) in [(&IP, &config.ip), (&NFT, &config.nft)] {
+    for (cell, path) in [
+        (&IP, &config.ip),
+        (&NFT, &config.nft),
+        (&JOURNALCTL, &config.journalctl),
+    ] {
         if let Some(path) = path {
             let _ = cell.set(path.clone());
         }
@@ -28,6 +33,12 @@ pub(crate) fn ip() -> anyhow::Result<PathBuf> {
 /// nftables' `nft`.
 pub(crate) fn nft() -> anyhow::Result<PathBuf> {
     find(NFT.get(), "nft").ok_or_else(|| anyhow::anyhow!("nftables' `nft` is not installed"))
+}
+
+/// systemd's `journalctl`.
+pub(crate) fn journalctl() -> anyhow::Result<PathBuf> {
+    find(JOURNALCTL.get(), "journalctl")
+        .ok_or_else(|| anyhow::anyhow!("systemd's `journalctl` is not installed"))
 }
 
 /// `configured`, or `name` in the first of the system's directories that

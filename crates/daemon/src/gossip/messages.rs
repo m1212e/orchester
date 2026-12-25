@@ -64,6 +64,9 @@ pub(crate) enum HealthMessage {
     /// An admin's signed request that a node sleeps (D14.5): a postcard
     /// `Statement<SleepClaims>`, checked by the node it names.
     Sleep { statement: Vec<u8> },
+    /// An admin's signed request that a node destroys its data once it is
+    /// removed (D19.10): a postcard `Statement<ResetClaims>`.
+    Reset { statement: Vec<u8> },
 }
 
 impl HealthMessage {

@@ -59,6 +59,8 @@ pub(crate) struct Node {
     pub(crate) power: Arc<dyn types::PowerControl>,
     /// Why this node is about to sleep, for the log (D14.2).
     pub(crate) sleep_reason: crate::power::SleepReason,
+    /// Whether an admin asked this node to reset itself (D19.10).
+    pub(crate) reset: crate::reset::PendingReset,
     /// Whether this machine is asleep, from `PrepareForSleep` (D14.2). A
     /// sleeping machine runs nothing; with the fake power control the
     /// daemon goes on, and must not plan meanwhile.

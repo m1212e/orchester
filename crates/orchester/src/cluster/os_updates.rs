@@ -55,7 +55,10 @@ pub struct OsUpdatesArgs {
 
 pub(super) async fn handle(args: &OsUpdatesArgs, config: &AppConfig) -> anyhow::Result<()> {
     if args.status {
-        print!("{}", render(&ask(args, config).await?));
+        print!(
+            "{}",
+            render(&ask(&args.target, &args.root_key, config).await?)
+        );
         return Ok(());
     }
     let policy = (!args.off).then(|| OsUpdatePolicy {
@@ -88,21 +91,26 @@ pub(super) async fn handle(args: &OsUpdatesArgs, config: &AppConfig) -> anyhow::
     Ok(())
 }
 
-async fn ask(args: &OsUpdatesArgs, config: &AppConfig) -> anyhow::Result<OsUpdateStatus> {
-    if args.target.local {
+/// Asks a node how orchester-os updates itself in the cluster.
+pub(crate) async fn ask(
+    target: &TargetArgs,
+    root_key: &RootKeyArgs,
+    config: &AppConfig,
+) -> anyhow::Result<OsUpdateStatus> {
+    if target.local {
         return ControlSocket(config.control_socket_path())
             .os_updates()
             .await;
     }
     let (_, known) = known_nodes::load_in_use(config)?;
-    if args.target.iroh {
-        let signer = args.root_key.resolve(config)?;
+    if target.iroh {
+        let signer = root_key.resolve(config)?;
         let client = iroh_client::connect_any(config, &known, None, &signer).await?;
         let status = client.os_updates().await;
         client.close().await;
         return status;
     }
-    on_any_node(&args.target, &known, None, Remote::os_updates)
+    on_any_node(target, &known, None, Remote::os_updates)
 }
 
 /// `02:00-05:00` as minutes of the day.

@@ -19,7 +19,7 @@ pub(crate) const CHECK_WAKE_AFTER: Duration = Duration::from_secs(24 * 3600);
 /// How often a node sends a wake for one target at most.
 const WAKE_AGAIN_AFTER: Duration = Duration::from_secs(30);
 /// How far ahead a sleep request may expire.
-const MAX_SLEEP_AHEAD_SECS: u64 = 5 * 60;
+const MAX_AHEAD_SECS: u64 = 5 * 60;
 /// How long a wake hook may run.
 const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -134,12 +134,19 @@ pub(crate) fn verify_sleep(
     let claims = statement.verify(std::slice::from_ref(root), "nodes", revoked)?;
     anyhow::ensure!(claims.cluster_id == cluster_id, "it is for another cluster");
     anyhow::ensure!(claims.node == *own.as_bytes(), "it is for another node");
-    anyhow::ensure!(claims.expires_at >= now, "it expired");
+    ensure_current(claims.expires_at, now)?;
+    Ok(claims)
+}
+
+/// Fails for a request to a node that expired, or that would stay valid for
+/// more than 5 minutes.
+pub(crate) fn ensure_current(expires_at: u64, now: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(expires_at >= now, "it expired");
     anyhow::ensure!(
-        claims.expires_at <= now + MAX_SLEEP_AHEAD_SECS,
+        expires_at <= now + MAX_AHEAD_SECS,
         "it expires more than 5 minutes ahead"
     );
-    Ok(claims)
+    Ok(())
 }
 
 fn now_secs() -> u64 {
@@ -327,6 +334,7 @@ pub(crate) async fn run(node: Node, cluster_id: ClusterId) {
                     Ok(HealthMessage::Sleep { statement }) => {
                         on_sleep_request(&node, cluster_id, &statement).await;
                     }
+                    Ok(HealthMessage::Reset { statement }) => crate::reset::note(&node, &statement),
                     Ok(HealthMessage::Heartbeat { .. }) | Err(_) => {}
                 },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}

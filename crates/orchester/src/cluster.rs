@@ -3,7 +3,7 @@
 //! back. `orchester cluster apply` and `show` (D14.3): the cluster's own
 //! config from `cluster.rhai`.
 
-mod os_updates;
+pub(crate) mod os_updates;
 
 use anyhow::Context;
 use clap::{Args, Subcommand};

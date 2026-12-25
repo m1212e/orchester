@@ -128,6 +128,13 @@ pub enum ControlRequest {
     },
     /// Asks how orchester-os updates itself (D19.8).
     OsUpdates,
+    /// Asks for the node's own journal (D19.10): of one unit, or of all that
+    /// belong to orchester.
+    SystemLogs { unit: Option<String>, lines: u32 },
+    /// An admin's signed request that a node destroys its data once it is
+    /// removed (D19.10): a postcard `Statement<ResetClaims>`, relayed to the
+    /// node it names.
+    ResetNode { statement: Vec<u8> },
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -248,6 +255,12 @@ pub enum ControlResponse {
     OsUpdates {
         status: crate::OsUpdateStatus,
     },
+    /// Oldest first (D19.10).
+    SystemLogs {
+        lines: Vec<String>,
+    },
+    /// The reset request was passed on (D19.10).
+    ResetSent,
 }
 
 /// The data of a volume on a node, as `orchester volumes list` shows it.

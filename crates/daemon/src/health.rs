@@ -410,7 +410,7 @@ pub(crate) async fn run(
                         );
                     }
                     // Wakes and sleep requests are the power task's (D14.5).
-                    Ok(HealthMessage::Wake { .. } | HealthMessage::Sleep { .. }) => {}
+                    Ok(HealthMessage::Wake { .. } | HealthMessage::Sleep { .. } | HealthMessage::Reset { .. }) => {}
                     Err(e) => tracing::debug!(%sender, error = %e, "dropping a health message"),
                 },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}

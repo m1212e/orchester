@@ -29,6 +29,7 @@ mod reconciler;
 mod relay;
 pub mod releases;
 pub mod removal;
+mod reset;
 mod rollout;
 pub mod rotation;
 pub mod runtime;
@@ -327,6 +328,7 @@ async fn run_until_on(
         endpoint: endpoint.clone(),
         power,
         sleep_reason: Default::default(),
+        reset: Default::default(),
         asleep: Default::default(),
         own_work: Default::default(),
         wake_hook: config.power.wake_hook.clone(),
@@ -547,6 +549,7 @@ async fn run_until_on(
             reconciling.abort();
             let _ = reconciling.await;
             reconciler::stop_everything(node.runtime.as_ref(), node.net_host.as_deref()).await;
+            reset::after_removal(&node.reset).await;
             Err(anyhow::anyhow!("{REMOVED}"))
         }
     };

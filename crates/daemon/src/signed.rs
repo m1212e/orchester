@@ -242,6 +242,27 @@ impl Endorsable for SleepClaims {
     }
 }
 
+/// An admin's request that a node destroys its data (D19.10): `orchester
+/// node reset`. Root-signed, or endorsed by a key with the `remove-node`
+/// right. It has no effect before the node was removed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetClaims {
+    pub cluster_id: crate::cluster_id::ClusterId,
+    pub node: [u8; 32],
+    /// Seconds since the Unix epoch; the request is dropped after it.
+    pub expires_at: u64,
+}
+
+impl Claims for ResetClaims {
+    const NAMESPACE: &'static str = "orchester-reset";
+}
+
+impl Endorsable for ResetClaims {
+    fn time(&self) -> u64 {
+        self.expires_at
+    }
+}
+
 /// A new root key, for tests.
 #[cfg(any(test, feature = "test-util"))]
 pub fn test_root_key() -> ssh_key::PrivateKey {

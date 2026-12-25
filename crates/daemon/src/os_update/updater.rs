@@ -174,6 +174,10 @@ impl Updater {
         if !self.system.proven {
             self.system = ask_system().await?;
         }
+        if self.node.reset.is_pending() {
+            // The admin's command waits for this before it removes the node.
+            return self.report(OsState::Resetting).await;
+        }
         let snapshot = self.node.state.snapshot();
         let releases = self.node.registry.os_releases().await?;
         let running = Version::parse(&self.system.version)?;

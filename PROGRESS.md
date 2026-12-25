@@ -867,3 +867,7 @@ delete earlier entries. Format:
 ## 2026-12-25 — D19.9: Secure Boot and signed PCR policy
 - `nix/keys.nix` makes the keys, `nix/sign.nix` signs an image. The PCR key is only in test images; an unsigned image uses no TPM.
 - Next: D19.10. D19.11 needs keys that only Felix can make.
+
+## 2026-12-23 — D19.10: Looking after a node without SSH
+- `node journal` and `node reset`. The reset is announced first and carried out by the node once it sees its removal.
+- D19.11 is left of phase D19. It is supervised and needs keys that only Felix can make.

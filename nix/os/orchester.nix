@@ -1,6 +1,11 @@
 # orchester on the node: the daemon as a user of its own and the helper as
 # root (orchester.md §16, D19.2).
-{ pkgs, orchester, ... }:
+{
+  config,
+  pkgs,
+  orchester,
+  ...
+}:
 let
   user = "orchester";
   uid = 900;
@@ -44,6 +49,7 @@ in
     inherit user uid;
     ip = "${pkgs.iproute2}/bin/ip";
     nft = "${pkgs.nftables}/bin/nft";
+    journalctl = "${config.systemd.package}/bin/journalctl";
   };
 
   # Not `StateDirectory` of the daemon alone: the node is set up in there
