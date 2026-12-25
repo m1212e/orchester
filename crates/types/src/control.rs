@@ -126,6 +126,8 @@ pub enum ControlRequest {
         replica: u32,
         name: String,
     },
+    /// Asks how orchester-os updates itself (D19.8).
+    OsUpdates,
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -242,6 +244,10 @@ pub enum ControlResponse {
         volumes: Vec<VolumeEntry>,
     },
     VolumeRemoved,
+    /// The policy, the releases and the nodes (D19.8).
+    OsUpdates {
+        status: crate::OsUpdateStatus,
+    },
 }
 
 /// The data of a volume on a node, as `orchester volumes list` shows it.

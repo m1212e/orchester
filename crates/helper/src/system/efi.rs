@@ -48,12 +48,6 @@ pub fn secure_boot() -> bool {
     variable("SecureBoot", GLOBAL).as_deref() == Some(&[1])
 }
 
-/// Whether systemd-boot still counts the starts of the running version: it
-/// goes back to the one before if they fail.
-pub fn counting() -> bool {
-    path("LoaderBootCountPath", LOADER).exists()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

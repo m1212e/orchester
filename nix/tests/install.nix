@@ -150,7 +150,8 @@
 
       with subtest("the stick stays in, and the server still starts from its disk"):
         machine.succeed("touch /var/lib/marker && sync")
-        machine.execute("systemctl reboot", check_return=False)
+        # In the background: the restart must not cut off output the driver waits for.
+        machine.succeed("systemctl reboot > /dev/console 2>&1 &")
         machine.connected = False
         machine.wait_for_unit("orchester.service")
         machine.succeed("test -e /var/lib/marker")

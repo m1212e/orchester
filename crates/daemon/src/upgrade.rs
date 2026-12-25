@@ -78,16 +78,38 @@ pub(crate) fn may_start(
     own: iroh::PublicKey,
     target: &str,
 ) -> bool {
-    if !order.contains(&own) {
-        return false;
-    }
-    order.iter().take_while(|node| **node != own).all(|node| {
+    let done = |node| {
         reports
-            .get(node)
+            .get(&node)
             .is_some_and(|report| report.version == target)
-            || liveness(*node) == types::Liveness::Dead
-            || asleep(*node)
-    })
+    };
+    is_turn(order, done, liveness, asleep, own)
+}
+
+/// Whether every node before `own` in `order` is `done`, `Dead` or asleep.
+/// Pure.
+fn is_turn(
+    order: &[iroh::PublicKey],
+    done: impl Fn(iroh::PublicKey) -> bool,
+    liveness: impl Fn(iroh::PublicKey) -> types::Liveness,
+    asleep: impl Fn(iroh::PublicKey) -> bool,
+    own: iroh::PublicKey,
+) -> bool {
+    order.contains(&own)
+        && order
+            .iter()
+            .take_while(|node| **node != own)
+            .all(|node| done(*node) || liveness(*node) == types::Liveness::Dead || asleep(*node))
+}
+
+/// The members that take part in an upgrade of the binary: those that run
+/// orchester-os get theirs with the system (D19.8).
+fn without_os_nodes<T>(
+    mut members: Vec<iroh::PublicKey>,
+    os_reports: &std::collections::BTreeMap<iroh::PublicKey, T>,
+) -> Vec<iroh::PublicKey> {
+    members.retain(|member| !os_reports.contains_key(member));
+    members
 }
 
 /// What this node does about the published upgrade.
@@ -625,7 +647,7 @@ impl Upgrader {
     /// Whether every node before this one in the upgrade's order runs the
     /// target, and this node sees a majority.
     async fn my_turn(&self, upgrade: &state::UpgradeInfo) -> anyhow::Result<bool> {
-        let members = crate::health::member_ids(&self.node.registry).await?;
+        let members = self.upgrading_members().await?;
         let order = crate::scheduler::owner::rendezvous_order(&upgrade.op.0, &members);
         let reports = self.node.registry.version_reports().await?;
         let turn = {
@@ -644,6 +666,14 @@ impl Upgrader {
             )
         };
         Ok(turn && self.node.sees_majority().await?)
+    }
+
+    async fn upgrading_members(&self) -> anyhow::Result<Vec<iroh::PublicKey>> {
+        let members = crate::health::member_ids(&self.node.registry).await?;
+        Ok(without_os_nodes(
+            members,
+            &self.node.registry.os_reports().await?,
+        ))
     }
 
     /// [`Self::install`], with the marker that gives the new binary 60 s
@@ -726,7 +756,7 @@ impl Upgrader {
         if !self.paths.previous.exists() {
             return Ok(());
         }
-        let members = crate::health::member_ids(&self.node.registry).await?;
+        let members = self.upgrading_members().await?;
         let reports = self.node.registry.version_reports().await?;
         let everywhere = members.iter().all(|member| {
             reports
@@ -869,6 +899,20 @@ mod tests {
             rollback,
             published: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_binary_upgrade_does_not_wait_for_os_nodes() {
+        let os_nodes = BTreeMap::from([(node(1), ())]);
+
+        let order = without_os_nodes(vec![node(1), node(2), node(3)], &os_nodes);
+        assert_eq!(order, [node(2), node(3)]);
+
+        // The image brings its own binary, which stays at 1.0.0.
+        let reports = BTreeMap::from([report(1, "1.0.0"), report(2, "2.0.0")]);
+        let alive = |_| Liveness::Alive;
+        let awake = |_| false;
+        assert!(may_start(&order, &reports, alive, awake, node(3), "2.0.0"));
     }
 
     #[test]

@@ -121,6 +121,8 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
     fn upgrade_status(
         &self,
     ) -> impl Future<Output = anyhow::Result<Vec<types::VersionEntry>>> + Send;
+    /// How orchester-os updates itself (D19.8).
+    fn os_updates(&self) -> impl Future<Output = anyhow::Result<types::OsUpdateStatus>> + Send;
     /// The applied cluster config (D14.3).
     fn cluster_config(&self) -> Option<types::ClusterConfig>;
     /// Wakes a member (D14.5).
@@ -188,6 +190,10 @@ impl Cluster for Node {
 
     async fn upgrade_status(&self) -> anyhow::Result<Vec<types::VersionEntry>> {
         crate::upgrade::status(&self.registry).await
+    }
+
+    async fn os_updates(&self) -> anyhow::Result<types::OsUpdateStatus> {
+        crate::os_update::status(&self.registry, &self.state.snapshot()).await
     }
 
     fn secrets_key(&self) -> (u32, Option<String>) {
@@ -334,6 +340,10 @@ impl Cluster for Node {
             },
             ObjectKey::ClusterConfig => match &snapshot.cluster_config {
                 Some(config) => (config.seq, true),
+                None => (0, false),
+            },
+            ObjectKey::OsUpdates => match &snapshot.os_updates {
+                Some(info) => (info.seq, info.policy.is_some()),
                 None => (0, false),
             },
             ObjectKey::Secret(path) => {
@@ -770,6 +780,12 @@ pub(crate) async fn respond(
                 message: format!("{e:#}"),
             },
         },
+        ControlRequest::OsUpdates => match cluster.os_updates().await {
+            Ok(status) => ControlResponse::OsUpdates { status },
+            Err(e) => ControlResponse::Error {
+                message: format!("{e:#}"),
+            },
+        },
         ControlRequest::ClusterConfig => ControlResponse::ClusterConfig {
             config: cluster.cluster_config(),
         },
@@ -1012,6 +1028,15 @@ pub async fn add_blob(path: &Path, file: &Path) -> anyhow::Result<([u8; 32], u64
 pub async fn upgrade_status(path: &Path) -> anyhow::Result<Vec<types::VersionEntry>> {
     match request(path, &ControlRequest::UpgradeStatus).await? {
         ControlResponse::UpgradeStatus { nodes } => Ok(nodes),
+        response => unexpected(response),
+    }
+}
+
+/// Asks the daemon listening on `path` how orchester-os updates itself
+/// (D19.8).
+pub async fn os_updates(path: &Path) -> anyhow::Result<types::OsUpdateStatus> {
+    match request(path, &ControlRequest::OsUpdates).await? {
+        ControlResponse::OsUpdates { status } => Ok(status),
         response => unexpected(response),
     }
 }
@@ -1320,7 +1345,8 @@ pub(crate) mod tests {
                 | ObjectKey::SecretsKey
                 | ObjectKey::Secret(_)
                 | ObjectKey::Upgrade
-                | ObjectKey::ClusterConfig => (0, false),
+                | ObjectKey::ClusterConfig
+                | ObjectKey::OsUpdates => (0, false),
             }
         }
 
@@ -1420,6 +1446,10 @@ pub(crate) mod tests {
 
         async fn upgrade_status(&self) -> anyhow::Result<Vec<types::VersionEntry>> {
             Ok(Vec::new())
+        }
+
+        async fn os_updates(&self) -> anyhow::Result<types::OsUpdateStatus> {
+            anyhow::bail!("no registry")
         }
 
         fn cluster_config(&self) -> Option<types::ClusterConfig> {

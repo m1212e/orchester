@@ -51,6 +51,10 @@ const NET_PREFIX: &[u8] = b"net/";
 const VERSION_PREFIX: &[u8] = b"version/";
 /// Each node's power report (D14.2), as `types::PowerReport`.
 const POWER_PREFIX: &[u8] = b"power/";
+/// What each node that runs orchester-os says about it (D19.8).
+const OS_PREFIX: &[u8] = b"os/";
+/// The releases of orchester-os, each under its version (D19.8).
+const OS_RELEASE_PREFIX: &[u8] = b"os-release/";
 /// Machines that wait for approval (D19.3).
 const PENDING_PREFIX: &[u8] = b"pending/";
 
@@ -1100,6 +1104,110 @@ impl NodeRegistry {
         self.events_under(VERSION_PREFIX).await
     }
 
+    /// Records what this node says about its orchester-os (D19.8).
+    pub(crate) async fn report_os(&self, report: &types::OsReport) -> anyhow::Result<()> {
+        let node_id = PublicKey::from_bytes(&report.node_id)?;
+        self.set_own(
+            prefixed_key(OS_PREFIX, &node_id),
+            postcard::to_stdvec(report)?,
+        )
+        .await
+    }
+
+    /// The members that run orchester-os: each report counts only if the
+    /// node it names wrote it and is a member, like
+    /// [`NodeRegistry::version_reports`].
+    pub(crate) async fn os_reports(&self) -> anyhow::Result<BTreeMap<PublicKey, types::OsReport>> {
+        Ok(self.known_os_reports().await?.0)
+    }
+
+    /// [`NodeRegistry::os_reports`], or `None` while a member's newest one is
+    /// still on its way: without it that node would seem not to exist.
+    pub(crate) async fn all_os_reports(
+        &self,
+    ) -> anyhow::Result<Option<BTreeMap<PublicKey, types::OsReport>>> {
+        let (reports, missing) = self.known_os_reports().await?;
+        Ok((!missing).then_some(reports))
+    }
+
+    /// The reports whose content is here, and whether one of a member is not.
+    async fn known_os_reports(
+        &self,
+    ) -> anyhow::Result<(BTreeMap<PublicKey, types::OsReport>, bool)> {
+        let query = Query::key_prefix(OS_PREFIX).build();
+        let mut entries = std::pin::pin!(self.doc.get_many(query).await?);
+        let mut reports = BTreeMap::new();
+        let mut missing = false;
+        while let Some(entry) = entries.next().await.transpose()? {
+            let Some(reporter) = node_of_key(OS_PREFIX, entry.key()) else {
+                continue;
+            };
+            if entry.author() != author_of(reporter) {
+                tracing::debug!(node_id = %reporter, "ignoring an OS report written by another node");
+                continue;
+            }
+            if !self.is_member(reporter).await? {
+                continue;
+            }
+            let Ok(bytes) = self.blobs.blobs().get_bytes(entry.content_hash()).await else {
+                missing = true;
+                continue;
+            };
+            match postcard::from_bytes::<types::OsReport>(&bytes) {
+                Ok(report) if report.node_id == *reporter.as_bytes() => {
+                    reports.insert(reporter, report);
+                }
+                Ok(_) => {
+                    tracing::debug!(node_id = %reporter, "ignoring an OS report about another node")
+                }
+                Err(e) => tracing::debug!(error = %e, "skipping an invalid OS report"),
+            }
+        }
+        Ok((reports, missing))
+    }
+
+    /// Records a release of orchester-os, a `SignedManifest` (D19.8).
+    pub(crate) async fn add_os_release(
+        &self,
+        version: &semver::Version,
+        manifest: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        self.set_own(os_release_key(version), manifest).await
+    }
+
+    /// The releases of orchester-os the release key signed, oldest first
+    /// (D19.8).
+    pub(crate) async fn os_releases(&self) -> anyhow::Result<Vec<crate::os_update::Release>> {
+        let entries = self.entries_under(OS_RELEASE_PREFIX).await?;
+        Ok(crate::os_update::releases(
+            entries.into_iter().map(|(_, _, manifest)| manifest),
+            &helper::release::release_key(),
+        ))
+    }
+
+    /// The signed manifest of `release`, for the helper (D19.8).
+    pub(crate) async fn signed_os_release(
+        &self,
+        release: &crate::os_update::Release,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let entries = self.entries_at(&os_release_key(&release.version)).await?;
+        let is_release = |entry: &Vec<u8>| {
+            helper::release::SignedManifest::from_bytes(entry)
+                .and_then(|signed| signed.verify(&helper::release::release_key()))
+                .is_ok_and(|manifest| manifest == release.manifest)
+        };
+        Ok(entries
+            .into_iter()
+            .map(|(_, manifest)| manifest)
+            .find(is_release))
+    }
+
+    /// Removes a release this node recorded (D19.8).
+    pub(crate) async fn delete_os_release(&self, version: &semver::Version) -> anyhow::Result<()> {
+        self.doc.del(self.author, os_release_key(version)).await?;
+        Ok(())
+    }
+
     /// Records this node's power report (D14.2).
     pub(crate) async fn report_power(&self, report: &types::PowerReport) -> anyhow::Result<()> {
         let node_id = PublicKey::from_bytes(&report.node_id)?;
@@ -1585,6 +1693,10 @@ fn node_of_key(prefix: &[u8], key: &[u8]) -> Option<PublicKey> {
         .ok()?
         .parse()
         .ok()
+}
+
+fn os_release_key(version: &semver::Version) -> Vec<u8> {
+    [OS_RELEASE_PREFIX, version.to_string().as_bytes()].concat()
 }
 
 fn prefixed_key(prefix: &[u8], node_id: &PublicKey) -> Vec<u8> {
@@ -2284,6 +2396,37 @@ pub(crate) mod tests {
             .unwrap();
 
         assert!(registry.reported_addrs(node.id()).await.unwrap().is_empty());
+    }
+
+    /// Between its entry and its content, a node must not seem to be gone:
+    /// the next one would take its turn.
+    #[tokio::test]
+    async fn an_os_report_on_its_way_is_missed() {
+        let node = test_node().await;
+        node.found(&root_key());
+        let registry = node.registry().await;
+        assert!(registry.all_os_reports().await.unwrap().unwrap().is_empty());
+        let report = types::OsReport {
+            node_id: *node.id().as_bytes(),
+            version: "1.0.0".into(),
+            state: types::OsState::Running,
+            since: 0,
+            tpm: false,
+            secure_boot: false,
+            encrypted: false,
+        };
+        registry.report_os(&report).await.unwrap();
+        assert_eq!(registry.all_os_reports().await.unwrap().unwrap().len(), 1);
+
+        let key = prefixed_key(OS_PREFIX, &node.id());
+        let hash = iroh_blobs::Hash::new(b"not here");
+        registry
+            .doc
+            .set_hash(author_of(node.id()), key, hash, 8)
+            .await
+            .unwrap();
+        assert!(registry.all_os_reports().await.unwrap().is_none());
+        assert!(registry.os_reports().await.unwrap().is_empty());
     }
 
     #[tokio::test]

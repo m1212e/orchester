@@ -138,6 +138,8 @@ in
     "nft_ct"
     "nft_fib_inet"
     "nft_masq"
+    "nft_nat"
+    "nft_numgen"
     "nft_reject_inet"
     # To read and write the ESP.
     "nls_cp437"
