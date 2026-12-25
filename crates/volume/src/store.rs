@@ -3,7 +3,7 @@
 //! to it) and `position` (up to which write it has everything on disk).
 
 use anyhow::Context;
-use nix::fcntl::{FallocateFlags, Flock, FlockArg, fallocate};
+use nix::fcntl::{Flock, FlockArg};
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::fs::FileExt;
@@ -11,6 +11,18 @@ use std::path::{Path, PathBuf};
 
 use crate::Position;
 use crate::wire::CHUNK;
+
+#[cfg(target_os = "linux")]
+fn punch_hole(file: &File, offset: u64, len: u64) -> nix::Result<()> {
+    use nix::fcntl::{FallocateFlags, fallocate};
+    let mode = FallocateFlags::FALLOC_FL_PUNCH_HOLE | FallocateFlags::FALLOC_FL_KEEP_SIZE;
+    fallocate(file, mode, offset as i64, len as i64)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn punch_hole(_: &File, _: u64, _: u64) -> nix::Result<()> {
+    Err(nix::errno::Errno::EOPNOTSUPP)
+}
 
 pub struct Store {
     dir: PathBuf,
@@ -86,8 +98,7 @@ impl Store {
 
     /// Empties a part and gives its space back.
     pub fn clear(&self, offset: u64, len: u64) -> std::io::Result<()> {
-        let mode = FallocateFlags::FALLOC_FL_PUNCH_HOLE | FallocateFlags::FALLOC_FL_KEEP_SIZE;
-        match fallocate(&*self.disk, mode, offset as i64, len as i64) {
+        match punch_hole(&self.disk, offset, len) {
             Ok(()) => Ok(()),
             // Not every file system has holes.
             Err(nix::errno::Errno::EOPNOTSUPP) => {

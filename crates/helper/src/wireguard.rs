@@ -9,6 +9,11 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use wireguard_control::{Backend, Device, DeviceUpdate, InterfaceName, Key, PeerConfigBuilder};
 
+#[cfg(target_os = "linux")]
+const BACKEND: Backend = Backend::Kernel;
+#[cfg(not(target_os = "linux"))]
+const BACKEND: Backend = Backend::Userspace;
+
 /// The WireGuard interface.
 pub const WG: &str = "orchwg0";
 
@@ -139,7 +144,7 @@ pub async fn configure(config: DeviceConfig) -> anyhow::Result<()> {
         DeviceUpdate::new()
             .set_private_key(Key(base.private_key))
             .set_listen_port(base.port)
-            .apply(&interface(), Backend::Kernel)
+            .apply(&interface(), BACKEND)
     })
     .await
     .map_err(|e| {
@@ -157,7 +162,7 @@ pub async fn configure(config: DeviceConfig) -> anyhow::Result<()> {
     // (each node picks its path on its own): loose reverse path checks.
     crate::net::enable_sysctl_value(&format!("/proc/sys/net/ipv4/conf/{WG}/rp_filter"), "2")?;
     blocking(move || {
-        let current = Device::get(&interface(), Backend::Kernel)?;
+        let current = Device::get(&interface(), BACKEND)?;
         let wanted: BTreeSet<[u8; 32]> = config.peers.iter().map(|p| p.public_key).collect();
         let mut update = DeviceUpdate::new();
         for peer in &current.peers {
@@ -177,7 +182,7 @@ pub async fn configure(config: DeviceConfig) -> anyhow::Result<()> {
             }
             update = update.add_peer(builder);
         }
-        update.apply(&interface(), Backend::Kernel)
+        update.apply(&interface(), BACKEND)
     })
     .await
     .map_err(|e| anyhow::anyhow!("Could not configure {WG}: {e}"))
@@ -186,7 +191,7 @@ pub async fn configure(config: DeviceConfig) -> anyhow::Result<()> {
 /// Each peer's key, last handshake (seconds since the epoch), and bytes
 /// received and sent.
 pub async fn status() -> anyhow::Result<Vec<([u8; 32], Option<u64>, u64, u64)>> {
-    let device = blocking(|| Device::get(&interface(), Backend::Kernel))
+    let device = blocking(|| Device::get(&interface(), BACKEND))
         .await
         .map_err(|e| anyhow::anyhow!("Could not read {WG}: {e}"))?;
     Ok(device

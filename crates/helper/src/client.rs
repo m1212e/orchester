@@ -118,6 +118,10 @@ async fn request_socket(
 ) -> anyhow::Result<std::os::fd::OwnedFd> {
     use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    #[cfg(target_os = "linux")]
+    let flags = MsgFlags::MSG_CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = MsgFlags::empty();
     let Responses { stream } = Responses::open(socket, request).await?;
     let mut bytes = Vec::new();
     let mut passed: Option<OwnedFd> = None;
@@ -137,13 +141,8 @@ async fn request_socket(
         let received = stream.try_io(tokio::io::Interest::READABLE, || {
             let mut iov = [std::io::IoSliceMut::new(&mut buffer)];
             let mut space = nix::cmsg_space!([RawFd; 1]);
-            let message = recvmsg::<()>(
-                stream.as_raw_fd(),
-                &mut iov,
-                Some(&mut space),
-                MsgFlags::MSG_CMSG_CLOEXEC,
-            )
-            .map_err(std::io::Error::from)?;
+            let message = recvmsg::<()>(stream.as_raw_fd(), &mut iov, Some(&mut space), flags)
+                .map_err(std::io::Error::from)?;
             let mut fds = Vec::new();
             for control in message.cmsgs().map_err(std::io::Error::from)? {
                 if let ControlMessageOwned::ScmRights(received) = control {

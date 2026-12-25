@@ -500,6 +500,21 @@ pub struct HelperContainerSpec {
     pub labels: BTreeMap<String, String>,
 }
 
+/// Checks a container id: a namespace of orchester's own and a name that
+/// is one segment of a space path.
+pub fn validate_id(id: &HelperContainerId) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        id.namespace().starts_with("orchester-"),
+        "not an orchester namespace"
+    );
+    anyhow::ensure!(
+        types::is_valid_segment(&id.name),
+        "{:?} is not a valid container name",
+        id.name
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

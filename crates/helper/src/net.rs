@@ -322,7 +322,7 @@ async fn make_container_network(
     gateway: Ipv4Addr,
     v6: Option<(Ipv6Addr, Ipv6Addr)>,
 ) -> anyhow::Result<PathBuf> {
-    crate::containerd::validate_id(id)?;
+    crate::protocol::validate_id(id)?;
     validate_container_network(address, gateway)?;
     delete_container_network(id).await?;
     let netns = netns_name(id);
@@ -458,7 +458,7 @@ async fn make_container_network(
 /// Removes the container's network namespace and veth pair; nothing to
 /// remove is no error.
 pub async fn delete_container_network(id: &HelperContainerId) -> anyhow::Result<()> {
-    crate::containerd::validate_id(id)?;
+    crate::protocol::validate_id(id)?;
     let host = host_interface(id);
     if link_exists(&host) {
         ip(&["link", "del", &host]).await?;

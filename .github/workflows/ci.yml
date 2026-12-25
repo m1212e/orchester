@@ -37,6 +37,21 @@ jobs:
       - uses: taiki-e/install-action@just
       - run: just e2e
 
+  # The CLI also runs on macOS, without what only a node does.
+  macos:
+    runs-on: macos-latest
+    needs: check
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: brew install protobuf
+      - run: cargo clippy -p orchester -- -D warnings
+      - run: cargo build -p orchester && target/debug/orchester validate examples/shop
+
   # The node image (orchester.md §27). Does nothing until D19.1 adds nix/.
   os:
     runs-on: ubuntu-latest
