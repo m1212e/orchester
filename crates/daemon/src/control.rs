@@ -266,6 +266,12 @@ impl Cluster for Node {
     }
 
     async fn submit_operation(&self, operation: &SignedOperation) -> anyhow::Result<OpHash> {
+        // Not a rule of the state: two nodes could take conflicting
+        // deployments at the same time. The nodes cope with that.
+        let (_, content) = operation.verify()?;
+        if let Some(conflict) = crate::net::ports::conflict(&self.state.snapshot(), &content) {
+            anyhow::bail!("{conflict}");
+        }
         self.state.submit(operation).await
     }
 

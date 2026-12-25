@@ -33,6 +33,8 @@ pub struct MockContainerRuntime {
     volumes: Arc<Mutex<Vec<RuntimeVolume>>>,
     /// Images whose pull fails.
     missing: Arc<Mutex<Vec<String>>>,
+    /// Images in whose containers every command fails.
+    broken: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockContainerRuntime {
@@ -66,6 +68,22 @@ impl MockContainerRuntime {
             .lock()
             .expect("missing lock is not poisoned")
             .push(image.to_owned());
+    }
+
+    /// Makes every command run in a container of `image` exit with 1.
+    pub fn break_image(&self, image: &str) {
+        self.broken
+            .lock()
+            .expect("broken lock is not poisoned")
+            .push(image.to_owned());
+    }
+
+    /// The image the container was last created from.
+    pub fn image_of(&self, id: &ContainerId) -> Option<String> {
+        self.calls().into_iter().rev().find_map(|call| match call {
+            Call::Create(created, spec) if created == *id => Some(spec.image),
+            _ => None,
+        })
     }
 
     fn held(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, RuntimeContainer>> {
@@ -160,6 +178,7 @@ impl ContainerRuntime for MockContainerRuntime {
     fn stop_container<'a>(
         &'a self,
         id: &'a ContainerId,
+        _grace: std::time::Duration,
     ) -> BoxFuture<'a, Result<(), RuntimeError>> {
         Box::pin(async move {
             self.record(Call::Stop(id.clone()));
@@ -187,6 +206,20 @@ impl ContainerRuntime for MockContainerRuntime {
         Box::pin(async move {
             self.record(Call::Logs(id.clone()));
             Ok(Box::pin(EmptyLog) as LogStream)
+        })
+    }
+
+    fn exec<'a>(
+        &'a self,
+        id: &'a ContainerId,
+        _command: &'a [String],
+    ) -> BoxFuture<'a, Result<u32, RuntimeError>> {
+        Box::pin(async move {
+            let broken = self.broken.lock().expect("broken lock is not poisoned");
+            let image = self.image_of(id);
+            Ok(u32::from(
+                image.is_some_and(|image| broken.contains(&image)),
+            ))
         })
     }
 

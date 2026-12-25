@@ -2,7 +2,7 @@
 //! (D6.2), behind a trait so tests use a fake. The daemon sends only the
 //! `…Dual` requests, which carry the IPv6 counterparts too (D6.9).
 
-use helper::protocol::{HelperContainerId, PeerPath, WgPeerDual, WgPrivateKey};
+use helper::protocol::{HelperContainerId, PeerPath, PublishedPorts, WgPeerDual, WgPrivateKey};
 use helper::{HelperRequest, HelperResponse};
 use ipnet::Ipv6Net;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -94,6 +94,7 @@ pub(crate) struct Rules {
     pub(crate) allowed: Allowed,
     pub(crate) allowed_v6: AllowedV6,
     pub(crate) egress: EgressRules,
+    pub(crate) published: Option<PublishedPorts>,
 }
 
 /// [`NetHost`] by way of the helper listening on `socket`.
@@ -178,10 +179,25 @@ impl NetHost for HelperNet {
 
     fn apply_isolation(&self, rules: Rules) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async move {
-            self.ask_done(&HelperRequest::ApplyIsolation {
-                allowed: rules.allowed,
-                allowed_v6: rules.allowed_v6,
-                egress: rules.egress,
+            let Rules {
+                allowed,
+                allowed_v6,
+                egress,
+                published,
+            } = rules;
+            // A helper of an earlier version knows only the second.
+            self.ask_done(&match published {
+                Some(published) => HelperRequest::ApplyIsolationWithPorts {
+                    allowed,
+                    allowed_v6,
+                    egress,
+                    published,
+                },
+                None => HelperRequest::ApplyIsolation {
+                    allowed,
+                    allowed_v6,
+                    egress,
+                },
             })
             .await
         })

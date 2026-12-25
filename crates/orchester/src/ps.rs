@@ -135,6 +135,9 @@ fn status_column(entry: &ContainerEntry) -> String {
         ContainerStatus::Stopped => "Stopped",
         ContainerStatus::Failed => "Failed",
         ContainerStatus::Unknown => "Unknown",
+        ContainerStatus::Starting => "Starting",
+        ContainerStatus::Unhealthy => "Unhealthy",
+        ContainerStatus::Stopping => "Stopping",
     };
     match message {
         Some(message) => format!("{status}: {message}"),

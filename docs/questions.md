@@ -434,3 +434,16 @@ Format:
 - Options: (a) a spec is stored as one JSON text inside the operation, and default values are left out: fields can be added later without a migration, and a spec that does not use them keeps its hash, so an upgrade restarts nothing. Deployments made before this have to be deployed once more, as with Q89; (b) a new `Deploy` variant for each change. I'd pick (a), before anything productive stores a deployment.
 - Decided provisionally: (a).
 - Answer: (Felix)
+
+## Q96 — D8 — What `host` and `expose` do
+- Context: Both fields of `port(…)` were read and ignored, and the design names them without saying what they do.
+- Options: (a) `host: 8000` opens port 8000 on the nodes that run a replica, and two containers with the same one run on different nodes. `expose: true` opens the port on every node of the cluster; a node without a replica passes connections on over the overlay, and the container then sees that node as the client. Nobody else can have an exposed port, so a node refuses such a deployment. A port another program on the node serves stays with that program, and `ps` says so. `protocol: Protocol::Udp` for UDP; (b) `expose` only as a note for a firewall. I'd pick (a).
+- Decided provisionally: (a).
+- Answer: (Felix)
+
+## Q97 — D8 — How a deployment replaces replicas
+- Context: Every node replaced its replicas as soon as it saw a new version, so a deployment took all of them down at once, and a version that does not work took the service down. Health checks were read and ignored.
+- Options: (a) `health_check` (HTTP, TCP or a command) on the container, a proxy's check as the default. One that fails gets no connections and starts again (`restart: false` leaves it). A replica that works is replaced only when those before it run the new version and all others are ready, `parallel_updates` (1) at a time; one without a health check is ready after 10 s. A version that does not work stops at the first replica. Before a replica ends, its name and ports stop leading to it for 7 s; it then has `stop_seconds` (10) after SIGTERM; (b) leave this to the user. I'd pick (a).
+- Also: `restart: Restart::OnFailure` or `Never` for jobs. A job that was interrupted runs again, one that ended does not, except on another node after its own is lost. `share_node: true` lets replicas share a node when no other has room; without it the rule stays that they never do. Changing `replicas`, `pin`, `proxy`, `health_check` and the like restarts nothing.
+- Decided provisionally: (a).
+- Answer: (Felix)
