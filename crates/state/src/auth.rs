@@ -134,11 +134,17 @@ pub fn touched_spaces(operation: &Operation) -> Vec<SpacePath> {
 }
 
 /// Whether an operation needs the `host-access` right on top of its own
-/// (§7): host ports, exposed ports and proxy backends.
+/// (§7): host ports, exposed ports, directories of the node and proxy
+/// backends.
 pub fn needs_host_access(operation: &Operation) -> bool {
     match operation {
         Operation::Deploy { containers, .. } => containers.iter().any(|container| {
             container.spec.backend.is_some()
+                || container
+                    .spec
+                    .volumes
+                    .iter()
+                    .any(|volume| volume.host_path.is_some())
                 || container
                     .spec
                     .ports

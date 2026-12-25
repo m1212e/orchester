@@ -1,7 +1,9 @@
 //! The node's container runtime: containerd through the privileged helper
 //! (§16, D7.4). Each call is one helper request.
 
-use helper::protocol::{HelperContainerId, HelperContainerSpec};
+use helper::protocol::{
+    HelperContainerId, HelperContainerSpec, HelperMounts, HelperVolume, VolumeSource,
+};
 use helper::{HelperRequest, HelperResponse};
 use n0_future::Stream;
 use std::path::PathBuf;
@@ -10,7 +12,7 @@ use std::task::{Context, Poll};
 use tokio::sync::mpsc;
 use types::{
     BoxFuture, ContainerId, ContainerRuntime, ContainerStatus, LogStream, RunSpec,
-    RuntimeContainer, RuntimeError,
+    RuntimeContainer, RuntimeError, RuntimeVolume,
 };
 
 /// How long a container may take to stop after SIGTERM before it is
@@ -75,6 +77,30 @@ fn helper_id(id: &ContainerId) -> Result<HelperContainerId, RuntimeError> {
     })
 }
 
+/// What the container sees besides its image.
+fn mounts(spec: &RunSpec) -> HelperMounts {
+    HelperMounts {
+        volumes: spec
+            .volumes
+            .iter()
+            .map(|volume| HelperVolume {
+                name: volume.name.clone(),
+                target: volume.target.clone(),
+                read_only: volume.read_only,
+                source: match &volume.host_path {
+                    Some(path) => VolumeSource::HostPath(path.clone()),
+                    None => VolumeSource::Managed,
+                },
+            })
+            .collect(),
+        files: spec
+            .files
+            .iter()
+            .map(|(path, contents)| (path.clone(), contents.clone()))
+            .collect(),
+    }
+}
+
 /// Turns the helper's `LogLine`s into a stream.
 struct LogLines(mpsc::Receiver<Result<String, RuntimeError>>);
 
@@ -106,22 +132,27 @@ impl ContainerRuntime for HelperRuntime {
                     id.0
                 )));
             }
-            self.ask_done(HelperRequest::CreateContainer {
-                id: HelperContainerId {
-                    space: spec.space.clone(),
-                    name: spec.name.clone(),
-                    replica: spec.replica,
-                },
-                spec: HelperContainerSpec {
-                    image: spec.image.clone(),
-                    command: spec.command.clone(),
-                    env: spec.env.clone(),
-                    memory_mb: spec.memory_mb,
-                    cpu_millicores: spec.cpu_millicores,
-                    network: spec.network,
-                    resolv_conf: spec.resolv_conf.clone(),
-                    labels: spec.labels.clone(),
-                },
+            let id = HelperContainerId {
+                space: spec.space.clone(),
+                name: spec.name.clone(),
+                replica: spec.replica,
+            };
+            let mounts = mounts(spec);
+            let spec = HelperContainerSpec {
+                image: spec.image.clone(),
+                command: spec.command.clone(),
+                env: spec.env.clone(),
+                memory_mb: spec.memory_mb,
+                cpu_millicores: spec.cpu_millicores,
+                network: spec.network,
+                resolv_conf: spec.resolv_conf.clone(),
+                labels: spec.labels.clone(),
+            };
+            // A helper of an earlier version knows only the first.
+            self.ask_done(if mounts == HelperMounts::default() {
+                HelperRequest::CreateContainer { id, spec }
+            } else {
+                HelperRequest::CreateWithMounts { id, spec, mounts }
             })
             .await
         })
@@ -236,6 +267,36 @@ impl ContainerRuntime for HelperRuntime {
         })
     }
 
+    fn list_volumes(&self) -> BoxFuture<'_, Result<Vec<RuntimeVolume>, RuntimeError>> {
+        Box::pin(async move {
+            match self.ask(&HelperRequest::ListVolumes).await? {
+                HelperResponse::Volumes { volumes } => Ok(volumes
+                    .into_iter()
+                    .map(|volume| RuntimeVolume {
+                        id: ContainerId::of(&volume.id.space, &volume.id.name, volume.id.replica),
+                        name: volume.name,
+                        modified_ms: volume.modified_ms,
+                    })
+                    .collect()),
+                other => Err(unexpected(&other)),
+            }
+        })
+    }
+
+    fn delete_volume<'a>(
+        &'a self,
+        id: &'a ContainerId,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<(), RuntimeError>> {
+        Box::pin(async move {
+            self.ask_done(HelperRequest::DeleteVolume {
+                id: helper_id(id)?,
+                name: name.to_owned(),
+            })
+            .await
+        })
+    }
+
     fn delete_container<'a>(
         &'a self,
         id: &'a ContainerId,
@@ -295,6 +356,8 @@ mod tests {
             memory_mb: Some(64),
             cpu_millicores: Some(500),
             network: true,
+            volumes: Vec::new(),
+            files: Default::default(),
             resolv_conf: Some("nameserver 10.213.1.1\n".into()),
             labels: Default::default(),
         }
@@ -311,6 +374,7 @@ mod tests {
             root_key: String::new(),
             ip: None,
             nft: None,
+            host_paths: Vec::new(),
         };
         let serving = socket.clone();
         let handler = recorder.clone();

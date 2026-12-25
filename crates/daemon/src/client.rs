@@ -244,7 +244,8 @@ pub fn access(request: &ControlRequest) -> Access {
         | ControlRequest::UpgradeStatus
         | ControlRequest::ClusterConfig
         | ControlRequest::PowerStates
-        | ControlRequest::PendingNodes => Access::AnySession,
+        | ControlRequest::PendingNodes
+        | ControlRequest::Volumes { .. } => Access::AnySession,
         // Costs power on another machine.
         ControlRequest::WakeNode { .. } => Access::Right {
             right: "nodes",
@@ -252,8 +253,9 @@ pub fn access(request: &ControlRequest) -> Access {
         },
         // Names a path on the node's disk.
         ControlRequest::AddBlob { .. } => Access::LocalOnly,
-        // Container output can hold secrets.
-        ControlRequest::Logs { container, .. } => Access::Right {
+        // Container output can hold secrets, and a volume deleted is gone.
+        ControlRequest::Logs { container, .. }
+        | ControlRequest::RemoveVolume { container, .. } => Access::Right {
             right: "deploy",
             space: Some(container.space.clone()),
         },

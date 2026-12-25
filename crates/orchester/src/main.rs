@@ -1,6 +1,7 @@
 mod approve;
 mod blob;
 mod cluster;
+mod connection;
 mod daemon;
 mod deploy;
 mod deployments;
@@ -32,6 +33,7 @@ mod status;
 mod token;
 mod undeploy;
 mod validate;
+mod volumes;
 
 use clap::{Args, Parser, Subcommand};
 use db::Db;
@@ -60,6 +62,7 @@ use crate::secrets::SecretsCommand;
 use crate::token::TokenCommand;
 use crate::undeploy::UndeployArgs;
 use crate::validate::ValidateArgs;
+use crate::volumes::VolumesCommand;
 
 #[derive(Parser)]
 #[command(name = "orchester", about = "Peer-to-peer container orchestrator")]
@@ -270,6 +273,11 @@ enum Commands {
         #[command(subcommand)]
         command: PinCommand,
     },
+    /// manage the data containers keep on nodes.
+    Volumes {
+        #[command(subcommand)]
+        command: VolumesCommand,
+    },
     /// manage secrets.
     Secrets {
         #[command(subcommand)]
@@ -384,6 +392,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Status => status::handle().await?,
         Commands::Logs { logs_args } => logs::handle(logs_args, &config).await?,
         Commands::Pin { command } => pin::handle(command, &config).await?,
+        Commands::Volumes { command } => volumes::handle(command, &config).await?,
         Commands::Secrets { command } => secrets::handle(command, &config).await?,
         Commands::Keys { command } => keys::handle(command, &config).await?,
         Commands::RootKey { command } => root_key_cmd::handle(command, &config).await?,

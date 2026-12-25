@@ -20,6 +20,12 @@ pub(crate) fn waiting_for_node(name: &str) -> String {
     format!("waiting for node {name}")
 }
 
+/// Why a replica whose data lies on a node that cannot take it now has no
+/// node.
+pub(crate) fn waiting_for_data(name: &str) -> String {
+    format!("waiting for node {name}, which has its volumes")
+}
+
 /// The replicas below each container's `replicas` in the live deployments
 /// in `space` (and the spaces below it; all with `None`), sorted by
 /// container path and replica. Pure.
@@ -34,7 +40,7 @@ pub(crate) fn entries(
     reports: &BTreeMap<PublicKey, NodeContainers>,
     names: &BTreeMap<PublicKey, String>,
     space: Option<&SpacePath>,
-    unplaced_reason: &dyn Fn(&Container) -> String,
+    unplaced_reason: &dyn Fn(&Container, u32) -> String,
     liveness: &dyn Fn(PublicKey) -> Liveness,
 ) -> Vec<ContainerEntry> {
     let placed: BTreeMap<(&ContainerPath, u32), &Placement> = placements
@@ -60,7 +66,7 @@ pub(crate) fn entries(
                 });
                 let message = match (placement, node) {
                     (None, _) => Some(NOT_PLACED_YET.to_owned()),
-                    (Some(_), None) => Some(unplaced_reason(container)),
+                    (Some(_), None) => Some(unplaced_reason(container, replica)),
                     (Some(placement), Some(node))
                         if placement.sticky && liveness(node) == Liveness::Dead =>
                     {
@@ -91,7 +97,7 @@ pub(crate) fn entries(
 }
 
 /// Whether `space` is `parent` or lies below it.
-fn within(space: &SpacePath, parent: &SpacePath) -> bool {
+pub(crate) fn within(space: &SpacePath, parent: &SpacePath) -> bool {
     let (space, parent) = (space.as_str(), parent.as_str());
     space == parent
         || space
@@ -115,18 +121,8 @@ mod tests {
             space: root.parse().unwrap(),
             name: name.to_owned(),
             spec: ContainerSpec {
-                image: "registry:5000/orchester-test:1".to_owned(),
                 replicas,
-                volumes: Vec::new(),
-                env: Default::default(),
-                ports: Vec::new(),
-                resources: None,
-                pin: None,
-                proxy: None,
-                backend: None,
-                command: None,
-                power: None,
-                egress: Default::default(),
+                ..ContainerSpec::new("registry:5000/orchester-test:1")
             },
         };
         let mut snapshot = Snapshot::default();
@@ -183,7 +179,7 @@ mod tests {
             &reports,
             &names,
             None,
-            &|_| NOT_ENOUGH_NODES.to_owned(),
+            &|_, _| NOT_ENOUGH_NODES.to_owned(),
             &|_| Liveness::Alive,
         );
 
@@ -220,7 +216,7 @@ mod tests {
             &reports,
             &BTreeMap::new(),
             None,
-            &|_| String::new(),
+            &|_, _| String::new(),
             &|_| Liveness::Alive,
         );
 
@@ -241,7 +237,7 @@ mod tests {
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 Some(&space.parse().unwrap()),
-                &|_| String::new(),
+                &|_, _| String::new(),
                 &|_| Liveness::Alive,
             )
         };
@@ -267,7 +263,7 @@ mod tests {
             &BTreeMap::new(),
             &names,
             None,
-            &|_| String::new(),
+            &|_, _| String::new(),
             &|_| Liveness::Dead,
         );
 
@@ -291,7 +287,7 @@ mod tests {
             &BTreeMap::new(),
             &names,
             None,
-            &|_| String::new(),
+            &|_, _| String::new(),
             &|node| {
                 if node == self::node(1) {
                     Liveness::Suspect

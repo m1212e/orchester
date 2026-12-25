@@ -20,18 +20,13 @@ pub struct DeployArgs {
 }
 
 pub async fn handle(args: &DeployArgs, config: &AppConfig) -> anyhow::Result<()> {
-    let containers = match compose::evaluate(&args.path) {
-        Ok(containers) => containers,
-        Err(errors) => {
-            for error in &errors {
-                eprintln!("{error}");
-            }
-            anyhow::bail!(
-                "Not deployed: {} error(s) in the compose files",
-                errors.len()
-            )
-        }
-    };
+    let containers = evaluate(&args.path).context("Not deployed")?;
+    let unsupported = unsupported(&containers);
+    anyhow::ensure!(
+        unsupported.is_empty(),
+        "Not deployed: {}",
+        unsupported.join("\n")
+    );
     let root = root_of(&args.path)?;
 
     let (hash, status) = ops::submit(
@@ -53,6 +48,28 @@ pub async fn handle(args: &DeployArgs, config: &AppConfig) -> anyhow::Result<()>
     let version = hash.to_string();
     println!("Deployed {root} (version {})", &version[..8]);
     Ok(())
+}
+
+/// The containers the compose files under `path` describe. What is wrong
+/// with the files goes to stderr.
+pub(crate) fn evaluate(path: &Path) -> anyhow::Result<Vec<types::Container>> {
+    compose::evaluate(path).map_err(|errors| {
+        for error in &errors {
+            eprintln!("{error}");
+        }
+        anyhow::anyhow!("{} errors in {}", errors.len(), path.display())
+    })
+}
+
+/// What the containers ask for that this version of orchester cannot do.
+pub(crate) fn unsupported(containers: &[types::Container]) -> Vec<String> {
+    containers
+        .iter()
+        .filter_map(|container| {
+            let reason = container.spec.unsupported()?;
+            Some(format!("{}: {reason}", container.path()))
+        })
+        .collect()
 }
 
 /// The root space: the directory's name, as `compose::evaluate` takes it.

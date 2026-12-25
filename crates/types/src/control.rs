@@ -117,6 +117,15 @@ pub enum ControlRequest {
     PendingNodes,
     /// Makes the node of a join token (its text) a member (D19.3).
     AdmitNode { token: String },
+    /// Asks which volumes hold data, and on which nodes, in `space` and the
+    /// spaces below it, or everywhere.
+    Volumes { space: Option<SpacePath> },
+    /// Deletes the data of a volume on this node, for good.
+    RemoveVolume {
+        container: ContainerPath,
+        replica: u32,
+        name: String,
+    },
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -228,6 +237,23 @@ pub enum ControlResponse {
     NodeAdmitted {
         node_id: [u8; 32],
     },
+    /// Sorted by container, replica, name and node.
+    Volumes {
+        volumes: Vec<VolumeEntry>,
+    },
+    VolumeRemoved,
+}
+
+/// The data of a volume on a node, as `orchester volumes list` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeEntry {
+    pub container: ContainerPath,
+    pub replica: u32,
+    pub name: String,
+    pub node: [u8; 32],
+    pub node_name: Option<String>,
+    /// Whether a live deployment uses it.
+    pub in_use: bool,
 }
 
 /// Where a node stands in an upgrade (D12.3). Grows at the end.

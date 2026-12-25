@@ -74,6 +74,7 @@ async fn plan_once(
             tracker.liveness(member)
         }
     };
+    let homes = crate::volumes::Homes::new(&node.registry.reports().await?);
     let written = owner::plan(
         &snapshot,
         &placements,
@@ -84,6 +85,7 @@ async fn plan_once(
         tracker.sees_majority(&members),
         &names,
         &node_states,
+        &homes,
     );
     let asleep: Vec<PublicKey> = members
         .iter()
@@ -117,6 +119,7 @@ async fn plan_once(
             &names,
             &asleep,
             &node_states,
+            &homes,
         ) {
             crate::power::wake::wake(node, target, "a replica has nowhere else to run").await;
         }

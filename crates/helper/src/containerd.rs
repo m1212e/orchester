@@ -2,7 +2,8 @@
 //! (docs/findings/S3.md), in the namespace of each container's space.
 
 use crate::oci::{self, ImageConfig};
-use crate::protocol::{HelperContainer, HelperContainerId, HelperContainerSpec};
+use crate::protocol::{HelperContainer, HelperContainerId, HelperContainerSpec, HelperMounts};
+use crate::rootfs::Rootfs;
 use anyhow::{Context, bail};
 use containerd_client::{
     services::v1::{
@@ -25,16 +26,19 @@ use containerd_client::{
     to_any,
     tonic::{Code, Request, Status, transport::Channel},
     types::{
-        Platform,
+        Mount, Platform,
         transfer::{ImageStore, OciRegistry, RegistryResolver, UnpackConfiguration},
         v1::Status as TaskStatus,
     },
     with_namespace,
 };
 use oci_spec::image::{ImageConfiguration, ImageIndex, ImageManifest};
+use oci_spec::runtime::Spec;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use types::ContainerStatus;
 
@@ -44,6 +48,9 @@ pub const SOCKET: &str = "/run/containerd/containerd.sock";
 /// reads them for pulls through the transfer service; 1.7 ignores them).
 const HOSTS_DIR: &str = "/etc/containerd/certs.d";
 const SNAPSHOTTER: &str = "overlayfs";
+/// The label that keeps containerd from collecting something nothing refers
+/// to yet.
+const GC_ROOT: &str = "containerd.io/gc.root";
 const RUNTIME: &str = "io.containerd.runc.v2";
 const SPEC_TYPE: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
 const PROCESS_TYPE: &str = "types.containerd.io/opencontainers/runtime-spec/1/Process";
@@ -223,13 +230,16 @@ impl Containerd {
 
     /// Creates the container: its snapshot on top of the image (pulled into
     /// the space's namespace first, if it is not there yet) and its runtime
-    /// spec.
+    /// spec. `host_paths` are the directories of the node it may mount.
     pub async fn create(
         &self,
         id: &HelperContainerId,
         spec: &HelperContainerSpec,
+        mounts: &HelperMounts,
+        host_paths: &Arc<Vec<PathBuf>>,
     ) -> anyhow::Result<()> {
         validate(id, spec)?;
+        crate::volumes::validate(mounts)?;
         let namespace = id.namespace();
         if spec.network {
             let netns = oci::netns_path(id);
@@ -239,6 +249,7 @@ impl Containerd {
             );
         }
         let image = normalize_image(&spec.image);
+        let labels = spec.labels.clone();
         // The space's namespace may hold what a tag such as `latest` named
         // some time ago; `PullImage` just brought what it names now.
         let pulled = self.image_target(PULL_NAMESPACE, &image).await?;
@@ -255,7 +266,6 @@ impl Containerd {
                     .with_context(|| format!("{image} is missing after its pull"))?
             }
         };
-        let runtime_spec = oci::runtime_spec(id, spec, &ImageConfig::from_oci(&config))?;
         if let Some(resolv_conf) = &spec.resolv_conf {
             let path = oci::resolv_conf_path(id);
             if let Some(dir) = path.parent() {
@@ -265,47 +275,120 @@ impl Containerd {
         }
 
         let key = id.containerd_id();
-        let prepare = PrepareSnapshotRequest {
-            snapshotter: SNAPSHOTTER.into(),
-            key: key.clone(),
-            parent: chain_id(config.rootfs().diff_ids())?,
-            labels: Default::default(),
-        };
-        SnapshotsClient::new(self.channel.clone())
-            .prepare(with_namespace!(prepare, namespace))
-            .await
-            .map_err(|e| failed("prepare the snapshot of", id, &e))?;
+        let parent = chain_id(config.rootfs().diff_ids())?;
+        let rootfs = self.prepare_snapshot(id, parent).await?;
+        let made = async {
+            let image_config = ImageConfig::from_oci(&config);
+            let (id, spec, mounts) = (id.clone(), spec.clone(), mounts.clone());
+            let host_paths = Arc::clone(host_paths);
+            let runtime_spec = tokio::task::spawn_blocking(move || {
+                let rootfs = Rootfs::mount(&rootfs, &id.hash())?;
+                let user = rootfs.user(image_config.user.as_deref())?;
+                let mounts = crate::volumes::prepare(&id, &mounts, &rootfs, &user, &host_paths)?;
+                oci::runtime_spec(&id, &spec, &image_config, &user, mounts)
+            })
+            .await??;
+            self.create_record(&namespace, &key, image, labels, &runtime_spec)
+                .await
+        }
+        .await;
+        if made.is_err() {
+            // Leave nothing behind.
+            let _ = self.remove_snapshot(&namespace, &key).await;
+        }
+        made.with_context(|| format!("Could not create {id}"))
+    }
 
+    /// Prepares the container's own layer on top of its image's, and
+    /// returns how to mount both.
+    async fn prepare_snapshot(
+        &self,
+        id: &HelperContainerId,
+        parent: String,
+    ) -> anyhow::Result<Vec<Mount>> {
+        let namespace = id.namespace();
+        let prepare = || PrepareSnapshotRequest {
+            snapshotter: SNAPSHOTTER.into(),
+            key: id.containerd_id(),
+            parent: parent.clone(),
+            // Until the container refers to it, containerd's garbage
+            // collection would take it for rubbish.
+            labels: [(GC_ROOT.to_owned(), "orchester".to_owned())].into(),
+        };
+        let mut snapshots = SnapshotsClient::new(self.channel.clone());
+        let mut prepared = snapshots
+            .prepare(with_namespace!(prepare(), namespace))
+            .await;
+        if prepared
+            .as_ref()
+            .is_err_and(|e| e.code() == Code::AlreadyExists)
+            && !self.exists(id).await?
+        {
+            // Of a helper that was killed before it made the container.
+            self.remove_snapshot(&namespace, &id.containerd_id())
+                .await?;
+            prepared = snapshots
+                .prepare(with_namespace!(prepare(), namespace))
+                .await;
+        }
+        Ok(prepared
+            .map_err(|e| failed("prepare the snapshot of", id, &e))?
+            .into_inner()
+            .mounts)
+    }
+
+    /// Writes containerd's record of a container whose snapshot is there.
+    async fn create_record(
+        &self,
+        namespace: &str,
+        key: &str,
+        image: String,
+        labels: BTreeMap<String, String>,
+        runtime_spec: &Spec,
+    ) -> anyhow::Result<()> {
         let container = Container {
-            id: key.clone(),
+            id: key.to_owned(),
             image,
-            labels: spec.labels.clone().into_iter().collect(),
+            labels: labels.into_iter().collect(),
             runtime: Some(Runtime {
                 name: RUNTIME.into(),
                 options: None,
             }),
             spec: Some(prost_types::Any {
                 type_url: SPEC_TYPE.into(),
-                value: serde_json::to_vec(&runtime_spec)?,
+                value: serde_json::to_vec(runtime_spec)?,
             }),
             snapshotter: SNAPSHOTTER.into(),
-            snapshot_key: key.clone(),
+            snapshot_key: key.to_owned(),
             ..Default::default()
         };
-        let created = ContainersClient::new(self.channel.clone())
+        ContainersClient::new(self.channel.clone())
             .create(with_namespace!(
                 CreateContainerRequest {
                     container: Some(container)
                 },
                 namespace
             ))
-            .await;
-        if let Err(e) = created {
-            // Leave nothing behind.
-            let _ = self.remove_snapshot(&namespace, &key).await;
-            return Err(failed("create", id, &e));
-        }
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
         Ok(())
+    }
+
+    /// Whether containerd has a record of the container.
+    pub async fn exists(&self, id: &HelperContainerId) -> anyhow::Result<bool> {
+        let got = ContainersClient::new(self.channel.clone())
+            .get(with_namespace!(
+                GetContainerRequest {
+                    id: id.containerd_id()
+                },
+                id.namespace()
+            ))
+            .await;
+        match got {
+            Ok(_) => Ok(true),
+            Err(e) if e.code() == Code::NotFound => Ok(false),
+            Err(e) => Err(failed("look up", id, &e)),
+        }
     }
 
     /// Starts the container's task, replacing a stopped one.
@@ -419,7 +502,8 @@ impl Containerd {
     }
 
     /// Deletes the container: its task (killed if it still runs), the
-    /// container, its snapshot, its log and its resolv.conf.
+    /// container, its snapshot, its files, its log and its resolv.conf. The
+    /// data of its volumes stays.
     pub async fn delete(&self, id: &HelperContainerId) -> anyhow::Result<()> {
         validate_id(id)?;
         let namespace = id.namespace();
@@ -442,6 +526,7 @@ impl Containerd {
             Err(e) => return Err(failed("delete", id, &e)),
         }
         self.remove_snapshot(&namespace, &key).await?;
+        crate::volumes::forget_files(id)?;
         let log = log_path(id);
         for file in [crate::logs::rotated(&log), log, oci::resolv_conf_path(id)] {
             match std::fs::remove_file(&file) {
@@ -501,18 +586,8 @@ impl Containerd {
     /// it exited with 0 or has no task, `Failed` after another exit status.
     pub async fn status(&self, id: &HelperContainerId) -> anyhow::Result<ContainerStatus> {
         validate_id(id)?;
-        let exists = ContainersClient::new(self.channel.clone())
-            .get(with_namespace!(
-                GetContainerRequest {
-                    id: id.containerd_id()
-                },
-                id.namespace()
-            ))
-            .await;
-        match exists {
-            Ok(_) => {}
-            Err(e) if e.code() == Code::NotFound => bail!("There is no container {id}"),
-            Err(e) => return Err(failed("look up", id, &e)),
+        if !self.exists(id).await? {
+            bail!("There is no container {id}");
         }
         Ok(match self.task(id).await? {
             None | Some((TaskStatus::Created, _)) => ContainerStatus::Stopped,
@@ -786,7 +861,6 @@ fn chain_id(diff_ids: &[String]) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     fn id() -> HelperContainerId {
         HelperContainerId {

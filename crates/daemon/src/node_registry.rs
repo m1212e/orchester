@@ -1013,6 +1013,44 @@ impl NodeRegistry {
         Ok(reports)
     }
 
+    /// Writes a report of this node about itself.
+    pub(crate) async fn report<T: NodeReport>(&self, report: &T) -> anyhow::Result<()> {
+        let node_id = PublicKey::from_bytes(&report.node_id())?;
+        self.set_own(
+            prefixed_key(T::PREFIX, &node_id),
+            postcard::to_stdvec(report)?,
+        )
+        .await
+    }
+
+    /// The reports of one kind: each counts only if the node it names wrote
+    /// it and is a member, like [`NodeRegistry::container_reports`].
+    pub(crate) async fn reports<T: NodeReport>(&self) -> anyhow::Result<BTreeMap<PublicKey, T>> {
+        let mut reports = BTreeMap::new();
+        for (author, key, bytes) in self.entries_under(T::PREFIX).await? {
+            let kind = String::from_utf8_lossy(T::PREFIX);
+            let Some(reporter) = node_of_key(T::PREFIX, &key) else {
+                continue;
+            };
+            if author != author_of(reporter) {
+                tracing::debug!(node_id = %reporter, %kind, "ignoring a report written by another node");
+                continue;
+            }
+            match postcard::from_bytes::<T>(&bytes) {
+                Ok(report) if report.node_id() == *reporter.as_bytes() => {
+                    if self.is_member(reporter).await? {
+                        reports.insert(reporter, report);
+                    }
+                }
+                Ok(_) => {
+                    tracing::debug!(node_id = %reporter, %kind, "ignoring a report about another node")
+                }
+                Err(e) => tracing::debug!(error = %e, %kind, "skipping an invalid report"),
+            }
+        }
+        Ok(reports)
+    }
+
     /// Records the version this node runs (D12.3).
     pub(crate) async fn report_version(
         &self,
@@ -1479,6 +1517,13 @@ async fn wait_for_sync(mut events: LiveEvents) -> anyhow::Result<()> {
         }
     }
     anyhow::bail!("Stopped syncing with the cluster before it finished")
+}
+
+/// What a node reports about itself in the registry, in postcard under
+/// `<prefix><node id>`.
+pub(crate) trait NodeReport: serde::Serialize + serde::de::DeserializeOwned {
+    const PREFIX: &'static [u8];
+    fn node_id(&self) -> [u8; 32];
 }
 
 /// The name a node reports for itself under `names/<id>` (postcard).

@@ -161,6 +161,54 @@ pub enum HelperRequest {
     SystemStatus,
     /// Restarts the machine (D19.7).
     RestartSystem,
+    /// `CreateContainer` for a container with volumes or files.
+    CreateWithMounts {
+        id: HelperContainerId,
+        spec: HelperContainerSpec,
+        mounts: HelperMounts,
+    },
+    /// Asks which volumes have data here, answered with `Volumes`.
+    ListVolumes,
+    /// Deletes the data of the volume `name` of a container for good.
+    DeleteVolume {
+        id: HelperContainerId,
+        name: String,
+    },
+}
+
+/// What a container sees besides its image.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HelperMounts {
+    pub volumes: Vec<HelperVolume>,
+    /// Path in the container and contents; read-only there.
+    pub files: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperVolume {
+    pub name: String,
+    /// The path in the container.
+    pub target: String,
+    pub read_only: bool,
+    pub source: VolumeSource,
+}
+
+/// Where the data of a volume lies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VolumeSource {
+    /// In a directory of the helper's, which it makes if it is missing.
+    Managed,
+    /// In this directory of the node, which root has to have allowed.
+    HostPath(String),
+}
+
+/// A volume with data on this node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredVolume {
+    pub id: HelperContainerId,
+    pub name: String,
+    /// When its directory last changed, in Unix milliseconds.
+    pub modified_ms: u64,
 }
 
 /// What a local container may reach, by its two addresses.
@@ -236,6 +284,10 @@ pub enum HelperResponse {
         secure_boot: bool,
         /// The TPM keeps the key of `/var`.
         encrypted: bool,
+    },
+    /// The volumes with data on this node.
+    Volumes {
+        volumes: Vec<StoredVolume>,
     },
 }
 

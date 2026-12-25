@@ -831,3 +831,12 @@ delete earlier entries. Format:
 ## 2026-12-23 — D19.7: Update one node
 - `helper::system` writes a signed release into the unused slot and starts it on trial; `os healthy` makes it stay. `os sign-release` makes the manifest.
 - Next: D19.8.
+
+## 2026-12-25 — Volumes, files and named image users
+- Static volumes, `host_path`, `files` (with secrets, `file("…")` in `compose.rhai`) and images whose user is a name work. Before, `volumes` were read and ignored. Dynamic volumes are refused at `deploy` until D18.
+- `orchester volumes list|remove`, `orchester helper allow-host-path`.
+- CLI: `connection.rs` asks a node over the socket, SSH or iroh with the same request; new commands use it.
+- Specs are stored as JSON inside operations (Q95): deploy everything once more, and run `sudo orchester helper install` once per node.
+- Fixed on the way: containerd could collect a fresh snapshot before its container was made (seen in D19.2).
+- Rulings: Q94, Q95.
+- Next: host ports.

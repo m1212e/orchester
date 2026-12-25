@@ -59,21 +59,12 @@ mod tests {
 
     fn spec(memory_mb: Option<u64>) -> ContainerSpec {
         ContainerSpec {
-            image: "nginx".to_owned(),
             replicas: 2,
-            volumes: Vec::new(),
-            env: Default::default(),
-            ports: Vec::new(),
             resources: memory_mb.map(|memory_mb| ResourceHints {
                 memory_mb: Some(memory_mb),
                 cpu_millicores: None,
             }),
-            pin: None,
-            proxy: None,
-            backend: None,
-            command: None,
-            power: None,
-            egress: Default::default(),
+            ..ContainerSpec::new("nginx")
         }
     }
 
