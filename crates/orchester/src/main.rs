@@ -115,10 +115,16 @@ impl Cli {
             "iroh_util",
             "noq",
             "noq_proto",
+            // Says each query it answers.
+            "hickory_server",
         ];
-        names.iter().fold(level.to_owned(), |all, name| {
-            format!("{all},{name}={libraries}")
-        })
+        // They repeat for as long as a node has no way to the internet.
+        let repeated = "iroh::net_report=error,iroh::address_lookup=error";
+        names
+            .iter()
+            .fold(format!("{level},{repeated}"), |all, name| {
+                format!("{all},{name}={libraries}")
+            })
     }
 
     /// The log level used unless `RUST_LOG` says otherwise: the daemon

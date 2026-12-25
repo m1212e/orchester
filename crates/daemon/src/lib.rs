@@ -202,6 +202,8 @@ async fn run_until_on(
         who::ALPN,
     ]);
 
+    let links = gossip::links::Links::default();
+
     // The members' reported addresses, so every member is dialable by its
     // id alone (D2.1).
     let lookup = MemoryLookup::new();
@@ -216,6 +218,7 @@ async fn run_until_on(
         .address_lookup(relay_lookup.clone())
         .secret_key(secret_key)
         .hooks(gate.clone())
+        .hooks(links.clone())
         .bind_addr(SocketAddr::new(
             Ipv4Addr::UNSPECIFIED.into(),
             config.iroh_port,
@@ -298,6 +301,8 @@ async fn run_until_on(
     // joins them on every topic once they are synced.
     let topics = Topics::join(
         &gossip,
+        &endpoint,
+        &links,
         cluster_id,
         registry_key.clone(),
         node_registry.clone(),
@@ -432,6 +437,7 @@ async fn run_until_on(
 
     let router = Router::builder(endpoint.clone())
         .accept(who::ALPN, who::Here)
+        .accept(gossip::links::ALPN, links)
         .accept(
             join::ALPN,
             JoinProtocol {

@@ -721,12 +721,26 @@ mod tests {
             .register_as(&b.docs, &a.key, Vec::new())
             .await
             .unwrap();
-        let a_topics = Topics::join(&a.gossip, cluster_id, a.key.clone(), a_registry.clone())
-            .await
-            .unwrap();
-        let b_topics = Topics::join(&b.gossip, cluster_id, b.key.clone(), b_registry)
-            .await
-            .unwrap();
+        let a_topics = Topics::join(
+            &a.gossip,
+            &a.endpoint,
+            &a.links,
+            cluster_id,
+            a.key.clone(),
+            a_registry.clone(),
+        )
+        .await
+        .unwrap();
+        let b_topics = Topics::join(
+            &b.gossip,
+            &b.endpoint,
+            &b.links,
+            cluster_id,
+            b.key.clone(),
+            b_registry,
+        )
+        .await
+        .unwrap();
         a_state.announce_on(a_topics.clone());
         b_state.announce_on(b_topics.clone());
         // Wait until the ops topic carries messages from A to B.
