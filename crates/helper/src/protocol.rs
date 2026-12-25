@@ -174,6 +174,13 @@ pub enum HelperRequest {
         id: HelperContainerId,
         name: String,
     },
+    /// `ApplyIsolation`, and the ports of the node that lead to containers.
+    ApplyIsolationWithPorts {
+        allowed: BTreeMap<Ipv4Addr, BTreeSet<Ipv4Addr>>,
+        allowed_v6: BTreeMap<Ipv6Addr, BTreeSet<Ipv6Addr>>,
+        egress: BTreeMap<Ipv4Addr, ContainerEgress>,
+        published: PublishedPorts,
+    },
 }
 
 /// What a container sees besides its image.
@@ -231,8 +238,37 @@ pub enum Reach {
     None,
 }
 
-/// The transport of a socket the helper binds (D11.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The ports of a node that lead to containers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedPorts {
+    /// The node's own addresses in the overlay.
+    pub gateway: Ipv4Addr,
+    pub gateway_v6: Ipv6Addr,
+    pub ports: Vec<PublishedPort>,
+    /// The ports of this node's containers that other nodes may pass
+    /// connections on to.
+    pub exposed: Vec<ExposedPort>,
+}
+
+/// A port of the node and the containers its connections go to, in turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedPort {
+    pub protocol: Protocol,
+    pub port: u16,
+    pub container_port: u16,
+    /// The containers' two addresses.
+    pub targets: Vec<(Ipv4Addr, Ipv6Addr)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExposedPort {
+    pub protocol: Protocol,
+    pub address: (Ipv4Addr, Ipv6Addr),
+    pub port: u16,
+}
+
+/// The transport of a port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Protocol {
     Udp,
     /// A listening TCP socket.

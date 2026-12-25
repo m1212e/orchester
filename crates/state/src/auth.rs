@@ -630,6 +630,7 @@ pub(crate) mod tests {
             container: 80,
             host: Some(80),
             expose: false,
+            protocol: Default::default(),
         });
         let operation = Operation::Deploy {
             root: root_space("my-app"),

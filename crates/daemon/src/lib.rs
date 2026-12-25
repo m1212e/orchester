@@ -24,10 +24,12 @@ mod peers;
 mod placeholders;
 mod placement;
 mod power;
+mod probes;
 mod reconciler;
 mod relay;
 pub mod releases;
 pub mod removal;
+mod rollout;
 pub mod rotation;
 pub mod runtime;
 mod scheduler;
@@ -292,7 +294,7 @@ async fn run_until_on(
     let v6_prefix = net::v6::cluster_prefix(&cluster_id);
     let node = Node {
         registry: node_registry.clone(),
-        state,
+        state: state.clone(),
         lookup: lookup.clone(),
         topics,
         health: health.clone(),
@@ -305,6 +307,8 @@ async fn run_until_on(
             Arc::new(net::firewall::Firewall::new(
                 host,
                 node_registry.clone(),
+                state.clone(),
+                tun_rx.clone(),
                 v6_prefix,
             ))
         }),

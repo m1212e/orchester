@@ -8,12 +8,15 @@
 
 use super::host::{NetHost, Rules};
 use super::isolation;
+use super::ports::{self, NodePort, Running};
+use crate::cluster_state::ClusterState;
 use helper::protocol::{ContainerEgress, Reach};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use types::{Egress, SpacePath};
+use tokio::sync::watch;
+use types::{ContainerPath, ContainerStatus, Egress, Port, SpacePath};
 
 /// How often the rules are recomputed without a report change.
 const RECHECK: Duration = Duration::from_secs(10);
@@ -34,8 +37,9 @@ const MAX_LEARNED_TOTAL: usize = 16_000;
 /// A container of this node, as the rules see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Local {
-    pub(crate) space: SpacePath,
+    pub(crate) path: ContainerPath,
     pub(crate) egress: Egress,
+    pub(crate) ports: Vec<Port>,
 }
 
 /// The addresses the resolver answered each container with, and when.
@@ -55,6 +59,9 @@ struct Known {
 pub(crate) struct Firewall {
     host: Arc<dyn NetHost>,
     registry: crate::node_registry::NodeRegistry,
+    state: ClusterState,
+    /// This node's overlay address, once it has one.
+    tun: watch::Receiver<Option<Ipv4Addr>>,
     v6_prefix: Ipv6Addr,
     known: Mutex<Known>,
     /// What was applied last and when. Held while applying, so an older
@@ -66,11 +73,15 @@ impl Firewall {
     pub(crate) fn new(
         host: Arc<dyn NetHost>,
         registry: crate::node_registry::NodeRegistry,
+        state: ClusterState,
+        tun: watch::Receiver<Option<Ipv4Addr>>,
         v6_prefix: Ipv6Addr,
     ) -> Self {
         Self {
             host,
             registry,
+            state,
+            tun,
             v6_prefix,
             known: Mutex::default(),
             applied: tokio::sync::Mutex::new(None),
@@ -112,6 +123,39 @@ impl Firewall {
         }
     }
 
+    /// Why a container cannot have a port of this node that it wants, if
+    /// so: another container of this node, or another program, has it.
+    pub(crate) async fn port_trouble(
+        &self,
+        path: &ContainerPath,
+        wanted: &[Port],
+    ) -> Option<String> {
+        let applied = self.applied.lock().await;
+        let published: BTreeSet<_> = applied
+            .iter()
+            .filter_map(|(rules, _)| rules.published.as_ref())
+            .flat_map(|published| &published.ports)
+            .map(|port| (port.protocol, port.port))
+            .collect();
+        let known = self.known();
+        ports::taken_by(wanted).find_map(|(protocol, port)| {
+            let holder = known.local.iter().flatten().find(|(_, local)| {
+                local.path != *path && ports::taken_by(&local.ports).any(|p| p == (protocol, port))
+            });
+            let wire = ports::wire(protocol);
+            let who = match holder {
+                Some((_, holder)) => holder.path.to_string(),
+                None if !published.contains(&(wire, port)) && helper::ports::in_use(wire, port) => {
+                    "another program".to_owned()
+                }
+                None => return None,
+            };
+            Some(format!(
+                "port {port}/{protocol} of this node is taken by {who}"
+            ))
+        })
+    }
+
     /// What the container at `source` may ask the resolver for; `None`
     /// when it is not this node's.
     pub(crate) fn egress_of(&self, source: Ipv4Addr) -> Option<Egress> {
@@ -137,21 +181,40 @@ impl Firewall {
     /// says so.
     pub(crate) async fn refresh(&self, again: bool) -> anyhow::Result<()> {
         let mut applied = self.applied.lock().await;
-        let everyone: Vec<(Ipv4Addr, SpacePath)> = self
-            .registry
-            .container_reports()
-            .await?
-            .values()
-            .flat_map(|report| &report.containers)
+        let reports = self.registry.container_reports().await?;
+        let reported = || reports.values().flat_map(|report| &report.containers);
+        let everyone: Vec<(Ipv4Addr, SpacePath)> = reported()
             .filter_map(|c| Some((c.address?, c.container.space.clone())))
             .collect();
+        let running: Vec<Running> = reported()
+            .filter(|c| c.status == ContainerStatus::Running)
+            .filter_map(|c| Some((c.container.clone(), c.address?)))
+            .collect();
+        let gateway = *self.tun.borrow();
+        let snapshot = self.state.snapshot();
+        // A program that starts to listen on a published port later does
+        // not get it.
+        let had: BTreeSet<_> = applied
+            .iter()
+            .filter_map(|(rules, _)| rules.published.as_ref())
+            .flat_map(|published| &published.ports)
+            .map(|port| (port.protocol, port.port))
+            .collect();
+        let free = |(protocol, port): NodePort| {
+            let protocol = ports::wire(protocol);
+            had.contains(&(protocol, port)) || !helper::ports::in_use(protocol, port)
+        };
         let rules = {
             let mut known = self.known();
             known.forget(Instant::now());
             let Some(local) = &known.local else {
                 return Ok(());
             };
-            rules(local, &known.learned, everyone, self.v6_prefix)
+            let mut rules = rules(local, &known.learned, everyone, self.v6_prefix);
+            rules.published = gateway.and_then(|gateway| {
+                ports::published(local, &running, &snapshot, gateway, self.v6_prefix, &free)
+            });
+            rules
         };
         if !again && applied.as_ref().is_some_and(|(last, _)| *last == rules) {
             return Ok(());
@@ -258,7 +321,7 @@ fn rules(
 ) -> Rules {
     let own: Vec<(Ipv4Addr, SpacePath)> = local
         .iter()
-        .map(|(address, container)| (*address, container.space.clone()))
+        .map(|(address, container)| (*address, container.path.space.clone()))
         .collect();
     // This node knows its own containers better than its last report does.
     let mut all: BTreeMap<Ipv4Addr, SpacePath> = reported.into_iter().collect();
@@ -287,6 +350,7 @@ fn rules(
         allowed_v6: isolation::allowed_sources_v6(v6_prefix, &allowed),
         allowed,
         egress,
+        published: None,
     }
 }
 
@@ -333,8 +397,9 @@ mod tests {
 
     fn local(space: &str, egress: Egress) -> Local {
         Local {
-            space: space.parse().unwrap(),
+            path: ContainerPath::new(space.parse().unwrap(), "web"),
             egress,
+            ports: Vec::new(),
         }
     }
 

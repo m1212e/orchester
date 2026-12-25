@@ -369,3 +369,24 @@ fn a_file_comes_from_the_deployed_directory_only() {
     assert_eq!(outside[0].line, Some(1));
     assert!(with("missing.conf").is_err());
 }
+
+#[test]
+fn a_port_names_its_transport_and_a_node_port_is_used_once() {
+    let ports = |ports: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("my-app");
+        std::fs::create_dir(&root).unwrap();
+        let text = format!(r#"let dns = container(#{{ image: "coredns", ports: [{ports}] }});"#);
+        std::fs::write(root.join("compose.rhai"), text).unwrap();
+        compose::evaluate(&root)
+    };
+
+    let udp = "port(#{ container: 53, host: 53, protocol: Protocol::Udp })";
+    let containers = ports(&format!("{udp}, port(#{{ container: 53, host: 53 }})")).unwrap();
+    assert_eq!(
+        containers[0].spec.ports[0].published(),
+        Some((types::Protocol::Udp, 53))
+    );
+    let twice = ports(&format!("{udp}, {udp}")).unwrap_err();
+    assert!(twice[0].message.contains("53/udp"), "{}", twice[0].message);
+}

@@ -33,6 +33,12 @@ pub enum ContainerStatus {
     Stopped,
     Failed,
     Unknown,
+    /// It runs, but has not passed its health check yet.
+    Starting,
+    /// It runs, but fails its health check.
+    Unhealthy,
+    /// It gets no new connections and is about to end.
+    Stopping,
 }
 
 /// What a container runs, as the node hands it to the runtime: the
@@ -117,8 +123,12 @@ pub trait ContainerRuntime: Send + Sync + 'static {
         id: &'a ContainerId,
     ) -> BoxFuture<'a, Result<(), RuntimeError>>;
 
-    fn stop_container<'a>(&'a self, id: &'a ContainerId)
-    -> BoxFuture<'a, Result<(), RuntimeError>>;
+    /// Asks the container to end, and kills it after `grace`.
+    fn stop_container<'a>(
+        &'a self,
+        id: &'a ContainerId,
+        grace: std::time::Duration,
+    ) -> BoxFuture<'a, Result<(), RuntimeError>>;
 
     fn container_status<'a>(
         &'a self,

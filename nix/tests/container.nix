@@ -63,7 +63,10 @@
           ssh-keygen -q -t ed25519 -N "" -C test -f $out/id
         '';
         "test/app/compose.rhai".text = ''
-          let web = container(#{ image: "registry:5000/orchester-test:1" });
+          let web = container(#{
+            image: "registry:5000/orchester-test:1",
+            ports: [port(#{ container: 8080, host: 80, expose: true })],
+          });
         '';
       };
     };
@@ -118,6 +121,10 @@
 
       with subtest("the container has an address of the overlay"):
         machine.succeed("ip -n $(ip netns list | grep -o 'orchester-[0-9a-f]*') -4 addr show eth0 | grep 'inet 10\\.'")
+
+      with subtest("its port of the node reaches it from outside"):
+        address = "${nodes.machine.networking.primaryIPAddress}"
+        registry.wait_until_succeeds(f"curl -sf --max-time 5 -o /dev/null http://{address}/bin/busybox", timeout=60)
 
       with subtest("the daemon misses nothing"):
         journal = machine.succeed("journalctl -u orchester.service -u orchester-helper.service --no-pager")
