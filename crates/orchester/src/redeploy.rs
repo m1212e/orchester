@@ -7,12 +7,15 @@ use crate::connection::Connection;
 use crate::node_api::NodeApi;
 use crate::ops;
 use crate::remote::TargetArgs;
-use crate::root_key::RootKeyArgs;
+use crate::rollout::{self, WaitArgs};
+use crate::root_key::{RootKeyArgs, SigningKey};
 
 #[derive(Args, Debug)]
 pub struct RedeployArgs {
     #[arg(help = "The name of the deployment to restart: its root space")]
     pub name: SpacePath,
+    #[command(flatten)]
+    pub wait: WaitArgs,
     #[command(flatten)]
     pub target: TargetArgs,
     #[command(flatten)]
@@ -20,38 +23,43 @@ pub struct RedeployArgs {
 }
 
 pub async fn handle(args: &RedeployArgs, config: &AppConfig) -> anyhow::Result<()> {
+    let signer = args.root_key.resolve(config)?;
+    let connection = Connection::open_as(&args.target, Some(&signer), config).await?;
+    let redeployed = redeploy(args, &connection, &signer).await;
+    connection.close().await;
+    redeployed
+}
+
+async fn redeploy(
+    args: &RedeployArgs,
+    node: &Connection,
+    signer: &SigningKey,
+) -> anyhow::Result<()> {
     let root = &args.name;
-    let (_, status) = ops::submit(
-        &args.target,
-        config,
-        &args.root_key,
-        ObjectKey::Deployment(root.clone()),
-        |seq, live| {
-            ops::ensure_live(root, live)?;
-            Ok(Operation::Redeploy {
-                root: root.clone(),
-                seq,
-            })
-        },
-    )
+    let object = ObjectKey::Deployment(root.clone());
+    let (_, status) = ops::submit_on(node, signer, object, |seq, live| {
+        ops::ensure_live(root, live)?;
+        Ok(Operation::Redeploy {
+            root: root.clone(),
+            seq,
+        })
+    })
     .await?;
     ops::expect_applied(root, status, "redeploy")?;
 
-    match restarts(args, config, root).await {
+    match restarts(node, root).await {
         Some(restarts) => println!("Redeployed {root} (restart {restarts})"),
         None => println!("Redeployed {root}"),
     }
-    Ok(())
+    if args.wait.detach {
+        return Ok(());
+    }
+    rollout::follow(node, root, args.wait.timeout).await
 }
 
-/// The deployment's restart count, as a node lists it.
-async fn restarts(args: &RedeployArgs, config: &AppConfig, root: &SpacePath) -> Option<u32> {
-    let connection = Connection::open(&args.target, &args.root_key, config)
-        .await
-        .ok()?;
-    let deployments = connection.deployments().await;
-    connection.close().await;
-    let deployments = deployments.ok()?;
+/// The deployment's restart count, as the node lists it.
+async fn restarts(node: &Connection, root: &SpacePath) -> Option<u32> {
+    let deployments = node.deployments().await.ok()?;
     let deployment = deployments.iter().find(|d| d.root == *root)?;
     Some(deployment.restarts)
 }

@@ -45,7 +45,7 @@ pub async fn submit_as(
 
 /// Reads the version from `node`, signs, submits to it and waits for the
 /// outcome.
-async fn submit_on(
+pub(crate) async fn submit_on(
     node: &impl NodeApi,
     root_key: &SigningKey,
     object: ObjectKey,

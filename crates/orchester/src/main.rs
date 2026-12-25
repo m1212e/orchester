@@ -29,6 +29,7 @@ mod ps;
 mod redeploy;
 mod registry;
 mod remote;
+mod rollout;
 mod root_key;
 mod root_key_cmd;
 mod secrets;
@@ -39,7 +40,7 @@ mod validate;
 mod volume_server;
 mod volumes;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use db::Db;
 use std::path::PathBuf;
 
@@ -325,6 +326,8 @@ enum Commands {
         #[command(flatten)]
         helper_args: HelperArgs,
     },
+    /// print the completions of a shell, e.g. `orchester completions bash > /etc/bash_completion.d/orchester`.
+    Completions { shell: clap_complete::Shell },
     /// signed operations, as the CLI hands them to a node over SSH.
     #[command(hide = true)]
     Op {
@@ -390,6 +393,12 @@ async fn main() -> anyhow::Result<()> {
         return volume_server::handle(fuse).await;
     }
 
+    if let Commands::Completions { shell } = cli.command {
+        let mut command = Cli::command();
+        clap_complete::generate(shell, &mut command, "orchester", &mut std::io::stdout());
+        return Ok(());
+    }
+
     let mut config = orchester_config::AppConfig::load(cli.config.config.as_deref())?;
     cli.config.apply(&mut config);
 
@@ -432,7 +441,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::Blob { command } => blob::handle(command, &config).await?,
         Commands::Image { command } => image::handle(command, &config).await?,
         Commands::Os { command } => os::handle(command, &config).await?,
-        Commands::VolumeServer { .. } => {}
+        // Both ran before the configuration was read.
+        Commands::VolumeServer { .. } | Commands::Completions { .. } => {}
         Commands::SelfCheck => self_check(&config).await?,
     }
 

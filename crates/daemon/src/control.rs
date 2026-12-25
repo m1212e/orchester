@@ -1,6 +1,7 @@
 use anyhow::Context;
 use iroh::PublicKey;
 use state::{OpHash, Outcome, SignedOperation};
+use std::collections::BTreeMap;
 use std::fs::Permissions;
 use std::future::Future;
 use std::io::ErrorKind;
@@ -81,6 +82,12 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
         &self,
         space: Option<&SpacePath>,
     ) -> impl Future<Output = anyhow::Result<Vec<ContainerEntry>>> + Send;
+    /// How far the replicas of the deployment `root` are with what it says
+    /// now.
+    fn rollout(
+        &self,
+        root: &SpacePath,
+    ) -> impl Future<Output = anyhow::Result<Vec<types::RolloutEntry>>> + Send;
     /// The operator's pin of a container and the one in its `compose.rhai`
     /// (D8.7).
     fn pin(&self, container: &ContainerPath) -> (Option<Pin>, Option<Pin>);
@@ -501,6 +508,44 @@ impl Cluster for Node {
         Ok(entries)
     }
 
+    async fn rollout(&self, root: &SpacePath) -> anyhow::Result<Vec<types::RolloutEntry>> {
+        let snapshot = self.state.snapshot();
+        let Some(deployment) = snapshot.deployments.get(root) else {
+            return Ok(Vec::new());
+        };
+        let versions: BTreeMap<ContainerPath, crate::rollout::Version> = deployment
+            .containers
+            .iter()
+            .map(|container| {
+                let version = crate::rollout::Version {
+                    spec_hash: crate::reconciler::spec_hash(&container.spec),
+                    restarts: deployment.restarts,
+                };
+                (container.path(), version)
+            })
+            .collect();
+        let reports = self.registry.reports().await?;
+        let mut replicas = Vec::new();
+        for replica in self.containers(Some(root)).await? {
+            // A deployment of a space below this one is not part of it.
+            let Some(version) = versions.get(&replica.container) else {
+                continue;
+            };
+            let node = replica
+                .node
+                .and_then(|node| PublicKey::from_bytes(&node).ok());
+            let progress = crate::rollout::progress_of(
+                &replica.container,
+                replica.replica,
+                node,
+                *version,
+                &reports,
+            );
+            replicas.push(types::RolloutEntry { replica, progress });
+        }
+        Ok(replicas)
+    }
+
     async fn volumes(&self, space: Option<&SpacePath>) -> anyhow::Result<Vec<types::VolumeEntry>> {
         let mut entries = crate::volumes::entries(
             &self.state.snapshot(),
@@ -776,6 +821,12 @@ pub(crate) async fn respond(
             let (operator, compose) = cluster.pin(&container);
             ControlResponse::Pin { operator, compose }
         }
+        ControlRequest::Rollout { root } => match cluster.rollout(&root).await {
+            Ok(replicas) => ControlResponse::Rollout { replicas },
+            Err(e) => ControlResponse::Error {
+                message: e.to_string(),
+            },
+        },
         ControlRequest::Containers { space } => match cluster.containers(space.as_ref()).await {
             Ok(containers) => ControlResponse::Containers { containers },
             Err(e) => ControlResponse::Error {
@@ -1422,6 +1473,13 @@ pub(crate) mod tests {
             &self,
             _space: Option<&types::SpacePath>,
         ) -> anyhow::Result<Vec<types::ContainerEntry>> {
+            Ok(Vec::new())
+        }
+
+        async fn rollout(
+            &self,
+            _root: &types::SpacePath,
+        ) -> anyhow::Result<Vec<types::RolloutEntry>> {
             Ok(Vec::new())
         }
 

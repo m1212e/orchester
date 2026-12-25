@@ -1,0 +1,77 @@
+//! End-to-end tests of what `orchester deploy` shows: what changes, and how
+//! far the cluster is until everything works.
+
+use e2e::{Cluster, Output};
+
+fn compose(version: &str) -> String {
+    format!(
+        r#"let web = container(#{{
+            image: "registry:5000/orchester-test:{version}",
+            command: ["busybox", "sleep", "1000"],
+            replicas: 2,
+            stop_seconds: 1,
+        }});
+        let job = container(#{{
+            image: "registry:5000/orchester-test:1",
+            command: ["busybox", "true"],
+            restart: "Never",
+        }});"#
+    )
+}
+
+/// Runs `orchester deploy` the way an admin does, who has not turned off the
+/// waiting.
+fn deploy(cluster: &Cluster, compose: &str, args: &str) -> Output {
+    let run = format!(
+        "mkdir -p /tmp/my-app && cat > /tmp/my-app/compose.rhai && \
+         env -u ORCHESTER_DETACH orchester deploy /tmp/my-app {args}"
+    );
+    cluster.exec("admin", &["sh", "-c", &run], Some(compose))
+}
+
+#[test]
+#[ignore = "needs Docker; run with `just e2e`"]
+fn deploy_ends_once_everything_works_or_says_what_does_not() {
+    let cluster = Cluster::start("progress", 2);
+    cluster.init();
+    cluster.join(2);
+
+    let planned = deploy(&cluster, &compose("1"), "--dry-run").expect_success();
+    assert_eq!(planned, "+ my-app/job\n+ my-app/web\n");
+    let deployments = cluster.admin(&["deployments"]).expect_success();
+    assert!(!deployments.contains("my-app"), "{deployments}");
+
+    let shown = deploy(&cluster, &compose("1"), "").expect_success();
+    assert!(shown.contains("my-app/job  1/1 finished"), "{shown}");
+    assert!(shown.contains("my-app/web  2/2 ready"), "{shown}");
+    let ps = cluster.admin(&["ps"]).expect_success();
+    assert_eq!(ps.matches("Running").count(), 2, "{ps}");
+
+    let shown = deploy(&cluster, &compose("1"), "").expect_success();
+    assert!(shown.contains("already deployed like this"), "{shown}");
+
+    // An image that does not exist: the old replicas go on.
+    let failed = deploy(&cluster, &compose("none"), "--timeout 20s");
+    assert!(!failed.success, "{}", failed.stdout);
+    assert!(
+        failed.stdout.contains(
+            "~ my-app/web: image registry:5000/orchester-test:1 → registry:5000/orchester-test:none"
+        ),
+        "{}",
+        failed.stdout
+    );
+    assert!(
+        failed.stderr.contains("not all of it works") && failed.stderr.contains("my-app/web/0"),
+        "{}",
+        failed.stderr
+    );
+    let ps = cluster.admin(&["ps"]).expect_success();
+    assert_eq!(ps.matches("Running").count(), 2, "{ps}");
+
+    let redeploy = "env -u ORCHESTER_DETACH orchester redeploy my-app";
+    deploy(&cluster, &compose("1"), "").expect_success();
+    let shown = cluster
+        .exec("admin", &["sh", "-c", redeploy], None)
+        .expect_success();
+    assert!(shown.contains("my-app/web  2/2 ready"), "{shown}");
+}

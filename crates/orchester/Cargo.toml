@@ -41,6 +41,7 @@ data-encoding = "2"
 fatfs = "0.3.6"
 ipnet = { version = "2", features = ["serde"] }
 nix = { version = "0.31", features = ["fs"] }
+clap_complete = "4.6.12"
 
 [dev-dependencies]
 tempfile = "3.27.0"

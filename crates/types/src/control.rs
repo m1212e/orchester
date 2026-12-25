@@ -128,6 +128,9 @@ pub enum ControlRequest {
     },
     /// Asks how orchester-os updates itself (D19.8).
     OsUpdates,
+    /// Asks how far the replicas of a live deployment are with what it says
+    /// now.
+    Rollout { root: SpacePath },
 }
 
 /// The daemon's answer to a [`ControlRequest`].
@@ -248,6 +251,30 @@ pub enum ControlResponse {
     OsUpdates {
         status: crate::OsUpdateStatus,
     },
+    /// Sorted by container and replica; empty without such a deployment.
+    Rollout {
+        replicas: Vec<RolloutEntry>,
+    },
+}
+
+/// A replica of a deployment, and how far it is with what the deployment
+/// says now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RolloutEntry {
+    pub replica: ContainerEntry,
+    pub progress: RolloutProgress,
+}
+
+/// How far a replica is with the current version. Grows at the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RolloutProgress {
+    /// Nothing runs yet, or still what the deployment said before.
+    Waiting,
+    /// It runs the current version, but does not work yet.
+    Started,
+    Ready,
+    /// It did what it had to do, and does not start again.
+    Finished,
 }
 
 /// The data of a volume on a node, as `orchester volumes list` shows it.

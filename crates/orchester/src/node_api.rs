@@ -25,6 +25,8 @@ pub(crate) trait NodeApi {
     async fn remove_node(&self, removal: &AnyRemoval) -> anyhow::Result<iroh::PublicKey>;
     /// Where the replicas in `space` run (D8.6), sorted.
     async fn containers(&self, space: Option<SpacePath>) -> anyhow::Result<Vec<ContainerEntry>>;
+    /// How far the replicas of the deployment `root` are, sorted.
+    async fn rollout(&self, root: SpacePath) -> anyhow::Result<Vec<types::RolloutEntry>>;
     /// The operator's pin of a container and the one in `compose.rhai`
     /// (D8.7).
     async fn pin(&self, container: ContainerPath) -> anyhow::Result<(Option<Pin>, Option<Pin>)>;
@@ -159,6 +161,13 @@ impl<T: Ask> NodeApi for T {
                     .sort_by(|a, b| (&a.container, a.replica).cmp(&(&b.container, b.replica)));
                 Ok(containers)
             }
+            response => unexpected(response),
+        }
+    }
+
+    async fn rollout(&self, root: SpacePath) -> anyhow::Result<Vec<types::RolloutEntry>> {
+        match self.request(&ControlRequest::Rollout { root }).await? {
+            ControlResponse::Rollout { replicas } => Ok(replicas),
             response => unexpected(response),
         }
     }

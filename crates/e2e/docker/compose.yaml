@@ -20,6 +20,8 @@ x-machine: &machine
     ORCHESTER_N0_SERVICES: "false"
     RUST_LOG: ${RUST_LOG:-info,iroh=warn,iroh_docs=warn}
     NO_COLOR: "1"
+    # Most tests look for themselves at what a deployment does.
+    ORCHESTER_DETACH: "true"
     # Where the coverage of every orchester run ends up, next to the unit
     # tests' (see the builder script).
     LLVM_PROFILE_FILE: /target/orchester-e2e-%16m.profraw

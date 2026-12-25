@@ -12,6 +12,8 @@ x-machine: &machine
     ORCHESTER_N0_SERVICES: "false"
     RUST_LOG: ${RUST_LOG:-info,iroh=warn,iroh_docs=warn}
     NO_COLOR: "1"
+    # Most tests look for themselves at what a deployment does.
+    ORCHESTER_DETACH: "true"
     LLVM_PROFILE_FILE: /target/orchester-e2e-%16m.profraw
   stop_grace_period: 10s
 
