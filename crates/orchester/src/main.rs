@@ -11,6 +11,7 @@ mod helper;
 mod id;
 mod image;
 mod init;
+mod install;
 mod iroh_client;
 mod join;
 mod keys;
@@ -19,6 +20,7 @@ mod logs;
 mod known_nodes;
 mod node;
 mod node_api;
+mod node_user;
 mod nodes;
 mod op;
 mod ops;
@@ -73,7 +75,7 @@ use crate::validate::ValidateArgs;
 use crate::volumes::VolumesCommand;
 
 #[derive(Parser)]
-#[command(name = "orchester", about = "Peer-to-peer container orchestrator")]
+#[command(name = "orchester", version = ::daemon::VERSION, about = "Peer-to-peer container orchestrator")]
 struct Cli {
     #[command(flatten)]
     config: ConfigArgs,
@@ -84,6 +86,15 @@ struct Cli {
 }
 
 impl Cli {
+    /// Whether the command asks or runs the node on this machine. `init`
+    /// and `join` do so too, but read files of whoever runs them first.
+    fn acts_on_this_node(&self, args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+        matches!(
+            self.command,
+            Commands::Daemon { .. } | Commands::Id | Commands::SelfCheck | Commands::Session
+        ) || args.into_iter().any(|arg| arg == "--local")
+    }
+
     /// The log level used unless `RUST_LOG` says otherwise: the daemon
     /// reports what it does, other commands only what went wrong.
     fn default_log_filter(&self) -> &'static str {
@@ -395,6 +406,12 @@ async fn main() -> anyhow::Result<()> {
     // It runs without a configuration or a home, for the helper.
     if let Commands::VolumeServer { fuse } = cli.command {
         return volume_server::handle(fuse).await;
+    }
+
+    if cli.acts_on_this_node(std::env::args_os())
+        && let Some(user) = node_user::instead_of_root()?
+    {
+        return Err(user.become_it());
     }
 
     if let Commands::Completions { shell } = cli.command {
@@ -774,6 +791,16 @@ mod tests {
             error.to_string(),
             "`orchester status` is not implemented yet"
         );
+    }
+
+    #[test]
+    fn commands_about_this_node_are_told_from_those_about_the_cluster() {
+        let acts = |args: &[&str]| {
+            let args = ["orchester"].iter().chain(args);
+            Cli::parse_from(args.clone()).acts_on_this_node(args.map(|arg| (*arg).into()))
+        };
+        assert!(acts(&["id"]) && acts(&["session"]) && acts(&["nodes", "--local"]));
+        assert!(!acts(&["nodes"]) && !acts(&["init"]) && !acts(&["helper"]));
     }
 
     #[test]

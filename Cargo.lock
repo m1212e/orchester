@@ -2581,6 +2581,7 @@ dependencies = [
  "postcard",
  "prost",
  "prost-types",
+ "rustix",
  "semver",
  "serde",
  "serde_json",

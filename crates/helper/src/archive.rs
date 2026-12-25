@@ -6,6 +6,7 @@
 
 use anyhow::Context;
 use nix::sched::{CloneFlags, unshare};
+use rustix::fs::{CWD, RenameFlags};
 use std::collections::HashMap;
 use std::fs::{File, Permissions};
 use std::io::{BufWriter, Read, Write};
@@ -107,9 +108,8 @@ pub(crate) async fn replace(
     }
     // In one step: the volume always has one or the other. The old data goes
     // when `received` does.
-    let here = nix::fcntl::AT_FDCWD;
-    let swap = nix::fcntl::RenameFlags::RENAME_EXCHANGE;
-    nix::fcntl::renameat2(here, &received.new, here, &received.current, swap)
+    let (new, current) = (&received.new, &received.current);
+    rustix::fs::renameat_with(CWD, new, CWD, current, RenameFlags::EXCHANGE)
         .context("Could not put the new data in place")?;
     let parent = received.current.parent().context("a volume has a parent")?;
     nix::unistd::syncfs(File::open(parent)?)?;

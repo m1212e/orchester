@@ -3,9 +3,9 @@ use clap::Args;
 use ssh_key::PublicKey;
 use std::ffi::OsString;
 use std::fs::Permissions;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use daemon::node_info::NodeInfo;
@@ -133,6 +133,72 @@ impl Remote {
         command
     }
 
+    /// Whether orchester is there.
+    pub fn has_orchester(&self) -> anyhow::Result<bool> {
+        let probe = format!("command -v {} >/dev/null && echo yes || echo no", self.bin);
+        Ok(self.run(&probe, None)?.trim() == "yes")
+    }
+
+    /// Runs the install script there: for a node, with `binary` or the
+    /// release `version`.
+    pub fn install_node(
+        &self,
+        script: &str,
+        binary: Option<&Path>,
+        version: &str,
+    ) -> anyhow::Result<()> {
+        // Only this user may change what root will run.
+        let directory = self.run("mktemp -d", None)?.trim().to_owned();
+        anyhow::ensure!(
+            directory.starts_with('/') && !directory.contains(['\'', '\n']),
+            "Unexpected answer to mktemp: `{directory}`"
+        );
+        let installed = || {
+            self.run(&format!("cat > '{directory}/install.sh'"), Some(script))?;
+            let which = match binary {
+                Some(binary) => {
+                    self.upload(binary, &format!("cat > '{directory}/orchester'"))?;
+                    format!("--binary '{directory}/orchester'")
+                }
+                None => format!("--version '{version}'"),
+            };
+            // sudo may ask for a password.
+            let asks = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            let mut ssh = self.ssh(asks);
+            ssh.arg(format!("sh '{directory}/install.sh' --node {which}"));
+            let status = ssh.status().context("Failed to run ssh")?;
+            anyhow::ensure!(
+                status.success(),
+                "Could not install orchester on {}",
+                self.target
+            );
+            Ok(())
+        };
+        let result = installed();
+        let _ = self.run(&format!("rm -rf '{directory}'"), None);
+        result
+    }
+
+    /// Runs `command` with `file` as its input and returns its output.
+    fn upload(&self, file: &Path, command: &str) -> anyhow::Result<String> {
+        let input =
+            std::fs::File::open(file).with_context(|| format!("Cannot read {}", file.display()))?;
+        let output = self
+            .command(command)
+            .stdin(Stdio::from(input))
+            .stdout(Stdio::piped())
+            .output()
+            .context("Failed to run ssh")?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "`{command}` on {} failed with {}",
+                self.target,
+                output.status
+            );
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
     /// Asks the remote node for its id.
     pub fn node_info(&self) -> anyhow::Result<NodeInfo> {
         NodeInfo::parse(&self.run(&format!("{} id", self.bin), None)?)
@@ -208,24 +274,9 @@ impl Remote {
 
     /// Streams `file` into the remote node's blob store and returns the
     /// hash it stored it under (D12.2).
-    pub fn add_blob(&self, file: &std::path::Path) -> anyhow::Result<[u8; 32]> {
-        let input =
-            std::fs::File::open(file).with_context(|| format!("Cannot read {}", file.display()))?;
-        let command = format!("{} blob add --local --file -", self.bin);
-        let output = self
-            .command(&command)
-            .stdin(Stdio::from(input))
-            .stdout(Stdio::piped())
-            .output()
-            .context("Failed to run ssh")?;
-        if !output.status.success() {
-            anyhow::bail!(
-                "`{command}` on {} failed with {}",
-                self.target,
-                output.status
-            );
-        }
-        let hash: OpHash = String::from_utf8_lossy(&output.stdout).trim().parse()?;
+    pub fn add_blob(&self, file: &Path) -> anyhow::Result<[u8; 32]> {
+        let stored = self.upload(file, &format!("{} blob add --local --file -", self.bin))?;
+        let hash: OpHash = stored.trim().parse()?;
         Ok(hash.0)
     }
 
@@ -315,7 +366,17 @@ impl Remote {
 
     /// The ssh that runs `command` in the remote shell.
     fn command(&self, command: &str) -> Command {
+        let mut ssh = self.ssh(false);
+        ssh.arg(command);
+        ssh
+    }
+
+    /// The ssh to the machine, without a command yet.
+    fn ssh(&self, terminal: bool) -> Command {
         let mut ssh = Command::new(&self.ssh);
+        if terminal {
+            ssh.arg("-t");
+        }
         // Another program than OpenSSH may not know its options.
         if self.ssh == "ssh"
             && let Some(sockets) = shared_connections()
@@ -327,7 +388,7 @@ impl Remote {
                 .arg("-o")
                 .arg(format!("ControlPath={}/%C", sockets.display()));
         }
-        ssh.args(["--", &self.target, command]);
+        ssh.args(["--", &self.target]);
         ssh
     }
 

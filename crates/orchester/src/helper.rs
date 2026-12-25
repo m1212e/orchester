@@ -291,6 +291,10 @@ async fn ask_done(request: HelperRequest) -> anyhow::Result<()> {
 /// with root rights where they are at hand, else say how.
 pub(crate) fn install_for_this_user(root_key: String) {
     let user = current_user();
+    if !helper::running_as_root() && answers() {
+        // `scripts/install.sh` installed it.
+        return;
+    }
     let installed = if helper::running_as_root() {
         install(&user, root_key).map_err(|e| format!("{e:#}"))
     } else {
@@ -319,6 +323,14 @@ pub(crate) fn install_for_this_user(root_key: String) {
             "Run `sudo orchester helper install --user {user}` on this machine to let orchester run containers."
         );
     }
+}
+
+/// Whether a helper of this version serves this user.
+fn answers() -> bool {
+    let version = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(ask(HelperRequest::Version))
+    });
+    matches!(version, Ok(HelperResponse::Version { version }) if version == ::daemon::VERSION)
 }
 
 fn current_user() -> String {

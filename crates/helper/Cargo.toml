@@ -10,6 +10,7 @@ postcard = { workspace = true, features = ["use-std"] }
 anyhow   = { workspace = true }
 tracing  = { workspace = true }
 nix      = { version = "0.31", features = ["socket", "user", "uio", "net", "fs", "mount", "signal", "sched", "process"] }
+rustix   = { version = "1", features = ["fs"] }
 toml     = "1"
 types    = { path = "../types" }
 volume   = { path = "../volume" }

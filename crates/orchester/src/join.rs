@@ -8,7 +8,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::init;
+use crate::install::{self, InstallArgs};
 use crate::known_nodes::{self, KnownNode};
+use crate::node_user;
 use crate::remote::{Remote, RemoteArgs};
 use crate::root_key::RootKeyArgs;
 use crate::token::{self, TokenArgs};
@@ -25,6 +27,8 @@ pub struct JoinArgs {
     #[arg(
         long,
         conflicts_with = "target",
+        // `node_user` passes it on again.
+        overrides_with = "token_file",
         help = "A file holding the join token from `orchester token generate` (- reads it from stdin)"
     )]
     pub token_file: Option<PathBuf>,
@@ -40,6 +44,8 @@ pub struct JoinArgs {
     pub root_key: RootKeyArgs,
     #[command(flatten)]
     pub remote: RemoteArgs,
+    #[command(flatten)]
+    pub install: InstallArgs,
 }
 
 pub async fn handle(args: &JoinArgs, config: &AppConfig) -> anyhow::Result<()> {
@@ -51,8 +57,11 @@ pub async fn handle(args: &JoinArgs, config: &AppConfig) -> anyhow::Result<()> {
                     "--token signs a join token for another machine; this machine joins with --token-file"
                 );
             }
-            let token =
-                AnyJoinToken::decode(&read_token(path)?).context("The join token is not valid")?;
+            let text = read_token(path)?;
+            if let Some(user) = node_user::instead_of_root()? {
+                return user.run_again(&["--token-file", "-"], &text);
+            }
+            let token = AnyJoinToken::decode(&text).context("The join token is not valid")?;
             join_local(&token, &args.peers, config).await
         }
         (None, None) => unreachable!("clap requires a target or a token file"),
@@ -110,6 +119,8 @@ fn join_remote(args: &JoinArgs, target: &str, config: &AppConfig) -> anyhow::Res
     if peers.is_empty() {
         anyhow::bail!("No nodes are known in the cluster file. Pass one with --peer.");
     }
+
+    install::ensure(&remote, &args.install)?;
 
     // The token is bound to the new node, so it is worthless to anyone who
     // gets hold of it on the way.

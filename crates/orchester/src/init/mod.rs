@@ -9,7 +9,9 @@ use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::install::{self, InstallArgs};
 use crate::known_nodes;
+use crate::node_user;
 use crate::remote::{Remote, RemoteArgs};
 use daemon::cluster_id::ClusterId;
 use daemon::node_identity;
@@ -24,11 +26,15 @@ pub struct InitArgs {
     #[arg(
         name = "pubkey",
         long,
+        // `node_user` passes it on again.
+        overrides_with = "pubkey",
         help = "The file with the public key to use as the root key of this cluster (- reads it from stdin)"
     )]
     pub(crate) pubkey: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) remote: RemoteArgs,
+    #[command(flatten)]
+    pub(crate) install: InstallArgs,
 }
 
 pub async fn handle(init_args: &InitArgs, config: &AppConfig) -> anyhow::Result<()> {
@@ -70,6 +76,10 @@ fn init_local(init_args: &InitArgs, config: &AppConfig) -> anyhow::Result<()> {
             pick_key(only_ed25519(keys, "authorized_keys")?)?
         }
     };
+
+    if let Some(user) = node_user::instead_of_root()? {
+        return user.run_again(&["--pubkey", "-"], &pubkey.to_openssh()?);
+    }
 
     let db = Db::open(config)?;
 
@@ -156,6 +166,7 @@ pub(crate) fn finish_setup(db: Db, config: &AppConfig) -> anyhow::Result<()> {
 fn init_remote(init_args: &InitArgs, target: &str, config: &AppConfig) -> anyhow::Result<()> {
     let remote = Remote::new(target, &init_args.remote)?;
     let pubkey = root_key_from_agent(init_args.pubkey.as_deref())?;
+    install::ensure(&remote, &init_args.install)?;
 
     let info = remote.init(&pubkey)?;
     known_nodes::remember(config, &remote, &info)
