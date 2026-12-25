@@ -451,6 +451,11 @@ impl HelperContainerId {
         format!("{}-{}", self.name, self.replica)
     }
 
+    /// The path of the container's cgroup, from the root of the cgroups.
+    pub fn cgroup(&self) -> String {
+        format!("/{}/{}", self.namespace(), self.containerd_id())
+    }
+
     /// A short hash of the id (16 hex digits) that names what the helper
     /// makes for this container on the host, such as its network namespace.
     pub fn hash(&self) -> String {

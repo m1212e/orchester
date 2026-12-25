@@ -125,6 +125,7 @@ async fn build(
                 serving,
             },
         )
+        .accept(crate::who::ALPN, crate::who::Here)
         .accept(iroh_gossip::ALPN, gossip.clone())
         .accept(iroh_docs::ALPN, docs.clone())
         .spawn();

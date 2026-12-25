@@ -15,6 +15,7 @@ mod health;
 mod ingress;
 pub mod join;
 mod limit;
+mod metrics;
 mod net;
 mod node;
 pub mod node_identity;
@@ -43,6 +44,7 @@ pub mod signed;
 mod test_support;
 mod upgrade;
 mod volumes;
+mod who;
 
 use db::Db;
 use iroh::{
@@ -97,6 +99,9 @@ const ALPN: &[u8] = b"orchester/peer/0";
 /// How many requests each open protocol (joining, removal notices) serves
 /// at once. Anyone can connect to them, so they must not tie up the node.
 const MAX_OPEN_REQUESTS: usize = 32;
+/// How long a starting node waits for the members to answer at their
+/// addresses.
+const FIRST_ANSWERS: std::time::Duration = std::time::Duration::from_secs(1);
 /// How often blobs nothing needs any more are deleted.
 const BLOB_GC_EVERY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
@@ -186,13 +191,15 @@ async fn run_until_on(
 
     // Joining is how a node becomes a member, and a removed node can only
     // be told over an open protocol, so only those are open to everyone;
-    // clients prove themselves with a session (D0.1).
+    // clients prove themselves with a session (D0.1). Whoever may be a
+    // member at an old address is asked who it is.
     let gate = MembershipGate::new(&[
         join::ALPN,
         enroll::ALPN,
         removal::ALPN,
         client::ALPN,
         sessions::ALPN,
+        who::ALPN,
     ]);
 
     // The members' reported addresses, so every member is dialable by its
@@ -266,8 +273,9 @@ async fn run_until_on(
     // The members' addresses as this node last synced them, before gossip
     // and the documents dial the members by id: a restarted node (an
     // upgrade, D12.3) otherwise finds no address for them and does not
-    // dial again.
-    if let Err(e) = peers::refresh(&lookup, &node_registry, own_id).await {
+    // dial again. It does not wait long for those that are away.
+    let mut book = peers::AddressBook::new(lookup.clone(), node_registry.clone(), own_id)?;
+    if let Ok(Err(e)) = tokio::time::timeout(FIRST_ANSWERS, book.refresh(|_| ())).await {
         tracing::warn!(error = %e, "could not read the members' addresses");
     }
     let health = Arc::new(std::sync::Mutex::new(health::Tracker::new(
@@ -307,7 +315,6 @@ async fn run_until_on(
     let node = Node {
         registry: node_registry.clone(),
         state: state.clone(),
-        lookup: lookup.clone(),
         topics,
         health: health.clone(),
         runtime,
@@ -383,6 +390,13 @@ async fn run_until_on(
     };
     let _control = ControlServer::start(&config.control_socket_path(), info.clone(), node.clone())?;
     let _sessions = sessions::SessionServer::start(&config.session_socket_path(), node.clone())?;
+    let _metrics = match config.metrics_listen {
+        Some(address) => Some({
+            let own = *endpoint.id().as_bytes();
+            metrics::MetricsServer::start(address, own, node.clone()).await?
+        }),
+        None => None,
+    };
     let addresses = own_addresses(&endpoint, v6_prefix);
     node_registry
         .register(endpoint.id(), Vec::new(), addresses.clone())
@@ -417,6 +431,7 @@ async fn run_until_on(
     ));
 
     let router = Router::builder(endpoint.clone())
+        .accept(who::ALPN, who::Here)
         .accept(
             join::ALPN,
             JoinProtocol {
@@ -528,15 +543,10 @@ async fn run_until_on(
         own_id,
     ));
     let topics = node.topics.clone();
-    tokio::spawn(peers::keep_fresh(
-        node.lookup.clone(),
-        node_registry.clone(),
-        own_id,
-        move |members| {
-            let topics = topics.clone();
-            tokio::spawn(async move { topics.join_peers(members).await });
-        },
-    ));
+    tokio::spawn(peers::keep_fresh(book, move |members| {
+        let topics = topics.clone();
+        tokio::spawn(async move { topics.join_peers(members).await });
+    }));
     // After the first sync, so a joining node folds what it synced.
     node.state.open(db, &docs).await?;
     tracing::info!(

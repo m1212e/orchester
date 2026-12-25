@@ -1,5 +1,5 @@
 use db::Db;
-use iroh::{EndpointAddr, PublicKey, SecretKey, TransportAddr};
+use iroh::{EndpointAddr, PublicKey, SecretKey};
 use iroh_blobs::api::Store as BlobsStore;
 use iroh_docs::api::protocol::{AddrInfoOptions, ShareMode};
 use iroh_docs::api::{Doc, DocsApi};
@@ -320,20 +320,16 @@ impl NodeRegistry {
         Ok(())
     }
 
-    /// The other members, with the addresses they reported.
+    /// The other members, to be dialed by their id: only the endpoint's
+    /// lookup knows which of the addresses they reported are still theirs.
     pub(crate) async fn peers(&self, own_id: PublicKey) -> anyhow::Result<Vec<EndpointAddr>> {
         Ok(self
             .list_nodes()
             .await?
             .into_iter()
             .filter(|entry| entry.node_id != *own_id.as_bytes())
-            .filter_map(|entry| {
-                let id = PublicKey::from_bytes(&entry.node_id).ok()?;
-                Some(EndpointAddr::from_parts(
-                    id,
-                    entry.addrs.into_iter().map(TransportAddr::Ip),
-                ))
-            })
+            .filter_map(|entry| PublicKey::from_bytes(&entry.node_id).ok())
+            .map(EndpointAddr::new)
             .collect())
     }
 

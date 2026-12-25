@@ -66,6 +66,9 @@ pub struct AppConfig {
     /// An OpenSSH private key file the CLI signs with instead of the SSH
     /// agent (D0.3, for CI).
     pub identity: Option<String>,
+    /// Where the daemon serves metrics for Prometheus over HTTP, without
+    /// a password, e.g. `127.0.0.1:9464`. Not at all if not given.
+    pub metrics_listen: Option<std::net::SocketAddr>,
     /// The node's own power settings (§19, D14.3).
     #[serde(default)]
     pub power: PowerConfig,
@@ -103,6 +106,7 @@ impl Default for AppConfig {
             managed: false,
             runtime: Runtime::default(),
             identity: None,
+            metrics_listen: None,
             power: PowerConfig::default(),
         }
     }

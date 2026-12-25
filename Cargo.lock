@@ -1338,6 +1338,7 @@ dependencies = [
  "iroh-relay",
  "n0-future",
  "nix 0.31.3",
+ "noq",
  "orchester-config",
  "postcard",
  "rcgen",

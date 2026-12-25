@@ -47,6 +47,20 @@ fn deploy_ends_once_everything_works_or_says_what_does_not() {
     let ps = cluster.admin(&["ps"]).expect_success();
     assert_eq!(ps.matches("Running").count(), 2, "{ps}");
 
+    let scrape =
+        "exec 3<>/dev/tcp/127.0.0.1/9464; printf 'GET /metrics HTTP/1.1\\r\\n\\r\\n' >&3; cat <&3";
+    let metrics = cluster
+        .exec("node1", &["bash", "-c", scrape], None)
+        .expect_success();
+    assert!(metrics.starts_with("HTTP/1.1 200 OK\r\n"), "{metrics}");
+    for text in [
+        "orchester_node_up{node=\"node2\"} 1",
+        "orchester_replica_running{container=\"my-app/web\",replica=\"0\"",
+        "orchester_container_memory_bytes{container=\"my-app/web\"",
+    ] {
+        assert!(metrics.contains(text), "{text} is missing:\n{metrics}");
+    }
+
     let shown = deploy(&cluster, &compose("1"), "").expect_success();
     assert!(shown.contains("already deployed like this"), "{shown}");
 

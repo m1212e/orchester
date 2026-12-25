@@ -10,8 +10,6 @@ use types::ContainerRuntime;
 pub(crate) struct Node {
     pub(crate) registry: NodeRegistry,
     pub(crate) state: ClusterState,
-    /// The members' addresses the endpoint dials them by (D2.1).
-    pub(crate) lookup: iroh::address_lookup::MemoryLookup,
     /// The node's gossip topics (D2.3).
     pub(crate) topics: crate::gossip::Topics,
     /// The members' liveness, from their heartbeats (D9.1).
@@ -82,7 +80,6 @@ impl std::fmt::Debug for Node {
         f.debug_struct("Node")
             .field("registry", &self.registry)
             .field("state", &self.state)
-            .field("lookup", &self.lookup)
             .field("topics", &self.topics)
             .field("health", &self.health)
             .field("placements", &self.placements)

@@ -42,8 +42,9 @@ pub(crate) async fn save(
         )
     })
     .await;
-    if paused {
-        containerd.resume(id).await?;
+    // Its health check may have ended it meanwhile.
+    if paused && let Err(e) = containerd.resume(id).await {
+        tracing::warn!("{e:#}");
     }
     saved?;
     Ok(0)
