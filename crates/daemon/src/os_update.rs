@@ -158,8 +158,17 @@ impl OsNodes<'_> {
         off && idle && !self.runs(node, target)
     }
 
+    /// Whether a node other than `own` is restarting for an update. It stays
+    /// so if it does not come back: `Dead` may only mean that it needs long.
+    fn is_another_away(&self, own: PublicKey) -> bool {
+        self.reports.iter().any(|(node, report)| {
+            *node != own && matches!(report.state, OsState::Installing | OsState::Restarting)
+        })
+    }
+
     /// Whether it is `own`'s turn to update to `target`: every node before
-    /// it runs that, and the first one has for long enough.
+    /// it runs that or was off all along, the first one has for long enough,
+    /// and no other node is away.
     fn may_start(&self, own: PublicKey, target: &Version, security: bool, now: u64) -> bool {
         let members: Vec<PublicKey> = self.reports.keys().copied().collect();
         let order = owner::rendezvous_order(
@@ -167,7 +176,11 @@ impl OsNodes<'_> {
             &members,
         );
         let runs = |node| self.runs(node, target);
-        if !crate::upgrade::is_turn(&order, runs, self.liveness, self.asleep, own) {
+        let is_turn = order
+            .iter()
+            .take_while(|node| **node != own)
+            .all(|node| runs(*node) || self.missed(*node, target));
+        if !is_turn || self.is_another_away(own) {
             return false;
         }
         let mut candidates = order
@@ -513,6 +526,28 @@ mod tests {
         let reason = String::new();
         cluster.report(1, "1.0.0", OsState::Failed { reason });
         assert!(!cluster.turns(false).contains(&2));
+    }
+
+    #[test]
+    fn nobody_starts_while_another_node_is_away() {
+        let mut cluster = Cluster::new();
+        cluster.report(0, "1.1.0", OsState::Running);
+        cluster.now += 2 * HOUR;
+        // A server may need longer to restart than it takes to count as dead.
+        for state in [OsState::Installing, OsState::Restarting] {
+            cluster.report(1, "1.0.0", state);
+            cluster.dead.insert(cluster.order[1]);
+            assert!(!cluster.turns(false).contains(&2));
+        }
+
+        // The second node seemed dead, so the third one started.
+        cluster.report(1, "1.0.0", OsState::Running);
+        assert_eq!(cluster.turns(false), [2]);
+        cluster.report(2, "1.0.0", OsState::Installing);
+        cluster.dead.clear();
+        assert!(!cluster.turns(false).contains(&1));
+        cluster.report(2, "1.1.0", OsState::Running);
+        assert_eq!(cluster.turns(false), [1]);
     }
 
     #[test]

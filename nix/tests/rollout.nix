@@ -224,13 +224,15 @@ in
       with subtest("only one node was away at a time"):
         spans = []
         for server in servers:
-          journal = server.succeed("journalctl -u orchester.service -o short-unix --no-pager | cat")
+          # `--merge`: these VMs have no hardware id, so each start gets a new
+          # machine id and with it another directory.
+          journal = server.succeed("journalctl --merge -u orchester.service -o short-unix --no-pager | cat")
           journal = re.sub(r"\x1b\[[0-9;]*m", "", journal)
           times = {
             state: [float(line.split()[0]) for line in journal.splitlines() if re.search(rf'state="?{state}', line)]
-            for state in ("downloading", "running")
+            for state in ("installing", "running")
           }
-          spans.append((times["downloading"][0], times["running"][-1]))
+          spans.append((times["installing"][-1], times["running"][-1]))
         spans.sort()
         for (_, done), (begin, _) in zip(spans, spans[1:]):
           assert done <= begin, spans

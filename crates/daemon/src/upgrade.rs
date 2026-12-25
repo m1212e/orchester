@@ -88,7 +88,7 @@ pub(crate) fn may_start(
 
 /// Whether every node before `own` in `order` is `done`, `Dead` or asleep.
 /// Pure.
-pub(crate) fn is_turn(
+fn is_turn(
     order: &[iroh::PublicKey],
     done: impl Fn(iroh::PublicKey) -> bool,
     liveness: impl Fn(iroh::PublicKey) -> types::Liveness,
