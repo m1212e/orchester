@@ -44,6 +44,7 @@ mod volumes;
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use db::Db;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use crate::cluster::ClusterCommand;
@@ -93,6 +94,31 @@ impl Cli {
             self.command,
             Commands::Daemon { .. } | Commands::Id | Commands::SelfCheck | Commands::Session
         ) || args.into_iter().any(|arg| arg == "--local")
+    }
+
+    /// What is logged unless `RUST_LOG` says otherwise. The libraries report
+    /// every connection, and as errors what is none, such as an endpoint
+    /// that a short command closes.
+    fn log_filter(&self) -> String {
+        let level = self.default_log_filter();
+        let libraries = match (self.verbose, &self.command) {
+            (true, _) => return level.to_owned(),
+            (false, Commands::Daemon { .. }) => "warn",
+            (false, _) => "off",
+        };
+        let names = [
+            "iroh",
+            "iroh_blobs",
+            "iroh_docs",
+            "iroh_gossip",
+            "iroh_relay",
+            "iroh_util",
+            "noq",
+            "noq_proto",
+        ];
+        names.iter().fold(level.to_owned(), |all, name| {
+            format!("{all},{name}={libraries}")
+        })
     }
 
     /// The log level used unless `RUST_LOG` says otherwise: the daemon
@@ -397,9 +423,10 @@ async fn main() -> anyhow::Result<()> {
     // other orchester instances read.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(cli.default_log_filter())),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(cli.log_filter())),
         )
         .init();
 

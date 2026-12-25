@@ -115,8 +115,8 @@ impl Asker {
         let mut config = noq::ClientConfig::new(Arc::new(quic));
         // iroh warns about connections without its extensions.
         let mut transport = noq::TransportConfig::default();
-        transport.max_concurrent_multipath_paths(2);
-        transport.max_remote_nat_traversal_addresses(1);
+        transport.max_concurrent_multipath_paths(8);
+        transport.max_remote_nat_traversal_addresses(32);
         config.transport_config(Arc::new(transport));
         Ok(config)
     }

@@ -15,6 +15,9 @@ use crate::join::Peer;
 use crate::known_nodes::KnownNodes;
 use crate::op;
 
+/// Names a mirror of the releases, for this command and the install script.
+pub const RELEASES_VARIABLE: &str = "ORCHESTER_RELEASES";
+
 /// Which node a command talks to.
 #[derive(Args, Debug, Clone)]
 pub struct TargetArgs {
@@ -139,11 +142,21 @@ impl Remote {
         Ok(self.run(&probe, None)?.trim() == "yes")
     }
 
-    /// Runs the install script there: for a node, with `binary` or the
-    /// release `version`.
-    pub fn install_node(
+    /// The processor of the machine, as Rust's targets name it.
+    pub fn processor(&self) -> anyhow::Result<String> {
+        Ok(match self.run("uname -m", None)?.trim() {
+            "arm64" => "aarch64".to_owned(),
+            "amd64" => "x86_64".to_owned(),
+            other => other.to_owned(),
+        })
+    }
+
+    /// Runs the install script there: for `what` (`--node` or `--helper`),
+    /// with `binary` or the release `version`.
+    pub fn install(
         &self,
         script: &str,
+        what: &str,
         binary: Option<&Path>,
         version: &str,
     ) -> anyhow::Result<()> {
@@ -162,10 +175,20 @@ impl Remote {
                 }
                 None => format!("--version '{version}'"),
             };
+            let from = match std::env::var(RELEASES_VARIABLE) {
+                Ok(from) => {
+                    anyhow::ensure!(
+                        !from.contains('\''),
+                        "Invalid {RELEASES_VARIABLE}: `{from}`"
+                    );
+                    format!("{RELEASES_VARIABLE}='{from}' ")
+                }
+                Err(_) => String::new(),
+            };
             // sudo may ask for a password.
             let asks = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
             let mut ssh = self.ssh(asks);
-            ssh.arg(format!("sh '{directory}/install.sh' --node {which}"));
+            ssh.arg(format!("{from}sh '{directory}/install.sh' {what} {which}"));
             let status = ssh.status().context("Failed to run ssh")?;
             anyhow::ensure!(
                 status.success(),

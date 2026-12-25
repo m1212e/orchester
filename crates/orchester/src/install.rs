@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use crate::remote::Remote;
 
-const SCRIPT: &str = include_str!("../../../scripts/install.sh");
+pub const SCRIPT: &str = include_str!("../../../scripts/install.sh");
 
 #[derive(Args, Debug, Clone)]
 #[command(next_help_heading = "Remote machine")]
@@ -37,5 +37,10 @@ pub fn ensure(remote: &Remote, args: &InstallArgs) -> anyhow::Result<()> {
         "There is no orchester on {target}. Leave out --no-install to install it, or say where it is with --remote-bin."
     );
     eprintln!("Installing orchester {} on {target}", ::daemon::VERSION);
-    remote.install_node(SCRIPT, args.install_binary.as_deref(), ::daemon::VERSION)
+    remote.install(
+        SCRIPT,
+        "--node",
+        args.install_binary.as_deref(),
+        ::daemon::VERSION,
+    )
 }

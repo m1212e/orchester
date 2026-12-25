@@ -5,6 +5,7 @@
 
 mod backup;
 mod os_updates;
+mod upgrade_files;
 
 use anyhow::Context;
 use clap::{Args, Subcommand};
@@ -63,9 +64,15 @@ pub struct UpgradeArgs {
         long = "binary",
         value_name = "TARGET=PATH",
         requires = "version",
-        help = "The binary for one target, e.g. x86_64-unknown-linux-gnu=./orchester; once per target"
+        help = "Use this binary for one target, e.g. x86_64-unknown-linux-musl=./orchester, instead of downloading the release; once per target"
     )]
     pub binaries: Vec<BinaryArg>,
+    #[arg(
+        long,
+        conflicts_with_all = ["status", "rollback"],
+        help = "Leave the helper service of the nodes as it is, which needs root over SSH to be replaced"
+    )]
+    pub skip_helpers: bool,
     #[command(flatten)]
     pub target: TargetArgs,
     #[command(flatten)]
@@ -181,16 +188,24 @@ pub(crate) fn render_config(config: Option<&types::ClusterConfig>) -> String {
 async fn publish(version: &str, args: &UpgradeArgs, config: &AppConfig) -> anyhow::Result<()> {
     semver::Version::parse(version)
         .with_context(|| format!("`{version}` is not a semantic version, e.g. 1.2.0"))?;
-    if args.binaries.is_empty() {
-        anyhow::bail!("cluster upgrade needs a binary: pass --binary <target>=<path>");
-    }
     if args.target.iroh {
         anyhow::bail!(
             "cluster upgrade needs SSH access to one node (--via or the cluster file); --iroh cannot upload binaries yet"
         );
     }
+    let directory = tempfile::tempdir()?;
+    let files = if args.binaries.is_empty() {
+        upgrade_files::download(version, directory.path()).await?
+    } else {
+        args.binaries.clone()
+    };
+    if !args.skip_helpers {
+        // First, as a new helper understands an old daemon, but not the
+        // other way around.
+        upgrade_files::replace_helpers(version, args, config)?;
+    }
     let mut binaries = Vec::new();
-    for binary in &args.binaries {
+    for binary in &files {
         let (hash, size) = hash_file(&binary.path)?;
         binaries.push(UpgradeBinary {
             target: binary.target.clone(),
@@ -200,20 +215,20 @@ async fn publish(version: &str, args: &UpgradeArgs, config: &AppConfig) -> anyho
     }
     let stored = if args.target.local {
         let mut stored = Vec::new();
-        for binary in &args.binaries {
+        for binary in &files {
             stored.push(crate::blob::add_local(config, &binary.path).await?.0);
         }
         stored
     } else {
         let (_, known) = known_nodes::load_in_use(config)?;
         on_any_node(&args.target, &known, None, |remote: &Remote| {
-            args.binaries
+            files
                 .iter()
                 .map(|binary| remote.add_blob(&binary.path))
                 .collect::<anyhow::Result<Vec<_>>>()
         })?
     };
-    for ((binary, wanted), got) in args.binaries.iter().zip(&binaries).zip(&stored) {
+    for ((binary, wanted), got) in files.iter().zip(&binaries).zip(&stored) {
         if *got != wanted.hash {
             anyhow::bail!(
                 "The node stored {} as {}, not as {}: the upload was damaged",

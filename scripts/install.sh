@@ -10,6 +10,8 @@
 set -eu
 
 REPOSITORY=https://github.com/m1212e/orchester
+# A mirror has the files of a release below <mirror>/v<version>/.
+DOWNLOADS=${ORCHESTER_RELEASES:-$REPOSITORY/releases/download}
 RELEASES=https://api.github.com/repos/m1212e/orchester/releases?per_page=100
 # The daemon's user replaces the binary in an upgrade, so on a node the
 # binary is in a directory that belongs to that user.
@@ -24,6 +26,8 @@ Usage: install.sh [options]
 
   --node            also install what a node of a cluster needs (Linux with
                     systemd; asks sudo unless it runs as root)
+  --helper          only replace the helper service of a node, which upgrades
+                    of the cluster leave as it is
   --user NAME       the user the daemon of the node runs as [default: the one
                     who runs this, or `orchester`, which is created, for root]
   --version X.Y.Z   the version to install [default: the newest]
@@ -90,9 +94,9 @@ download() {
     fi
     file=orchester-$(target)
     say "Downloading orchester $version"
-    fetch "$REPOSITORY/releases/download/v$version/$file" "$1" ||
+    fetch "$DOWNLOADS/v$version/$file" "$1" ||
         fail "there is no $file in release $version"
-    wanted=$(fetch "$REPOSITORY/releases/download/v$version/SHA256SUMS" |
+    wanted=$(fetch "$DOWNLOADS/v$version/SHA256SUMS" |
         sed -n "s/^\([0-9a-f]\{64\}\)  $file\$/\1/p")
     if has sha256sum; then
         got=$(sha256sum <"$1")
@@ -110,7 +114,15 @@ containerd_version() {
     containerd --version | sed 's/^[^ ]* [^ ]* v\{0,1\}\([0-9.]*\).*/\1/'
 }
 
-apt_get() { as_root env DEBIAN_FRONTEND=noninteractive apt-get -qq -o DPkg::Lock::Timeout=120 "$@" >&2; }
+# Runs a package manager, whose long output matters only if it fails.
+quietly() {
+    as_root "$@" >"$work/log" 2>&1 || {
+        cat "$work/log" >&2
+        fail "\`$*\` failed"
+    }
+}
+
+apt_get() { quietly env DEBIAN_FRONTEND=noninteractive apt-get -q -o DPkg::Lock::Timeout=120 "$@"; }
 
 install_packages() {
     # What the distribution calls itself, as ID and ID_LIKE.
@@ -135,22 +147,22 @@ install_packages() {
         fi
         ;;
     *" rhel "* | *" fedora "* | *" centos "*)
-        as_root dnf -q -y install ca-certificates nftables iproute e2fsprogs >&2
+        quietly dnf -y install ca-certificates nftables iproute e2fsprogs
         [ -z "$present" ] || return 0
         if [ "$ID" = fedora ]; then
-            as_root dnf -q -y install containerd >&2
+            quietly dnf -y install containerd
         else
             say "Adding Docker's package repository, for containerd"
             fetch https://download.docker.com/linux/centos/docker-ce.repo "$work/docker.repo"
             as_root install -m 0644 "$work/docker.repo" /etc/yum.repos.d/docker-ce.repo
-            as_root dnf -q -y install containerd.io >&2
+            quietly dnf -y install containerd.io
         fi
         ;;
     *" suse "* | *" opensuse "*)
-        as_root zypper -q --non-interactive install ca-certificates nftables iproute2 e2fsprogs containerd >&2
+        quietly zypper --non-interactive install ca-certificates nftables iproute2 e2fsprogs containerd
         ;;
     *" arch "*)
-        as_root pacman -S --needed --noconfirm -q ca-certificates nftables iproute2 e2fsprogs containerd runc >&2
+        quietly pacman -S --needed --noconfirm ca-certificates nftables iproute2 e2fsprogs containerd runc
         ;;
     *)
         for program in containerd runc nft ip mkfs.ext4 resize2fs; do
@@ -184,7 +196,7 @@ install_node() {
     [ "$(uname -s)" = Linux ] || fail "only Linux machines can be nodes"
     [ -d /run/systemd/system ] || fail "a node needs systemd to run its services"
     install_packages
-    as_root systemctl enable --now containerd >&2
+    quietly systemctl enable --now containerd
 
     if [ -z "$user" ]; then
         user=$(id -un)
@@ -200,9 +212,10 @@ install_node() {
         # `orchester` run by root on this machine acts as that user.
         mkdir -p "${NODE_USER_FILE%/*}"
         echo "$user" >"$NODE_USER_FILE"
+    else
+        # Its services run while it is not logged in.
+        as_root loginctl enable-linger "$user"
     fi
-    # Its services run while it is not logged in.
-    as_root loginctl enable-linger "$user"
 
     as_root install -d -o "$user" -g "$(id -gn "$user")" "$NODE_DIR"
     as_root install -o "$user" -g "$(id -gn "$user")" -m 0755 "$1" "$NODE_DIR/orchester.new"
@@ -210,18 +223,27 @@ install_node() {
     as_root mkdir -p /usr/local/bin
     as_root ln -sf "$NODE_DIR/orchester" /usr/local/bin/orchester
     # Only the new helper knows what the new daemon asks of it.
-    as_root "$NODE_DIR/orchester" helper install --user "$user" >&2
-
-    uid=$(id -u "$user")
-    tries=0
-    while [ ! -S "/run/user/$uid/bus" ] && [ $tries -lt 50 ]; do
-        sleep 0.2
-        tries=$((tries + 1))
-    done
+    quietly "$NODE_DIR/orchester" helper install --user "$user"
     # On a machine that was a node before.
-    as_root runuser -u "$user" -- env "XDG_RUNTIME_DIR=/run/user/$uid" \
-        systemctl --user try-restart orchester.service 2>/dev/null || true
+    as_root systemctl try-restart orchester.service 2>/dev/null || true
+    [ "$(id -u)" = 0 ] || systemctl --user try-restart orchester.service 2>/dev/null || true
     say "Installed $("$NODE_DIR/orchester" --version) for a node, which runs as $user"
+}
+
+# -------------------------------------------------------------- its helper
+
+HELPER_UNIT=/etc/systemd/system/orchester-helper.service
+HELPER_CONFIG=/etc/orchester/helper.toml
+
+install_helper() {
+    user=$(as_root sed -n 's/^user = "\(.*\)"$/\1/p' "$HELPER_CONFIG")
+    [ -n "$user" ] || fail "$HELPER_CONFIG does not say whom the helper serves"
+    # Where only root can change it before it runs.
+    new=/usr/local/libexec/orchester-helper.next
+    as_root install -D -o root -g root -m 0755 "$1" "$new"
+    quietly "$new" helper install --user "$user"
+    say "Installed the helper of $("$new" --version)"
+    as_root rm -f "$new"
 }
 
 # --------------------------------------------------------- the command only
@@ -246,10 +268,11 @@ install_command() {
 }
 
 main() {
-    node='' version='' binary='' user=''
+    node='' helper='' version='' binary='' user=''
     while [ $# -gt 0 ]; do
         case $1 in
         --node) node=1 ;;
+        --helper) helper=1 ;;
         --user | --version | --binary)
             [ $# -gt 1 ] || fail "$1 needs a value"
             case $1 in
@@ -271,6 +294,10 @@ main() {
         shift
     done
 
+    if [ -n "$helper" ] && ! [ -e "$HELPER_UNIT" ]; then
+        say "There is no helper service to replace on this machine"
+        exit 0
+    fi
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
     trap 'exit 1' INT TERM
@@ -279,7 +306,9 @@ main() {
         download "$binary"
     fi
     chmod +x "$binary" 2>/dev/null || true
-    if [ -n "$node" ]; then
+    if [ -n "$helper" ]; then
+        install_helper "$binary"
+    elif [ -n "$node" ]; then
         install_node "$binary"
     else
         install_command "$binary"

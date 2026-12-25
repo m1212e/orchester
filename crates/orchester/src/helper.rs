@@ -342,6 +342,7 @@ fn current_user() -> String {
 fn run_systemctl(args: &[&str]) -> anyhow::Result<()> {
     // stdout belongs to what `init` and `join` print for the admin's machine.
     let status = Command::new("systemctl")
+        .arg("--quiet")
         .args(args)
         .stdout(std::io::stderr())
         .status()?;

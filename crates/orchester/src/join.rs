@@ -59,7 +59,7 @@ pub async fn handle(args: &JoinArgs, config: &AppConfig) -> anyhow::Result<()> {
             }
             let text = read_token(path)?;
             if let Some(user) = node_user::instead_of_root()? {
-                return user.run_again(&["--token-file", "-"], &text);
+                return user.set_up(&["--token-file", "-"], &text);
             }
             let token = AnyJoinToken::decode(&text).context("The join token is not valid")?;
             join_local(&token, &args.peers, config).await

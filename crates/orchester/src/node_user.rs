@@ -11,6 +11,13 @@ use std::process::{Command, Stdio};
 
 /// Written by `scripts/install.sh`.
 const FILE: &str = "/etc/orchester/node-user";
+/// Set where root goes on after the user's part of the setup.
+const PART_OF_SETUP: &str = "ORCHESTER_PART_OF_SETUP";
+
+/// Whether root starts the services once this ends.
+pub fn is_part_of_setup() -> bool {
+    std::env::var_os(PART_OF_SETUP).is_some()
+}
 
 #[derive(Debug)]
 pub struct NodeUser {
@@ -57,8 +64,7 @@ impl NodeUser {
             .env("HOME", &self.home)
             .env("USER", &self.name)
             .env("LOGNAME", &self.name)
-            // Where the user's systemd listens.
-            .env("XDG_RUNTIME_DIR", format!("/run/user/{}", self.uid))
+            .env_remove("XDG_RUNTIME_DIR")
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME");
@@ -74,12 +80,14 @@ impl NodeUser {
         }
     }
 
-    /// Runs this command again as the user, with `more` arguments and
-    /// `input`: for what only root can read.
-    pub fn run_again(&self, more: &[&str], input: &str) -> anyhow::Result<()> {
+    /// Sets the node up: this command again as the user, with `more`
+    /// arguments and `input`, which only root can read, and then its
+    /// service.
+    pub fn set_up(&self, more: &[&str], input: &str) -> anyhow::Result<()> {
         let mut child = self
             .again()?
             .args(more)
+            .env(PART_OF_SETUP, "1")
             .stdin(Stdio::piped())
             .spawn()
             .with_context(|| format!("Cannot run orchester as {}", self.name))?;
@@ -91,7 +99,8 @@ impl NodeUser {
         if !status.success() {
             std::process::exit(status.code().unwrap_or(1));
         }
-        Ok(())
+        crate::init::service::register_daemon_system_service(&self.name)
+            .context("The node is set up, but its daemon does not start")
     }
 }
 
