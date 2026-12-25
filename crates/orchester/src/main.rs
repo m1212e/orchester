@@ -121,8 +121,10 @@ impl Cli {
             // Says each query it answers.
             "hickory_server",
         ];
-        // They repeat for as long as a node has no way to the internet.
-        let repeated = "iroh::net_report=error,iroh::address_lookup=error";
+        // They repeat for as long as a node has no way to the internet, or
+        // another node is off, which the daemon says itself.
+        let repeated = "iroh::net_report=error,iroh::address_lookup=error,\
+                        iroh::socket::remote_map=error,iroh_docs::engine::live=error";
         names
             .iter()
             .fold(format!("{level},{repeated}"), |all, name| {
