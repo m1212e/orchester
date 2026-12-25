@@ -1,0 +1,223 @@
+//! `orchester volumes list|remove`: the data containers keep on nodes. It
+//! outlives them: an undeploy leaves it where it is.
+
+use clap::{Args, Subcommand};
+use orchester_config::AppConfig;
+use std::io::IsTerminal;
+use types::{ContainerPath, ControlRequest, ControlResponse, SpacePath, VolumeEntry};
+
+use crate::connection::{Connection, unexpected};
+use crate::remote::TargetArgs;
+use crate::root_key::RootKeyArgs;
+
+#[derive(Subcommand, Debug)]
+pub enum VolumesCommand {
+    /// list the volumes that hold data, and the nodes they are on.
+    List {
+        #[arg(help = "Only the volumes in this space and the spaces below it")]
+        space: Option<SpacePath>,
+        #[command(flatten)]
+        common: VolumesArgs,
+    },
+    /// delete the data of a volume that no deployment uses, for good.
+    Remove {
+        #[arg(help = "The container the volume belonged to, as <space>/<name>")]
+        container: ContainerPath,
+        #[arg(help = "The name of the volume")]
+        volume: String,
+        #[arg(long, default_value_t = 0, help = "The replica whose volume to delete")]
+        replica: u32,
+        #[arg(
+            long,
+            value_name = "NAME|ID",
+            help = "The node whose data to delete, if several hold this volume"
+        )]
+        node: Option<String>,
+        #[arg(long, help = "Do not ask first")]
+        yes: bool,
+        #[command(flatten)]
+        common: VolumesArgs,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct VolumesArgs {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    /// Signs the session with --iroh.
+    #[command(flatten)]
+    pub root_key: RootKeyArgs,
+}
+
+pub async fn handle(command: &VolumesCommand, config: &AppConfig) -> anyhow::Result<()> {
+    match command {
+        VolumesCommand::List { space, common } => {
+            print!("{}", render(&volumes(space.clone(), common, config).await?));
+            Ok(())
+        }
+        VolumesCommand::Remove {
+            container,
+            volume,
+            replica,
+            node,
+            yes,
+            common,
+        } => {
+            let entries = volumes(Some(container.space.clone()), common, config).await?;
+            let holding: Vec<&VolumeEntry> = entries
+                .iter()
+                .filter(|e| e.container == *container && e.replica == *replica && e.name == *volume)
+                .collect();
+            let entry = pick(&holding, node.as_deref())?;
+            let what = format!(
+                "volume {volume} of {container}, replica {replica}, on node {}",
+                node_column(entry)
+            );
+            if !yes {
+                confirm(&what)?;
+            }
+            let connection =
+                Connection::open_node(&entry.node, &common.target, &common.root_key, config)
+                    .await?;
+            let request = ControlRequest::RemoveVolume {
+                container: container.clone(),
+                replica: *replica,
+                name: volume.clone(),
+            };
+            let removed = connection.ask(&request).await;
+            connection.close().await;
+            match removed? {
+                ControlResponse::VolumeRemoved => println!("Deleted {what}"),
+                response => return unexpected(response),
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn volumes(
+    space: Option<SpacePath>,
+    common: &VolumesArgs,
+    config: &AppConfig,
+) -> anyhow::Result<Vec<VolumeEntry>> {
+    let connection = Connection::open(&common.target, &common.root_key, config).await?;
+    let answer = connection.ask(&ControlRequest::Volumes { space }).await;
+    connection.close().await;
+    match answer? {
+        ControlResponse::Volumes { volumes } => Ok(volumes),
+        response => unexpected(response),
+    }
+}
+
+/// The one entry meant: by the node's name or the start of its id if
+/// several nodes hold the volume.
+fn pick<'a>(holding: &[&'a VolumeEntry], node: Option<&str>) -> anyhow::Result<&'a VolumeEntry> {
+    let matching: Vec<&VolumeEntry> = holding
+        .iter()
+        .copied()
+        .filter(|entry| {
+            node.is_none_or(|node| {
+                entry.node_name.as_deref() == Some(node) || id_of(entry).starts_with(node)
+            })
+        })
+        .collect();
+    match matching.as_slice() {
+        [entry] => Ok(entry),
+        [] => anyhow::bail!("No node holds this volume. See `orchester volumes list`."),
+        several => {
+            let nodes: Vec<String> = several.iter().map(|entry| node_column(entry)).collect();
+            anyhow::bail!(
+                "Several nodes hold this volume: {}. Pass one with --node.",
+                nodes.join(", ")
+            )
+        }
+    }
+}
+
+fn confirm(what: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        std::io::stdin().is_terminal(),
+        "Pass --yes to delete the {what} without being asked"
+    );
+    let delete = inquire::Confirm::new(&format!("Delete the {what}? Its data is lost."))
+        .with_default(false)
+        .prompt()?;
+    anyhow::ensure!(delete, "Nothing was deleted");
+    Ok(())
+}
+
+fn id_of(entry: &VolumeEntry) -> String {
+    entry
+        .node
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn node_column(entry: &VolumeEntry) -> String {
+    entry
+        .node_name
+        .clone()
+        .unwrap_or_else(|| id_of(entry)[..10].to_owned())
+}
+
+fn render(volumes: &[VolumeEntry]) -> String {
+    let mut table = format!(
+        "{:<32}  {:>7}  {:<16}  {:<16}  USED\n",
+        "CONTAINER", "REPLICA", "VOLUME", "NODE"
+    );
+    for entry in volumes {
+        table.push_str(&format!(
+            "{:<32}  {:>7}  {:<16}  {:<16}  {}\n",
+            entry.container.to_string(),
+            entry.replica,
+            entry.name,
+            node_column(entry),
+            if entry.in_use { "yes" } else { "no" }
+        ));
+    }
+    table
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(node: u8, name: Option<&str>) -> VolumeEntry {
+        VolumeEntry {
+            container: "my-app/db".parse().unwrap(),
+            replica: 0,
+            name: "data".to_owned(),
+            node: [node; 32],
+            node_name: name.map(str::to_owned),
+            in_use: false,
+        }
+    }
+
+    #[test]
+    fn a_volume_on_several_nodes_needs_the_node_named() {
+        let (one, two) = (entry(1, Some("node1")), entry(2, None));
+        let both = [&one, &two];
+
+        assert_eq!(pick(&both[..1], None).unwrap(), &one);
+        assert_eq!(pick(&both, Some("node1")).unwrap(), &one);
+        assert_eq!(pick(&both, Some("0202")).unwrap(), &two);
+        let error = pick(&both, None).unwrap_err().to_string();
+        assert!(error.contains("node1, 0202020202"), "{error}");
+        assert!(pick(&both, Some("node3")).is_err());
+    }
+
+    #[test]
+    fn the_table_shows_whether_a_volume_is_used() {
+        let used = VolumeEntry {
+            in_use: true,
+            ..entry(1, Some("node1"))
+        };
+        let table = render(&[used, entry(2, None)]);
+        let last: Vec<&str> = table
+            .lines()
+            .map(|line| line.split_whitespace().last().unwrap())
+            .collect();
+        assert_eq!(last, ["USED", "yes", "no"]);
+    }
+}

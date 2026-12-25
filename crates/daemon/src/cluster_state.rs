@@ -623,20 +623,7 @@ mod tests {
             containers: vec![Container {
                 space: name.parse().unwrap(),
                 name: "web".to_owned(),
-                spec: ContainerSpec {
-                    image: "nginx".to_owned(),
-                    replicas: 1,
-                    volumes: vec![],
-                    env: Default::default(),
-                    ports: vec![],
-                    resources: None,
-                    pin: None,
-                    proxy: None,
-                    backend: None,
-                    command: None,
-                    power: None,
-                    egress: Default::default(),
-                },
+                spec: ContainerSpec::new("nginx"),
             }],
             seq,
         }

@@ -9,6 +9,7 @@ use types::{Container, ContainerPath, ContainerSpec, Liveness, NodeState, Pin};
 use super::score::{Candidate, choose};
 use crate::health::Capacity;
 use crate::placement::{FENCING_STEP, Placement};
+use crate::volumes::Homes;
 
 /// The placements this node must write as the owner of containers (D8.4).
 /// Pure; `placements` are the resolved ones.
@@ -30,6 +31,11 @@ use crate::placement::{FENCING_STEP, Placement};
 /// a missing node is `Active`). A replica on a draining node is moved, but
 /// only one per container in each plan (the loop spaces those moves 10 s
 /// apart), and it stays while no other node can take it.
+///
+/// A replica that keeps data on its node (`keeps_data`) is sticky and does
+/// not leave a draining node. It starts only where its data is (`homes`);
+/// while that node takes nothing, or a pin names another one, it stays
+/// unplaced rather than start without its data.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan(
     snapshot: &Snapshot,
@@ -41,6 +47,7 @@ pub(crate) fn plan(
     sees_majority: bool,
     names: &BTreeMap<PublicKey, String>,
     node_states: &BTreeMap<PublicKey, NodeState>,
+    homes: &Homes,
 ) -> Vec<Placement> {
     if !sees_majority {
         return Vec::new();
@@ -89,7 +96,8 @@ pub(crate) fn plan(
         let existing = resolved.get(&path).cloned().unwrap_or_default();
         let replicas = container.spec.replicas;
         let pin = effective_pin(snapshot, container);
-        let sticky = pin.as_ref() == Some(&Pin::Auto);
+        let keeps_data = container.spec.keeps_data();
+        let sticky = pin.as_ref() == Some(&Pin::Auto) || keeps_data;
         let pinned_to = match pin.as_ref().map(|pin| resolve_pin(pin, members, names)) {
             None => None,
             Some(Ok(node)) => node,
@@ -122,16 +130,19 @@ pub(crate) fn plan(
             let Some(node) = existing.get(&replica).and_then(|p| p.node_id()) else {
                 continue;
             };
+            let home = homes.of(&path, replica, &container.spec, Some(node));
             let stays = match pinned_to {
+                // It runs with its data here; a pin does not take it away.
+                _ if home == Some(node) => members.contains(&node),
                 // Pinned: on its node while that is a member, whatever its
                 // liveness, since it cannot go anywhere else.
                 Some(pinned) => node == pinned && members.contains(&node),
                 None => {
-                    let sticky_kept = existing[&replica].sticky;
+                    let sticky_kept = existing[&replica].sticky || keeps_data;
                     members.contains(&node) && (liveness(node) != Liveness::Dead || sticky_kept)
                 }
             };
-            if stays && state_of(node) == NodeState::Draining && leaving.is_none() {
+            if stays && state_of(node) == NodeState::Draining && leaving.is_none() && !keeps_data {
                 leaving = Some(replica);
             } else if stays {
                 kept.insert(replica, node);
@@ -142,9 +153,11 @@ pub(crate) fn plan(
                 continue;
             }
             let previous = existing.get(&replica).copied();
+            let home = homes.of(&path, replica, &container.spec, None);
             let candidates: Vec<Candidate> = open
                 .iter()
                 .filter(|node| pinned_to.is_none_or(|pinned| **node == pinned))
+                .filter(|node| home.is_none_or(|home| **node == home))
                 .map(|node| {
                     let free = capacity.get(node).copied().unwrap_or_default();
                     Candidate {
@@ -225,6 +238,7 @@ pub(crate) fn plan_around_restarts(
     sees_majority: bool,
     names: &BTreeMap<PublicKey, String>,
     node_states: &BTreeMap<PublicKey, NodeState>,
+    homes: &Homes,
     restarting: &BTreeSet<PublicKey>,
 ) -> Vec<Placement> {
     let mut closed = node_states.clone();
@@ -239,6 +253,7 @@ pub(crate) fn plan_around_restarts(
         sees_majority,
         names,
         &closed,
+        homes,
     );
     let only_restarts = |node: PublicKey| {
         restarting.contains(&node) && node_states.get(&node) != Some(&NodeState::Draining)
@@ -264,6 +279,7 @@ pub(crate) fn to_wake(
     names: &BTreeMap<PublicKey, String>,
     asleep: &[PublicKey],
     node_states: &BTreeMap<PublicKey, NodeState>,
+    homes: &Homes,
 ) -> std::collections::BTreeSet<PublicKey> {
     let mut wake = std::collections::BTreeSet::new();
     let containers = snapshot
@@ -285,6 +301,13 @@ pub(crate) fn to_wake(
                 }
             }
             Some(Err(_)) => {}
+            Some(Ok(None)) | None if container.spec.keeps_data() => {
+                wake.extend(
+                    (0..container.spec.replicas)
+                        .filter_map(|replica| homes.of(&path, replica, &container.spec, None))
+                        .filter(|home| asleep.contains(home)),
+                );
+            }
             Some(Ok(None)) | None => {
                 let open: Vec<PublicKey> = asleep
                     .iter()
@@ -491,18 +514,8 @@ mod tests {
 
     fn spec(replicas: u32) -> ContainerSpec {
         ContainerSpec {
-            image: "nginx".to_owned(),
             replicas,
-            volumes: Vec::new(),
-            env: Default::default(),
-            ports: Vec::new(),
-            resources: None,
-            pin: None,
-            proxy: None,
-            backend: None,
-            command: None,
-            power: None,
-            egress: Default::default(),
+            ..ContainerSpec::new("nginx")
         }
     }
 
@@ -577,6 +590,7 @@ mod tests {
             true,
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &Homes::default(),
         );
 
         assert_eq!(written.len(), 2);
@@ -609,6 +623,7 @@ mod tests {
             true,
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &Homes::default(),
         );
 
         assert_eq!(written, Vec::new());
@@ -631,6 +646,7 @@ mod tests {
             true,
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &Homes::default(),
         );
 
         assert_eq!(written.len(), 1, "{written:?}");
@@ -659,6 +675,7 @@ mod tests {
             true,
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &Homes::default(),
         );
         written.sort_by_key(|p| p.replica);
 
@@ -687,6 +704,7 @@ mod tests {
             false,
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &Homes::default(),
         );
 
         assert_eq!(written, Vec::new());
@@ -714,6 +732,7 @@ mod tests {
             true,
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &Homes::default(),
         );
 
         assert_eq!(written, Vec::new());
@@ -746,6 +765,7 @@ mod tests {
             true,
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &Homes::default(),
         );
 
         assert_eq!(written.len(), 1, "{written:?}");
@@ -778,9 +798,71 @@ mod tests {
             true,
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &Homes::default(),
         );
 
         assert_eq!(written, Vec::new());
+    }
+
+    #[test]
+    fn a_replica_with_a_volume_starts_only_where_its_data_is() {
+        let (members, own) = members();
+        let home = *members.iter().find(|m| **m != own).unwrap();
+        let mut snapshot = snapshot(1);
+        snapshot.deployments.values_mut().next().unwrap().containers[0]
+            .spec
+            .volumes = vec![types::VolumeSpec {
+            name: "data".to_owned(),
+            mount: "/data".to_owned(),
+            mode: Default::default(),
+            replicas: None,
+            host_path: None,
+            read_only: false,
+        }];
+        let homes = Homes::new(&BTreeMap::from([(
+            home,
+            crate::volumes::NodeVolumes {
+                node_id: *home.as_bytes(),
+                volumes: vec![crate::volumes::HeldVolume {
+                    container: path("web"),
+                    replica: 0,
+                    name: "data".to_owned(),
+                    modified_ms: 1,
+                }],
+            },
+        )]));
+        let plan_with = |placements: &[Placement], state: NodeState, home_dead: bool| {
+            plan(
+                &snapshot,
+                placements,
+                &|node| {
+                    if home_dead && node == home {
+                        Liveness::Dead
+                    } else {
+                        Liveness::Alive
+                    }
+                },
+                &capacity(&members),
+                &members,
+                own,
+                true,
+                &BTreeMap::new(),
+                &BTreeMap::from([(home, state)]),
+                &homes,
+            )
+        };
+
+        // Deployed again, it goes back to its data, or waits for it.
+        let written = plan_with(&[], NodeState::Active, false);
+        assert_eq!(written[0].node_id(), Some(home));
+        assert!(written[0].sticky);
+        let written = plan_with(&[], NodeState::Active, true);
+        assert_eq!(written[0].node, None, "{written:?}");
+
+        // Neither a drain nor the node's death takes it away.
+        let there = [placed(0, home, 1, own)];
+        assert_eq!(plan_with(&there, NodeState::Draining, false), []);
+        assert_eq!(plan_with(&there, NodeState::Active, true), []);
     }
 
     /// The owner of `my-app/web` among three members named `node-0`,
@@ -829,6 +911,7 @@ mod tests {
             true,
             &names,
             &BTreeMap::new(),
+            &Homes::default(),
         );
         assert_eq!(fresh.len(), 1, "{fresh:?}");
         assert_eq!(fresh[0].node_id(), Some(members[1]));
@@ -843,6 +926,7 @@ mod tests {
             true,
             &names,
             &BTreeMap::new(),
+            &Homes::default(),
         );
         assert_eq!(moved.len(), 1, "{moved:?}");
         assert_eq!(moved[0].node_id(), Some(members[1]));
@@ -858,6 +942,7 @@ mod tests {
             true,
             &names,
             &BTreeMap::new(),
+            &Homes::default(),
         );
         assert_eq!(stays, Vec::new());
 
@@ -878,6 +963,7 @@ mod tests {
             true,
             &names,
             &BTreeMap::new(),
+            &Homes::default(),
         );
         assert_eq!(written.len(), 1, "{written:?}");
         assert_eq!(written[0].node_id(), Some(members[2]));
@@ -898,6 +984,7 @@ mod tests {
             true,
             &names,
             &BTreeMap::new(),
+            &Homes::default(),
         );
         assert_eq!(fresh.len(), 1, "{fresh:?}");
         assert_eq!((fresh[0].node, fresh[0].fencing), (None, 1));
@@ -912,6 +999,7 @@ mod tests {
             true,
             &names,
             &BTreeMap::new(),
+            &Homes::default(),
         );
         assert_eq!(running.len(), 1, "{running:?}");
         assert_eq!((running[0].node, running[0].fencing), (None, 3));
@@ -954,6 +1042,7 @@ mod tests {
             true,
             &BTreeMap::new(),
             &states,
+            &Homes::default(),
         );
 
         // One replica per container leaves a draining node at a time; the
@@ -977,6 +1066,7 @@ mod tests {
             true,
             &BTreeMap::new(),
             &states,
+            &Homes::default(),
         );
         assert_eq!(next.len(), 1, "{next:?}");
         assert_ne!(next[0].replica, written[0].replica);
@@ -994,6 +1084,7 @@ mod tests {
             true,
             &BTreeMap::new(),
             &states,
+            &Homes::default(),
         );
         let mut chosen: Vec<PublicKey> = fresh.iter().filter_map(Placement::node_id).collect();
         chosen.sort();
@@ -1019,6 +1110,7 @@ mod tests {
                 true,
                 &BTreeMap::new(),
                 &BTreeMap::new(),
+                &Homes::default(),
                 &BTreeSet::from([updating]),
             )
         };
@@ -1059,6 +1151,7 @@ mod tests {
             true,
             &BTreeMap::new(),
             &states,
+            &Homes::default(),
         );
 
         assert_eq!(written, Vec::new());

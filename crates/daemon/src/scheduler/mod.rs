@@ -75,6 +75,7 @@ async fn plan_once(
         }
     };
     let restarting = crate::os_update::restarting_nodes(&node.registry.os_reports().await?);
+    let homes = crate::volumes::Homes::new(&node.registry.reports().await?);
     let written = owner::plan_around_restarts(
         &snapshot,
         &placements,
@@ -85,6 +86,7 @@ async fn plan_once(
         tracker.sees_majority(&members),
         &names,
         &node_states,
+        &homes,
         &restarting,
     );
     let asleep: Vec<PublicKey> = members
@@ -119,6 +121,7 @@ async fn plan_once(
             &names,
             &asleep,
             &node_states,
+            &homes,
         ) {
             crate::power::wake::wake(node, target, "a replica has nowhere else to run").await;
         }

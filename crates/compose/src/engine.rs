@@ -8,11 +8,15 @@ use rhai::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use types::{
     AwakeWhen, ContainerSpec, Egress, HealthCheck, LoadBalance, NodeSection, NodeSelector, Pin,
     Port, PowerMode, PowerPolicy, ProxyBackend, ProxyConfig, ResourceHints, VolumeMode, VolumeSpec,
 };
+
+/// The longest string a file can hold or make.
+const MAX_STRING: usize = 64 * 1024;
 
 type Result<T> = std::result::Result<T, Box<EvalAltResult>>;
 
@@ -27,7 +31,7 @@ fn sandbox() -> Engine {
         .set_max_operations(1_000_000)
         .set_max_call_levels(32)
         .set_max_expr_depths(64, 32)
-        .set_max_string_size(64 * 1024)
+        .set_max_string_size(MAX_STRING)
         .set_max_array_size(1024)
         .set_max_map_size(1024)
         .set_module_resolver(DummyModuleResolver::new())
@@ -38,7 +42,32 @@ fn sandbox() -> Engine {
     engine
 }
 
-pub(crate) fn engine() -> Engine {
+/// Where `file("...")` reads: the directory of the compose file that runs,
+/// inside the directory that is deployed.
+#[derive(Debug, Default)]
+pub(crate) struct FileScope {
+    /// Both canonical.
+    pub(crate) root: PathBuf,
+    pub(crate) dir: PathBuf,
+}
+
+/// The text of a file next to the compose file. Only files of the deployed
+/// directory: a compose file from somewhere else must not read, say, the
+/// admin's keys into a container.
+fn read_file(scope: &FileScope, name: &str) -> Result<String> {
+    let fail = |why: &dyn std::fmt::Display| format!("file `{name}`: {why}");
+    let path = scope.dir.join(name).canonicalize().map_err(|e| fail(&e))?;
+    if !path.starts_with(&scope.root) {
+        return Err(fail(&"is outside of the deployed directory").into());
+    }
+    let size = std::fs::metadata(&path).map_err(|e| fail(&e))?.len();
+    if size > MAX_STRING as u64 {
+        return Err(fail(&format!("is larger than {} KiB", MAX_STRING / 1024)).into());
+    }
+    Ok(std::fs::read_to_string(&path).map_err(|e| fail(&e))?)
+}
+
+pub(crate) fn engine(files: Rc<RefCell<FileScope>>) -> Engine {
     let mut engine = sandbox();
     engine.register_type_with_name::<ContainerSpec>("Container");
     engine.register_fn("container", |map: Map| -> Result<ContainerSpec> {
@@ -98,6 +127,7 @@ pub(crate) fn engine() -> Engine {
     // Nothing is resolved here: the node replaces the placeholder when it
     // starts the container.
     engine.register_fn("secret", |name: &str| format!("${{secret:{name}}}"));
+    engine.register_fn("file", move |name: &str| read_file(&files.borrow(), name));
 
     engine
 }

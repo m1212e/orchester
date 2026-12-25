@@ -422,3 +422,15 @@ Format:
 - Options: (a) add the crate `zstd` (the C library, linked in) with D19.11; (b) `ruzstd`, all Rust, slower; (c) make the image smaller than 2 GiB, by leaving out the room behind the first slot, and publish it uncompressed. I'd pick (a).
 - Decided provisionally: none needed before D19.11.
 - Answer: (Felix)
+
+## Q94 — D8 — Where the data of a volume lies, and what happens to it
+- Context: `volumes` were read and ignored. The design wants static volumes that stay on a node and dynamic ones that are replicated (D18, not specified yet).
+- Options: (a) a static volume's data lies in `/var/lib/orchester-volumes` on the node its replica first ran on, one per replica, seeded with what the image has at that place, like Docker's named volumes. Such a replica is sticky: it waits for its node, a drain or a pin does not move it, and deployed again it starts where its data is. An undeploy keeps the data; `orchester volumes remove` deletes it. `host_path` needs the `host-access` right and root's `orchester helper allow-host-path <dir>` on the node. A dynamic volume is refused until D18 is there; (b) delete the data with the deployment. I'd pick (a).
+- Decided provisionally: (a).
+- Answer: (Felix)
+
+## Q95 — D3.2 — How a container's spec is stored
+- Context: Specs are kept in signed operations in postcard, which cannot grow a struct, and the release will add fields (`files`, health checks, …).
+- Options: (a) a spec is stored as one JSON text inside the operation, and default values are left out: fields can be added later without a migration, and a spec that does not use them keeps its hash, so an upgrade restarts nothing. Deployments made before this have to be deployed once more, as with Q89; (b) a new `Deploy` variant for each change. I'd pick (a), before anything productive stores a deployment.
+- Decided provisionally: (a).
+- Answer: (Felix)

@@ -36,6 +36,7 @@ pub mod signed;
 #[cfg(test)]
 mod test_support;
 mod upgrade;
+mod volumes;
 
 use db::Db;
 use iroh::{

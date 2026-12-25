@@ -5,7 +5,9 @@
 mod engine;
 
 use rhai::Scope;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use types::{ComposeError, Container, ContainerSpec, SpacePath, is_valid_segment};
 use walkdir::WalkDir;
 
@@ -37,7 +39,8 @@ pub fn evaluate(root: &Path) -> Result<Vec<Container>, Vec<ComposeError>> {
             fail("the directory name is not a valid space name: use a-z, 0-9 and `-`".to_owned())
         })?;
 
-    let engine = engine::engine();
+    let files = Rc::new(RefCell::new(engine::FileScope::default()));
+    let engine = engine::engine(Rc::clone(&files));
     let walk = WalkDir::new(root)
         .sort_by_file_name()
         .into_iter()
@@ -76,6 +79,20 @@ pub fn evaluate(root: &Path) -> Result<Vec<Container>, Vec<ComposeError>> {
                 continue;
             }
         };
+
+        let scope_of = || -> std::io::Result<engine::FileScope> {
+            Ok(engine::FileScope {
+                root: root.canonicalize()?,
+                dir: file.parent().unwrap_or(root).canonicalize()?,
+            })
+        };
+        match scope_of() {
+            Ok(scope) => *files.borrow_mut() = scope,
+            Err(e) => {
+                errors.push(error(None, e.to_string()));
+                continue;
+            }
+        }
 
         let mut scope = Scope::new();
         if let Err(mut e) = engine.run_file_with_scope(&mut scope, PathBuf::from(file)) {

@@ -92,6 +92,18 @@ pub(crate) trait Cluster: Clone + Send + Sync + 'static {
         replica: u32,
         lines: u32,
     ) -> impl Future<Output = anyhow::Result<Vec<String>>> + Send;
+    /// The volumes that hold data in `space` and below, or everywhere.
+    fn volumes(
+        &self,
+        space: Option<&SpacePath>,
+    ) -> impl Future<Output = anyhow::Result<Vec<types::VolumeEntry>>> + Send;
+    /// Deletes the data of a volume on this node.
+    fn remove_volume(
+        &self,
+        container: &ContainerPath,
+        replica: u32,
+        name: &str,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send;
     /// The path this node's overlay traffic takes to each peer (D6.7).
     fn net_paths(&self) -> anyhow::Result<types::NetPaths>;
     /// The newest generation of the secrets key and its recipient; `(0,
@@ -395,10 +407,21 @@ impl Cluster for Node {
         let reports = self.registry.container_reports().await?;
         let names = self.registry.names().await?;
         let members = crate::health::member_ids(&self.registry).await?;
-        let unplaced_reason = |container: &types::Container| {
-            crate::scheduler::owner::effective_pin(&snapshot, container)
-                .and_then(|pin| crate::scheduler::owner::resolve_pin(&pin, &members, &names).err())
-                .unwrap_or_else(|| crate::containers::NOT_ENOUGH_NODES.to_owned())
+        let homes = crate::volumes::Homes::new(&self.registry.reports().await?);
+        let unplaced_reason = |container: &types::Container, replica: u32| {
+            let pin = crate::scheduler::owner::effective_pin(&snapshot, container);
+            if let Some(Err(reason)) = pin
+                .as_ref()
+                .map(|pin| crate::scheduler::owner::resolve_pin(pin, &members, &names))
+            {
+                return reason;
+            }
+            match homes.of(&container.path(), replica, &container.spec, None) {
+                Some(home) => crate::containers::waiting_for_data(
+                    names.get(&home).unwrap_or(&home.to_string()),
+                ),
+                None => crate::containers::NOT_ENOUGH_NODES.to_owned(),
+            }
         };
         let mut entries = crate::containers::entries(
             &snapshot,
@@ -420,6 +443,27 @@ impl Cluster for Node {
                 .map(|address| crate::net::v6::mirror(self.v6_prefix, address));
         }
         Ok(entries)
+    }
+
+    async fn volumes(&self, space: Option<&SpacePath>) -> anyhow::Result<Vec<types::VolumeEntry>> {
+        let mut entries = crate::volumes::entries(
+            &self.state.snapshot(),
+            &self.registry.reports().await?,
+            &self.registry.names().await?,
+        );
+        entries.retain(|entry| {
+            space.is_none_or(|space| crate::containers::within(&entry.container.space, space))
+        });
+        Ok(entries)
+    }
+
+    async fn remove_volume(
+        &self,
+        container: &ContainerPath,
+        replica: u32,
+        name: &str,
+    ) -> anyhow::Result<()> {
+        crate::volumes::remove(self, container, replica, name).await
     }
 
     async fn logs(
@@ -761,6 +805,22 @@ pub(crate) async fn respond(
                 message: format!("{e:#}"),
             },
         },
+        ControlRequest::Volumes { space } => match cluster.volumes(space.as_ref()).await {
+            Ok(volumes) => ControlResponse::Volumes { volumes },
+            Err(e) => ControlResponse::Error {
+                message: format!("{e:#}"),
+            },
+        },
+        ControlRequest::RemoveVolume {
+            container,
+            replica,
+            name,
+        } => match cluster.remove_volume(&container, replica, &name).await {
+            Ok(()) => ControlResponse::VolumeRemoved,
+            Err(e) => ControlResponse::Error {
+                message: format!("{e:#}"),
+            },
+        },
     }
 }
 
@@ -1055,6 +1115,35 @@ pub async fn logs(
     }
 }
 
+/// Asks the daemon listening on `path` which volumes hold data.
+pub async fn volumes(
+    path: &Path,
+    space: Option<SpacePath>,
+) -> anyhow::Result<Vec<types::VolumeEntry>> {
+    match request(path, &ControlRequest::Volumes { space }).await? {
+        ControlResponse::Volumes { volumes } => Ok(volumes),
+        response => unexpected(response),
+    }
+}
+
+/// Has the daemon listening on `path` delete the data of a volume it holds.
+pub async fn remove_volume(
+    path: &Path,
+    container: ContainerPath,
+    replica: u32,
+    name: String,
+) -> anyhow::Result<()> {
+    let request_ = ControlRequest::RemoveVolume {
+        container,
+        replica,
+        name,
+    };
+    match request(path, &request_).await? {
+        ControlResponse::VolumeRemoved => Ok(()),
+        response => unexpected(response),
+    }
+}
+
 /// Asks the daemon listening on `path` how a container is pinned: the
 /// operator's pin and the one in `compose.rhai` (D8.7).
 pub async fn pin(
@@ -1129,7 +1218,7 @@ fn unexpected<T>(response: ControlResponse) -> anyhow::Result<T> {
 }
 
 /// Sends a request to the daemon listening on `path`.
-async fn request(path: &Path, request: &ControlRequest) -> anyhow::Result<ControlResponse> {
+pub async fn request(path: &Path, request: &ControlRequest) -> anyhow::Result<ControlResponse> {
     let mut stream = UnixStream::connect(path).await.map_err(|e| match e.kind() {
         ErrorKind::NotFound | ErrorKind::ConnectionRefused => anyhow::anyhow!(
             "The orchester daemon is not running on this machine. Start it with `orchester daemon`."
@@ -1302,6 +1391,22 @@ pub(crate) mod tests {
             _replica: u32,
             _lines: u32,
         ) -> anyhow::Result<Vec<String>> {
+            anyhow::bail!("not in this test")
+        }
+
+        async fn volumes(
+            &self,
+            _space: Option<&types::SpacePath>,
+        ) -> anyhow::Result<Vec<types::VolumeEntry>> {
+            Ok(Vec::new())
+        }
+
+        async fn remove_volume(
+            &self,
+            _container: &types::ContainerPath,
+            _replica: u32,
+            _name: &str,
+        ) -> anyhow::Result<()> {
             anyhow::bail!("not in this test")
         }
 

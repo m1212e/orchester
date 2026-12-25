@@ -1,15 +1,16 @@
 //! The OCI runtime spec of a container, built by the helper from a
 //! validated request and the image's config. Pure: no containerd, no files.
 //!
-//! Nothing in a request can add a mount (but `/etc/resolv.conf`), a device,
-//! a capability or a host namespace.
+//! A request can add no device, no capability and no host namespace, and
+//! no mount but `/etc/resolv.conf` and what `volumes` made of it.
 
 use crate::protocol::{HelperContainerId, HelperContainerSpec};
+use crate::rootfs::User;
 use anyhow::Context;
 use oci_spec::runtime::{
     Capabilities, Capability, LinuxCapabilities, LinuxCpuBuilder, LinuxDeviceCgroupBuilder,
     LinuxMemoryBuilder, LinuxNamespace, LinuxNamespaceBuilder, LinuxNamespaceType,
-    LinuxResourcesBuilder, MountBuilder, Spec, UserBuilder,
+    LinuxResourcesBuilder, Mount, MountBuilder, Spec, UserBuilder,
 };
 use std::path::PathBuf;
 
@@ -87,12 +88,14 @@ pub fn resolv_conf_path(id: &HelperContainerId) -> PathBuf {
 /// mounts `/proc`, `/dev`, `/dev/pts`, `/dev/shm`, `/dev/mqueue` and a
 /// read-only `/sys`, masked and read-only paths), containerd's default
 /// capabilities, every device denied but runc's defaults, Docker's
-/// default seccomp profile, the image's
-/// command, env, working dir and user, and the request's limits.
+/// default seccomp profile, the image's command, env and working dir, the
+/// `user` its `USER` stands for, `mounts`, and the request's limits.
 pub fn runtime_spec(
     id: &HelperContainerId,
     spec: &HelperContainerSpec,
     image_config: &ImageConfig,
+    user: &User,
+    mounts: Vec<Mount>,
 ) -> anyhow::Result<Spec> {
     let mut oci = Spec::default();
     oci.set_hostname(Some(id.containerd_id()));
@@ -121,8 +124,13 @@ pub fn runtime_spec(
     process.set_cwd(PathBuf::from(
         image_config.working_dir.as_deref().unwrap_or("/"),
     ));
-    let (uid, gid) = user(image_config.user.as_deref())?;
-    process.set_user(UserBuilder::default().uid(uid).gid(gid).build()?);
+    process.set_user(
+        UserBuilder::default()
+            .uid(user.uid)
+            .gid(user.gid)
+            .additional_gids(user.groups.clone())
+            .build()?,
+    );
     process.set_no_new_privileges(Some(true));
     let defaults: Capabilities = DEFAULT_CAPABILITIES.into_iter().collect();
     let mut capabilities = LinuxCapabilities::default();
@@ -138,10 +146,11 @@ pub fn runtime_spec(
     root.set_readonly(Some(false));
     oci.set_root(Some(root));
 
+    let mut all_mounts = oci.mounts().clone().unwrap_or_default();
+    all_mounts.extend(mounts);
     if let Some(resolv_conf) = &spec.resolv_conf {
         check_resolv_conf(resolv_conf)?;
-        let mut mounts = oci.mounts().clone().unwrap_or_default();
-        mounts.push(
+        all_mounts.push(
             MountBuilder::default()
                 .destination("/etc/resolv.conf")
                 .typ("bind")
@@ -155,8 +164,8 @@ pub fn runtime_spec(
                 ])
                 .build()?,
         );
-        oci.set_mounts(Some(mounts));
     }
+    oci.set_mounts(Some(all_mounts));
 
     let mut linux = oci.linux().clone().context("default spec without linux")?;
     linux.set_cgroups_path(Some(PathBuf::from(format!(
@@ -234,35 +243,6 @@ fn env(image: &[String], spec: &HelperContainerSpec) -> Vec<String> {
     env
 }
 
-/// The image's `USER`: `uid[:gid]` in numbers, or `root`. Names other
-/// than root would need the image's `/etc/passwd`, which the helper does
-/// not read.
-fn user(user: Option<&str>) -> anyhow::Result<(u32, u32)> {
-    let Some(user) = user else {
-        return Ok((0, 0));
-    };
-    let (uid, gid) = match user.split_once(':') {
-        Some((uid, gid)) => (uid, Some(gid)),
-        None => (user, None),
-    };
-    let number = |text: &str| -> anyhow::Result<u32> {
-        if text == "root" {
-            return Ok(0);
-        }
-        text.parse().map_err(|_| {
-            anyhow::anyhow!(
-                "The image's user {user} is not numeric; orchester supports only numeric users (uid[:gid]) for now"
-            )
-        })
-    };
-    let uid = number(uid)?;
-    let gid = match gid {
-        Some(gid) => number(gid)?,
-        None => uid,
-    };
-    Ok((uid, gid))
-}
-
 /// A `resolv.conf` may hold only `nameserver`, `search` and `options`
 /// lines (and empty ones).
 pub fn check_resolv_conf(text: &str) -> anyhow::Result<()> {
@@ -285,7 +265,7 @@ pub fn check_resolv_conf(text: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oci_spec::runtime::{LinuxNamespaceType, Mount};
+    use oci_spec::runtime::LinuxNamespaceType;
     use std::collections::BTreeMap;
 
     fn id(name: &str) -> HelperContainerId {
@@ -311,6 +291,14 @@ mod tests {
             image: "registry:5000/orchester-test:1".into(),
             ..Default::default()
         }
+    }
+
+    fn spec_of(
+        id: &HelperContainerId,
+        request: &HelperContainerSpec,
+        image: &ImageConfig,
+    ) -> anyhow::Result<Spec> {
+        runtime_spec(id, request, image, &User::default(), Vec::new())
     }
 
     fn args(spec: &Spec) -> Vec<String> {
@@ -341,7 +329,7 @@ mod tests {
             ("EXTRA".into(), "1".into()),
         ]);
 
-        let spec = runtime_spec(&id("web"), &request, &image()).unwrap();
+        let spec = spec_of(&id("web"), &request, &image()).unwrap();
 
         assert_eq!(args(&spec), ["busybox", "httpd", "-f"]);
         let env = env(&spec);
@@ -378,11 +366,11 @@ mod tests {
             "echo hi".into(),
         ]);
 
-        let spec = runtime_spec(&id("web"), &request, &image).unwrap();
+        let spec = spec_of(&id("web"), &request, &image).unwrap();
 
         assert_eq!(args(&spec), ["busybox", "sh", "-c", "echo hi"]);
         // Without a command, the entrypoint and then the cmd.
-        let spec = runtime_spec(&id("web"), &self::request(), &image).unwrap();
+        let spec = spec_of(&id("web"), &self::request(), &image).unwrap();
         assert_eq!(args(&spec), ["/bin/a", "b"]);
     }
 
@@ -392,7 +380,7 @@ mod tests {
         request.memory_mb = Some(64);
         request.cpu_millicores = Some(250);
 
-        let spec = runtime_spec(&id("web"), &request, &image()).unwrap();
+        let spec = spec_of(&id("web"), &request, &image()).unwrap();
 
         let resources = spec.linux().as_ref().unwrap().resources().clone().unwrap();
         let memory = resources.memory().unwrap();
@@ -404,14 +392,14 @@ mod tests {
 
     #[test]
     fn nothing_in_the_request_adds_a_mount_or_capability() {
-        let plain = runtime_spec(&id("web"), &request(), &image()).unwrap();
+        let plain = spec_of(&id("web"), &request(), &image()).unwrap();
         let mut busy = request();
         busy.command = Some(vec!["/bin/sh".into(), "-c".into(), "mount".into()]);
         busy.env = BTreeMap::from([("LD_PRELOAD".into(), "/x.so".into())]);
         busy.memory_mb = Some(1);
         busy.cpu_millicores = Some(1);
         busy.labels = BTreeMap::from([("orchester.x".into(), "/:/host".into())]);
-        let busy = runtime_spec(&id("web"), &busy, &image()).unwrap();
+        let busy = spec_of(&id("web"), &busy, &image()).unwrap();
 
         assert_eq!(mounts(&busy), mounts(&plain));
         let capabilities = |spec: &Spec| spec.process().as_ref().unwrap().capabilities().clone();
@@ -470,14 +458,14 @@ mod tests {
         let mut request = request();
         request.network = true;
 
-        let web = runtime_spec(&id("web"), &request, &image()).unwrap();
-        let db = runtime_spec(&id("db"), &request, &image()).unwrap();
+        let web = spec_of(&id("web"), &request, &image()).unwrap();
+        let db = spec_of(&id("db"), &request, &image()).unwrap();
 
         let path = format!("/run/netns/orchester-{}", id("web").hash());
         assert_eq!(network_namespace(&web), Some(Some(PathBuf::from(&path))));
         assert_ne!(network_namespace(&db), network_namespace(&web));
 
-        let fresh = runtime_spec(&id("web"), &self::request(), &image()).unwrap();
+        let fresh = spec_of(&id("web"), &self::request(), &image()).unwrap();
         assert_eq!(network_namespace(&fresh), Some(None));
     }
 
@@ -487,8 +475,8 @@ mod tests {
         request.resolv_conf = Some(
             "nameserver 10.213.1.1\nsearch api.my-app.internal internal\noptions ndots:1\n".into(),
         );
-        let spec = runtime_spec(&id("web"), &request, &image()).unwrap();
-        let plain = runtime_spec(&id("web"), &self::request(), &image()).unwrap();
+        let spec = spec_of(&id("web"), &request, &image()).unwrap();
+        let plain = spec_of(&id("web"), &self::request(), &image()).unwrap();
         let added: Vec<Mount> = mounts(&spec)
             .into_iter()
             .filter(|m| !mounts(&plain).contains(m))
@@ -505,15 +493,29 @@ mod tests {
         );
 
         request.resolv_conf = Some("nameserver 1.1.1.1\n/etc/shadow\n".into());
-        assert!(runtime_spec(&id("web"), &request, &image()).is_err());
+        assert!(spec_of(&id("web"), &request, &image()).is_err());
     }
 
     #[test]
-    fn the_image_user_must_be_numeric() {
-        assert_eq!(user(None).unwrap(), (0, 0));
-        assert_eq!(user(Some("1000")).unwrap(), (1000, 1000));
-        assert_eq!(user(Some("1000:50")).unwrap(), (1000, 50));
-        assert_eq!(user(Some("root")).unwrap(), (0, 0));
-        assert!(user(Some("nginx")).is_err());
+    fn the_process_runs_as_the_given_user_and_sees_the_given_mounts() {
+        let user = User {
+            uid: 1000,
+            gid: 1001,
+            groups: vec![29],
+        };
+        let mount = MountBuilder::default()
+            .destination("/data")
+            .source("/var/lib/orchester-volumes/x")
+            .typ("bind")
+            .build()
+            .unwrap();
+
+        let spec =
+            runtime_spec(&id("web"), &request(), &image(), &user, vec![mount.clone()]).unwrap();
+
+        let as_user = spec.process().as_ref().unwrap().user().clone();
+        assert_eq!((as_user.uid(), as_user.gid()), (1000, 1001));
+        assert_eq!(as_user.additional_gids(), &Some(vec![29]));
+        assert!(mounts(&spec).contains(&mount));
     }
 }

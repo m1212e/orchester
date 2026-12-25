@@ -9,10 +9,16 @@ use orchester_config::AppConfig;
 use state::{OpHash, SignedOperation};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use types::{ObjectKey, OperationStatus};
+use types::{ControlRequest, ObjectKey, OperationStatus};
 
 #[derive(Subcommand, Debug)]
 pub enum OpCommand {
+    /// pass a control request, encoded on stdin, to the daemon and print
+    /// its answer, encoded.
+    Ask {
+        #[arg(long, required = true, help = "Ask the daemon on this machine")]
+        local: bool,
+    },
     /// store a signed operation in the cluster state and print its hash.
     Submit {
         #[arg(long, required = true, help = "Ask the daemon on this machine")]
@@ -89,6 +95,13 @@ pub enum OpCommand {
 pub async fn handle(command: &OpCommand, config: &AppConfig) -> anyhow::Result<()> {
     let socket = config.control_socket_path();
     match command {
+        OpCommand::Ask { .. } => {
+            let request: ControlRequest = decode_hex(&read(Path::new("-"))?, "request")?;
+            println!(
+                "{}",
+                encode_hex(&control::request(&socket, &request).await?)
+            );
+        }
         OpCommand::Submit { op_file, .. } => {
             let operation = SignedOperation::decode(&read(op_file)?)?;
             println!("{}", control::submit_operation(&socket, &operation).await?);

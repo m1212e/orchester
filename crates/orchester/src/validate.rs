@@ -9,21 +9,15 @@ pub struct ValidateArgs {
 }
 
 pub fn handle(args: &ValidateArgs) -> anyhow::Result<()> {
-    match compose::evaluate(&args.path) {
-        Ok(containers) => {
-            let spaces: BTreeSet<_> = containers.iter().map(|c| &c.space).collect();
-            println!(
-                "OK: {} containers in {} spaces",
-                containers.len(),
-                spaces.len()
-            );
-            Ok(())
-        }
-        Err(errors) => {
-            for error in &errors {
-                eprintln!("{error}");
-            }
-            anyhow::bail!("{} errors in {}", errors.len(), args.path.display())
-        }
+    let containers = crate::deploy::evaluate(&args.path)?;
+    for reason in crate::deploy::unsupported(&containers) {
+        eprintln!("warning: {reason}");
     }
+    let spaces: BTreeSet<_> = containers.iter().map(|c| &c.space).collect();
+    println!(
+        "OK: {} containers in {} spaces",
+        containers.len(),
+        spaces.len()
+    );
+    Ok(())
 }

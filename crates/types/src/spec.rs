@@ -1,50 +1,128 @@
-//! What a `compose.rhai` describes. Optional fields use `#[serde(default)]`;
-//! nothing is skipped when serializing, because postcard needs every field.
+//! What a `compose.rhai` describes. Optional fields use `#[serde(default)]`
+//! and are skipped while they hold their default.
+//!
+//! postcard cannot grow a struct, but specs are kept in signed operations
+//! forever. So a [`ContainerSpec`] travels in postcard as one JSON text:
+//! fields can be added later, and a spec that does not use them keeps its
+//! bytes, and with them its hash, so an upgrade of orchester restarts no
+//! container.
 
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::SpacePath;
 
 /// A container as written in a `compose.rhai`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct ContainerSpec {
     pub image: String,
-    #[serde(default = "one")]
+    #[serde(default = "one", skip_serializing_if = "is_one")]
     pub replicas: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<VolumeSpec>,
     /// Plain strings; a secret is the placeholder `${secret:<name>}`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
-    #[serde(default)]
+    /// Files the container finds in place, by their absolute path. They are
+    /// read-only, and hold secrets the same way `env` does.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<Port>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourceHints>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<Pin>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxyConfig>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<ProxyBackend>,
     /// Overrides the image's command.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
     /// When the node must stay awake for this container (§19).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power: Option<AwakeWhen>,
     /// What the container may open connections to.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub egress: Egress,
+}
+
+// `remote = "Self"` makes the derived code inherent functions, which these
+// use for formats with field names.
+impl Serialize for ContainerSpec {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            return Self::serialize(self, serializer);
+        }
+        let mut json = Vec::new();
+        Self::serialize(self, &mut serde_json::Serializer::new(&mut json))
+            .map_err(serde::ser::Error::custom)?;
+        let json = String::from_utf8(json).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(&json)
+    }
+}
+
+impl<'de> Deserialize<'de> for ContainerSpec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            return Self::deserialize(deserializer);
+        }
+        let json = String::deserialize(deserializer)?;
+        Self::deserialize(&mut serde_json::Deserializer::from_str(&json))
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 /// The most replicas a container can have.
 pub const MAX_REPLICAS: u32 = 1000;
+/// The most bytes the files of one container can hold together.
+pub const MAX_FILES_BYTES: usize = 256 * 1024;
 
 impl ContainerSpec {
-    /// Checks what the types cannot: the number of replicas and the egress
-    /// domains.
+    /// One replica of `image`, with the default of everything else.
+    pub fn new(image: impl Into<String>) -> Self {
+        Self {
+            image: image.into(),
+            replicas: one(),
+            volumes: Vec::new(),
+            env: BTreeMap::new(),
+            files: BTreeMap::new(),
+            ports: Vec::new(),
+            resources: None,
+            pin: None,
+            proxy: None,
+            backend: None,
+            command: None,
+            power: None,
+            egress: Egress::default(),
+        }
+    }
+
+    /// Whether replicas keep data on their node, so that they must start
+    /// where it is.
+    pub fn keeps_data(&self) -> bool {
+        self.volumes
+            .iter()
+            .any(|volume| volume.mode == VolumeMode::Static)
+    }
+
+    /// What this version of orchester reads but cannot do yet. A container
+    /// that asks for it must not start as if it had not.
+    pub fn unsupported(&self) -> Option<String> {
+        let volume = self
+            .volumes
+            .iter()
+            .find(|volume| volume.mode == VolumeMode::Dynamic)?;
+        Some(format!(
+            "volume `{}`: orchester cannot replicate volumes yet; use VolumeMode::Static, which keeps the data on one node",
+            volume.name
+        ))
+    }
+
+    /// Checks what the types cannot: the number of replicas, the volumes,
+    /// the files and the egress domains.
     pub fn validate(&self) -> Result<(), String> {
         if self.replicas > MAX_REPLICAS {
             return Err(format!(
@@ -52,12 +130,67 @@ impl ContainerSpec {
                 self.replicas
             ));
         }
+        let mut targets = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        for volume in &self.volumes {
+            volume.validate()?;
+            if !names.insert(volume.name.as_str()) {
+                return Err(format!("two volumes are named `{}`", volume.name));
+            }
+            if !targets.insert(volume.mount.as_str()) {
+                return Err(format!("two volumes are mounted at `{}`", volume.mount));
+            }
+        }
+        let bytes: usize = self.files.values().map(String::len).sum();
+        if bytes > MAX_FILES_BYTES {
+            return Err(format!(
+                "the files hold {bytes} bytes; at most {MAX_FILES_BYTES} are possible"
+            ));
+        }
+        for path in self.files.keys() {
+            check_mount_target(path).map_err(|e| format!("file {e}"))?;
+            if !targets.insert(path) {
+                return Err(format!("`{path}` is both a volume and a file"));
+            }
+        }
         self.egress.validate()
     }
 }
 
 fn one() -> u32 {
     1
+}
+
+fn is_one(value: &u32) -> bool {
+    *value == 1
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+/// Checks where something is mounted in a container: an absolute path
+/// without `.`, `..` and empty parts, outside what the runtime mounts.
+pub fn check_mount_target(path: &str) -> Result<(), String> {
+    let plain = path.strip_prefix('/').is_some_and(|rest| {
+        rest.split('/')
+            .all(|part| !matches!(part, "" | "." | "..") && !part.contains('\0'))
+    });
+    if !plain {
+        return Err(format!(
+            "`{path}`: write an absolute path such as `/data`, without `.`, `..` or a `/` at the end"
+        ));
+    }
+    let taken = ["/proc", "/sys", "/dev", "/etc/resolv.conf"]
+        .into_iter()
+        .find(|taken| {
+            path.strip_prefix(taken)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        });
+    match taken {
+        Some(taken) => Err(format!("`{path}`: orchester itself fills `{taken}`")),
+        None => Ok(()),
+    }
 }
 
 /// A spec with where it is deployed.
@@ -116,19 +249,65 @@ impl Container {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VolumeSpec {
+    /// Names the data: a container deployed again finds it by this name.
     pub name: String,
+    /// Where the container sees it.
     pub mount: String,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub mode: VolumeMode,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replicas: Option<u32>,
-    /// The directory on the node a static volume mounts (D16).
-    #[serde(default)]
+    /// The directory on the node a static volume mounts, instead of one
+    /// orchester makes. Needs the `host-access` right, and the node's
+    /// administrator has to allow it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_path: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub read_only: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+impl VolumeSpec {
+    fn validate(&self) -> Result<(), String> {
+        let name = &self.name;
+        if !crate::is_valid_segment(name) {
+            return Err(format!(
+                "`{name}` is not a valid volume name: use a-z, 0-9 and `-`"
+            ));
+        }
+        check_mount_target(&self.mount).map_err(|e| format!("volume `{name}`: mount {e}"))?;
+        let Some(host_path) = &self.host_path else {
+            return Ok(());
+        };
+        if self.mode == VolumeMode::Dynamic {
+            return Err(format!(
+                "volume `{name}`: only a static volume has a `host_path`"
+            ));
+        }
+        check_host_path(host_path).map_err(|e| format!("volume `{name}`: host_path {e}"))
+    }
+}
+
+/// Checks a directory of the node a volume names: an absolute path without
+/// `.`, `..` and empty parts, and not `/` itself.
+pub fn check_host_path(path: &str) -> Result<(), String> {
+    let plain = path.strip_prefix('/').is_some_and(|rest| {
+        rest.split('/')
+            .all(|part| !matches!(part, "" | "." | "..") && !part.contains('\0'))
+    });
+    plain.then_some(()).ok_or_else(|| {
+        format!(
+            "`{path}`: write an absolute path such as `/srv/data`, without `.`, `..` or a `/` at the end"
+        )
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub enum VolumeMode {
+    /// The data stays on the node its replica first ran on, and the replica
+    /// with it.
+    #[default]
     Static,
+    /// Replicated to several nodes (D18).
     Dynamic,
 }
 
@@ -136,18 +315,18 @@ pub enum VolumeMode {
 #[serde(deny_unknown_fields)]
 pub struct Port {
     pub container: u16,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub expose: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceHints {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mb: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_millicores: Option<u32>,
 }
 
@@ -258,9 +437,9 @@ pub enum Pin {
 pub struct ProxyConfig {
     pub subdomain: String,
     pub port: u16,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub strategy: LoadBalance,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_check: Option<HealthCheck>,
 }
 
@@ -302,11 +481,13 @@ mod tests {
             volumes: vec![VolumeSpec {
                 name: "pgdata".to_owned(),
                 mount: "/var/lib/postgresql/data".to_owned(),
-                mode: VolumeMode::Dynamic,
+                mode: VolumeMode::Static,
                 replicas: Some(2),
                 host_path: Some("/srv/pgdata".to_owned()),
+                read_only: true,
             }],
             env: BTreeMap::from([("POSTGRES_DB".to_owned(), "myapp".to_owned())]),
+            files: BTreeMap::from([("/etc/motd".to_owned(), "hello\n".to_owned())]),
             ports: vec![Port {
                 container: 5432,
                 host: None,
@@ -353,6 +534,64 @@ mod tests {
             postcard::from_bytes::<Container>(&bytes).unwrap(),
             container
         );
+    }
+
+    #[test]
+    fn a_field_with_its_default_leaves_the_stored_bytes_as_they_were() {
+        let json: String =
+            postcard::from_bytes(&postcard::to_allocvec(&ContainerSpec::new("x")).unwrap())
+                .unwrap();
+
+        assert_eq!(json, r#"{"image":"x"}"#);
+    }
+
+    #[test]
+    fn volumes_and_files_are_checked() {
+        let volume = |name: &str, mount: &str| VolumeSpec {
+            name: name.to_owned(),
+            mount: mount.to_owned(),
+            mode: VolumeMode::Static,
+            replicas: None,
+            host_path: None,
+            read_only: false,
+        };
+        let with = |volumes: Vec<VolumeSpec>, files: &[&str]| {
+            let files = files.iter().map(|f| ((*f).to_owned(), String::new()));
+            ContainerSpec {
+                volumes,
+                files: files.collect(),
+                ..ContainerSpec::new("x")
+            }
+            .validate()
+        };
+
+        with(vec![volume("a", "/a"), volume("b", "/b")], &["/a/c"]).unwrap();
+        for bad in [
+            "data", "/", "/a/", "/a/../b", "/a//b", "/proc", "/dev/shm", "",
+        ] {
+            assert!(with(vec![volume("a", bad)], &[]).is_err(), "{bad}");
+            assert!(with(vec![], &[bad]).is_err(), "{bad}");
+        }
+        assert!(with(vec![volume("A_b", "/a")], &[]).is_err());
+        assert!(with(vec![volume("a", "/a"), volume("a", "/b")], &[]).is_err());
+        assert!(with(vec![volume("a", "/a"), volume("b", "/a")], &[]).is_err());
+        assert!(with(vec![volume("a", "/a")], &["/a"]).is_err());
+        let host = |path: &str| VolumeSpec {
+            host_path: Some(path.to_owned()),
+            ..volume("a", "/a")
+        };
+        with(vec![host("/srv/a")], &[]).unwrap();
+        for bad in ["/", "srv", "/srv/../etc", "/srv/"] {
+            assert!(with(vec![host(bad)], &[]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_replicated_volume_is_named_as_unsupported() {
+        let mut spec = spec();
+        assert_eq!(spec.unsupported(), None);
+        spec.volumes[0].mode = VolumeMode::Dynamic;
+        assert!(spec.unsupported().unwrap().contains("`pgdata`"));
     }
 
     #[test]
