@@ -21,6 +21,12 @@ const EMPTY_KEY: &str = "/run/orchester-os/empty-key";
 const POLICY_KEY: &str = "/run/systemd/tpm2-pcr-public-key.pem";
 const POLICY_SIGNATURE: &str = "/run/systemd/tpm2-pcr-signature.json";
 
+/// Whether the image is signed. Without the policy the TPM could not tell
+/// the next version from any other system.
+pub(super) fn has_policy() -> bool {
+    Path::new(POLICY_KEY).exists() && Path::new(POLICY_SIGNATURE).exists()
+}
+
 /// What keeps the key of `state`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Protection {

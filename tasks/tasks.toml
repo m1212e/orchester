@@ -1355,7 +1355,7 @@ done_when = [
     "just check",
     "just os-test secure-boot",
 ]
-status = "todo"
+status = "done"
 
 [[task]]
 id = "D19.10"

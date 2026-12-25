@@ -222,7 +222,7 @@ fn look() -> anyhow::Result<SetupInput> {
         disks: disks::others(&started.name, seed.as_ref())?,
         started,
         seed,
-        tpm: efi::measured(),
+        tpm: efi::measured() && state::has_policy(),
         secure_boot: efi::secure_boot(),
     })
 }

@@ -863,3 +863,7 @@ delete earlier entries. Format:
 - Ruling: Q97.
 - Verified locally: unit and testkit tests, clippy, and e2e `updates.rs` (both nodes asked all the time during a deployment: no request failed), `deploy.rs`, `runtime.rs`, `ports.rs`, `healing.rs`, `scheduler.rs`, `dns.rs`, `power.rs`. A first run of some of them failed because the disk was full; they passed after making room. `egress.rs`, `volumes.rs`, `secrets.rs` and the rest are left to CI.
 - Next: private registries.
+
+## 2026-12-25 — D19.9: Secure Boot and signed PCR policy
+- `nix/keys.nix` makes the keys, `nix/sign.nix` signs an image. The PCR key is only in test images; an unsigned image uses no TPM.
+- Next: D19.10. D19.11 needs keys that only Felix can make.
