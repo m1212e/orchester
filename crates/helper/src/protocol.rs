@@ -181,6 +181,13 @@ pub enum HelperRequest {
         egress: BTreeMap<Ipv4Addr, ContainerEgress>,
         published: PublishedPorts,
     },
+    /// Pulls an image with credentials, also into the namespace of `space`,
+    /// so that creating a container there needs none.
+    PullPrivateImage {
+        image: String,
+        space: SpacePath,
+        credentials: types::RegistryCredentials,
+    },
 }
 
 /// What a container sees besides its image.
@@ -385,11 +392,16 @@ pub struct HelperContainerId {
     pub replica: u32,
 }
 
+/// The containerd namespace of a space.
+pub fn namespace_of(space: &SpacePath) -> String {
+    format!("orchester-{}", space.as_str().replace('/', "."))
+}
+
 impl HelperContainerId {
     /// The containerd namespace of the container's space: `orchester-`
     /// and the space path with `/` turned into `.`.
     pub fn namespace(&self) -> String {
-        format!("orchester-{}", self.space.as_str().replace('/', "."))
+        namespace_of(&self.space)
     }
 
     /// The id of the container `containerd_id` names in `namespace`, if

@@ -80,6 +80,28 @@ services:
       registry:
         condition: service_healthy
 
+  # A registry that asks for a password (e2e / e2e-password); only for the
+  # tests that start it.
+  vault:
+    image: registry:2
+    entrypoint: ["sh", "-c", "echo $$HTPASSWD >/htpasswd && exec registry serve /etc/docker/registry/config.yml"]
+    environment:
+      HTPASSWD: 'e2e:$$2y$$05$$abcdefghijklmnopqrstuueadQeWls67mLlLjbH/TccCNge6gVKkG'
+      REGISTRY_AUTH: htpasswd
+      REGISTRY_AUTH_HTPASSWD_REALM: e2e
+      REGISTRY_AUTH_HTPASSWD_PATH: /htpasswd
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "5000"]
+      interval: 500ms
+      retries: 40
+
+  vault-seed:
+    image: orchester-e2e-machine
+    entrypoint: ["sh", "-c", "echo 'user = e2e:e2e-password' >~/.curlrc && push-test-image vault:5000 team/app 1"]
+    environment:
+      NO_PROXY: vault
+      no_proxy: vault
+
   admin:
     <<: *machine
     entrypoint: admin-entrypoint

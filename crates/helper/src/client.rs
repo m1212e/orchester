@@ -32,6 +32,7 @@ fn time_limit(request: &HelperRequest) -> Duration {
         // Creating a container may pull the image into its namespace.
         // A new system is about 500 MB to write.
         HelperRequest::PullImage { .. }
+        | HelperRequest::PullPrivateImage { .. }
         | HelperRequest::CreateContainer { .. }
         | HelperRequest::InstallSystem { .. } => Duration::from_secs(30 * 60),
         HelperRequest::Stop { timeout_secs, .. } => {

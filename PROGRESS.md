@@ -857,3 +857,11 @@ delete earlier entries. Format:
 - Ruling: Q97.
 - Verified locally: unit and testkit tests, clippy, and e2e `updates.rs` (both nodes asked all the time during a deployment: no request failed), `deploy.rs`, `runtime.rs`, `ports.rs`, `healing.rs`, `scheduler.rs`, `dns.rs`, `power.rs`. A first run of some of them failed because the disk was full; they passed after making room. `egress.rs`, `volumes.rs`, `secrets.rs` and the rest are left to CI.
 - Next: private registries.
+
+## 2026-12-25 — Private registries
+- `orchester registry login|list|logout`; `types::registry`, `placeholders::credentials_for`, and `PullPrivateImage` in the helper, which answers containerd's question for credentials on a stream.
+- `ps` says how to log in when a pull was refused.
+- Needs the new helper: `sudo orchester helper install` once per node.
+- Ruling: Q98.
+- Verified locally: unit tests, clippy, e2e `registry.rs`, `secrets.rs`, `runtime.rs`.
+- Next: HTTP ingress (D15).

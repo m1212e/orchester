@@ -89,6 +89,22 @@ impl Service {
                     .await?;
                 HelperResponse::Done
             }
+            HelperRequest::PullPrivateImage {
+                image,
+                space,
+                credentials,
+            } => {
+                let containerd = containerd().await?;
+                for namespace in [
+                    containerd::PULL_NAMESPACE,
+                    &crate::protocol::namespace_of(&space),
+                ] {
+                    containerd
+                        .pull_private(namespace, &image, &credentials)
+                        .await?;
+                }
+                HelperResponse::Done
+            }
             HelperRequest::CreateContainer { id, spec } => {
                 self.create(&id, &spec, &HelperMounts::default()).await?;
                 HelperResponse::Done

@@ -37,4 +37,6 @@ COPY sshd.conf /etc/ssh/sshd_config.d/orchester.conf
 COPY ssh.conf /etc/ssh/ssh_config.d/orchester.conf
 # containerd reaches the test registry over plain HTTP.
 COPY registry-hosts.toml /etc/containerd/certs.d/registry:5000/hosts.toml
+RUN mkdir /etc/containerd/certs.d/vault:5000 \
+    && sed 's/registry/vault/' /etc/containerd/certs.d/registry:5000/hosts.toml >/etc/containerd/certs.d/vault:5000/hosts.toml
 COPY systemctl node-entrypoint admin-entrypoint router-entrypoint push-test-image /usr/local/bin/

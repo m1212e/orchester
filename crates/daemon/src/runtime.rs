@@ -115,6 +115,19 @@ impl ContainerRuntime for HelperRuntime {
         }))
     }
 
+    fn pull_private_image<'a>(
+        &'a self,
+        image: &'a str,
+        space: &'a types::SpacePath,
+        credentials: &'a types::RegistryCredentials,
+    ) -> BoxFuture<'a, Result<(), RuntimeError>> {
+        Box::pin(self.ask_done(HelperRequest::PullPrivateImage {
+            image: image.to_owned(),
+            space: space.clone(),
+            credentials: credentials.clone(),
+        }))
+    }
+
     fn create_container<'a>(
         &'a self,
         id: &'a ContainerId,

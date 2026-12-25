@@ -447,3 +447,10 @@ Format:
 - Also: `restart: Restart::OnFailure` or `Never` for jobs. A job that was interrupted runs again, one that ended does not, except on another node after its own is lost. `share_node: true` lets replicas share a node when no other has room; without it the rule stays that they never do. Changing `replicas`, `pin`, `proxy`, `health_check` and the like restarts nothing.
 - Decided provisionally: (a).
 - Answer: (Felix)
+
+## Q98 — D7 — Images from private registries
+- Context: Nodes could pull only images that everyone can.
+- Options: (a) `orchester registry login <registry> [--space <space>]` stores the credentials as a secret of the space (or the cluster), encrypted like the others, under a reserved name that no container can read. A node uses those of the nearest space of the container, and hands them to containerd for this registry's host only, so a mirror does not learn them; (b) credentials in the `config.toml` of every node. I'd pick (a).
+- Open: Registries whose passwords expire after hours (AWS ECR) need a `registry login` from a scheduled job.
+- Decided provisionally: (a).
+- Answer: (Felix)

@@ -112,6 +112,18 @@ pub type LogStream = Pin<Box<dyn futures_core::Stream<Item = Result<String, Runt
 pub trait ContainerRuntime: Send + Sync + 'static {
     fn pull_image<'a>(&'a self, image: &'a str) -> BoxFuture<'a, Result<(), RuntimeError>>;
 
+    /// Pulls an image from a registry that asks who does, for a container of
+    /// `space`.
+    fn pull_private_image<'a>(
+        &'a self,
+        image: &'a str,
+        space: &'a SpacePath,
+        credentials: &'a crate::RegistryCredentials,
+    ) -> BoxFuture<'a, Result<(), RuntimeError>> {
+        let _ = (space, credentials);
+        self.pull_image(image)
+    }
+
     fn create_container<'a>(
         &'a self,
         id: &'a ContainerId,

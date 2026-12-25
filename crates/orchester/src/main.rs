@@ -25,6 +25,7 @@ mod os;
 mod pin;
 mod ps;
 mod redeploy;
+mod registry;
 mod remote;
 mod root_key;
 mod root_key_cmd;
@@ -57,6 +58,7 @@ use crate::os::OsCommand;
 use crate::pin::PinCommand;
 use crate::ps::PsArgs;
 use crate::redeploy::RedeployArgs;
+use crate::registry::RegistryCommand;
 use crate::root_key_cmd::RootKeyCommand;
 use crate::secrets::SecretsCommand;
 use crate::token::TokenCommand;
@@ -283,6 +285,11 @@ enum Commands {
         #[command(subcommand)]
         command: SecretsCommand,
     },
+    /// manage the credentials for private registries.
+    Registry {
+        #[command(subcommand)]
+        command: RegistryCommand,
+    },
     /// manage the keys that can manage the cluster.
     Keys {
         #[command(subcommand)]
@@ -392,6 +399,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Status => status::handle().await?,
         Commands::Logs { logs_args } => logs::handle(logs_args, &config).await?,
         Commands::Pin { command } => pin::handle(command, &config).await?,
+        Commands::Registry { command } => registry::handle(command, &config).await?,
         Commands::Volumes { command } => volumes::handle(command, &config).await?,
         Commands::Secrets { command } => secrets::handle(command, &config).await?,
         Commands::Keys { command } => keys::handle(command, &config).await?,

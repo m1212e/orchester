@@ -90,6 +90,15 @@ impl Cluster {
         cluster
     }
 
+    /// Starts `vault:5000`, a registry that asks for a password (`e2e`,
+    /// `e2e-password`) and holds `team/app:1`.
+    pub fn start_private_registry(&self) {
+        self.compose(&["up", "--detach", "--wait", "vault"], None)
+            .expect_success();
+        self.compose(&["run", "--rm", "vault-seed"], None)
+            .expect_success();
+    }
+
     /// Runs orchester on the admin's machine, with the root key in its SSH
     /// agent.
     pub fn admin(&self, args: &[&str]) -> Output {
