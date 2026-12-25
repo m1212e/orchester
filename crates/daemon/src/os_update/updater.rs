@@ -257,7 +257,9 @@ impl Updater {
         if !super::in_window(policy, security, now) || !self.node.sees_majority().await? {
             return Ok(false);
         }
-        let reports = self.node.registry.os_reports().await?;
+        let Some(reports) = self.node.registry.all_os_reports().await? else {
+            return Ok(false);
+        };
         let health = self
             .node
             .health
