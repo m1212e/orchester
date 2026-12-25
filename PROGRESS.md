@@ -835,6 +835,7 @@ delete earlier entries. Format:
 ## 2026-12-23 — D19.8: The cluster updates itself
 - `cluster os-updates` sets the signed policy. `daemon::os_update` decides without side effects who updates when; `checker` finds releases, `updater` installs them.
 - Nodes with orchester-os don't take part in `cluster upgrade`: their binary comes with the system.
+- Flaky e2e test: `a_returning_node_stops_its_moved_container` asks `ps` once, right after the restart; the node that just came back may answer before it knows where the replica went.
 - Next: D19.9 and D19.10.
 
 ## 2026-12-25 — Volumes, files and named image users

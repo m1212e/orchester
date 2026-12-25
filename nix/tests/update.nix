@@ -98,6 +98,11 @@ in
         dir = f"/run/releases/{version}"
         return orchester(f"os update --local --manifest {dir}/os-manifest --dir {dir}")
 
+      def restart_with(command):
+        # In the background: the restart must not cut off output the driver waits for.
+        machine.succeed(f"{command} > /dev/console 2>&1 &")
+        wait_for_shell()
+
       def running():
         return machine.succeed(". /etc/os-release && echo $IMAGE_VERSION").strip()
 
@@ -123,8 +128,7 @@ in
         node = machine.succeed(orchester("id"))
 
       with subtest("it updates to version 2 and keeps its data"):
-        machine.succeed(update("2.0.0"))
-        wait_for_shell()
+        restart_with(update("2.0.0"))
         assert running() == "2.0.0"
         machine.wait_for_unit("boot-complete.target")
         machine.wait_for_unit("systemd-bless-boot.service")
@@ -139,8 +143,7 @@ in
         machine.succeed("umount /run/releases")
 
       with subtest("version 3 does not work, so version 2 comes back"):
-        machine.succeed(update("3.0.0"))
-        wait_for_shell()
+        restart_with(update("3.0.0"))
         assert running() == "2.0.0"
         machine.wait_until_succeeds(orchester("nodes --local"), timeout=120)
         assert machine.succeed(orchester("id")) == node
