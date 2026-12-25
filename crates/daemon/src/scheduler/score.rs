@@ -26,11 +26,18 @@ pub(crate) fn choose(
         .resources
         .as_ref()
         .and_then(|resources| resources.memory_mb);
-    let allowed: Vec<&Candidate> = candidates
+    let roomy: Vec<&Candidate> = candidates
         .iter()
-        .filter(|c| !c.hosts_replica_of_same_container)
         .filter(|c| memory_mb.is_none_or(|needed| c.free_memory_mb >= needed))
         .collect();
+    let mut allowed: Vec<&Candidate> = roomy
+        .iter()
+        .copied()
+        .filter(|c| !c.hosts_replica_of_same_container)
+        .collect();
+    if allowed.is_empty() && spec.share_node {
+        allowed = roomy;
+    }
     let best = allowed.iter().map(|c| score(c)).max_by(f64::total_cmp)?;
     let tied: Vec<PublicKey> = allowed
         .iter()
@@ -108,6 +115,26 @@ mod tests {
             Some(other.node)
         );
         assert_eq!(choose(&container(), &spec(None), &[hosting]), None);
+    }
+
+    #[test]
+    fn replicas_share_a_node_only_if_they_may_and_have_to() {
+        let mut hosting = candidate(8192, 4000, 1);
+        hosting.hosts_replica_of_same_container = true;
+        let other = candidate(512, 500, 3);
+        let sharing = ContainerSpec {
+            share_node: true,
+            ..spec(None)
+        };
+
+        assert_eq!(
+            choose(&container(), &sharing, &[hosting.clone(), other.clone()]),
+            Some(other.node)
+        );
+        assert_eq!(
+            choose(&container(), &sharing, std::slice::from_ref(&hosting)),
+            Some(hosting.node)
+        );
     }
 
     #[test]

@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use types::{
     AwakeWhen, ContainerSpec, Egress, HealthCheck, LoadBalance, NodeSection, NodeSelector, Pin,
-    Port, PowerMode, PowerPolicy, Protocol, ProxyBackend, ProxyConfig, ResourceHints, VolumeMode,
-    VolumeSpec,
+    Port, PowerMode, PowerPolicy, Protocol, ProxyBackend, ProxyConfig, ResourceHints, Restart,
+    VolumeMode, VolumeSpec,
 };
 
 /// The longest string a file can hold or make.
@@ -92,6 +92,11 @@ pub(crate) fn engine(files: Rc<RefCell<FileScope>>) -> Engine {
     register_enum(&mut engine, "Protocol", |module| {
         unit(module, "Tcp", Protocol::Tcp)?;
         unit(module, "Udp", Protocol::Udp)
+    });
+    register_enum(&mut engine, "Restart", |module| {
+        unit(module, "Always", Restart::Always)?;
+        unit(module, "OnFailure", Restart::OnFailure)?;
+        unit(module, "Never", Restart::Never)
     });
     register_enum(&mut engine, "LoadBalance", |module| {
         unit(module, "RoundRobin", LoadBalance::RoundRobin)?;

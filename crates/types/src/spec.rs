@@ -9,6 +9,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use crate::SpacePath;
 
@@ -47,6 +48,21 @@ pub struct ContainerSpec {
     /// What the container may open connections to.
     #[serde(default, skip_serializing_if = "is_default")]
     pub egress: Egress,
+    /// How a node tells whether a replica works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_check: Option<HealthCheck>,
+    /// What happens when a replica's process ends.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub restart: Restart,
+    /// How long a replica has to end after SIGTERM, before SIGKILL.
+    #[serde(default = "ten", skip_serializing_if = "is_ten")]
+    pub stop_seconds: u32,
+    /// How many replicas a deployment replaces at once.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub parallel_updates: u32,
+    /// Whether several replicas may run on one node when no other has room.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub share_node: bool,
 }
 
 // `remote = "Self"` makes the derived code inherent functions, which these
@@ -77,6 +93,8 @@ impl<'de> Deserialize<'de> for ContainerSpec {
 
 /// The most replicas a container can have.
 pub const MAX_REPLICAS: u32 = 1000;
+/// The longest a replica can have to end.
+pub const MAX_STOP_SECONDS: u32 = 3600;
 /// The most bytes the files of one container can hold together.
 pub const MAX_FILES_BYTES: usize = 256 * 1024;
 
@@ -97,6 +115,63 @@ impl ContainerSpec {
             command: None,
             power: None,
             egress: Egress::default(),
+            health_check: None,
+            restart: Restart::default(),
+            stop_seconds: ten(),
+            parallel_updates: one(),
+            share_node: false,
+        }
+    }
+
+    /// How to probe a replica, if the spec says so: its `health_check`,
+    /// else its proxy's, which asks the port the proxy leads to.
+    pub fn health(&self) -> Result<Option<Health>, String> {
+        let (check, proxied) = match (&self.health_check, &self.proxy) {
+            (Some(check), _) => (check, None),
+            (None, Some(proxy)) => match &proxy.health_check {
+                Some(check) => (check, Some(proxy.port)),
+                None => return Ok(None),
+            },
+            (None, None) => return Ok(None),
+        };
+        // Without a number: the only port there is.
+        let known: BTreeSet<u16> = self
+            .ports
+            .iter()
+            .filter(|port| port.protocol == Protocol::Tcp)
+            .map(|port| port.container)
+            .chain(self.proxy.as_ref().map(|proxy| proxy.port))
+            .collect();
+        let only = known.first().copied().filter(|_| known.len() == 1);
+        check
+            .probe(check.port.or(proxied).or(only))
+            .map(|probe| {
+                Some(Health {
+                    probe,
+                    interval: Duration::from_secs(check.interval_seconds.into()),
+                    timeout: Duration::from_secs(check.timeout_seconds.into()),
+                    retries: check.retries,
+                    start: Duration::from_secs(check.start_seconds.into()),
+                    restart: check.restart,
+                })
+            })
+            .map_err(|e| format!("health_check: {e}"))
+    }
+
+    /// The spec without what a running replica does not notice: how many
+    /// there are, where they go, how they are probed and replaced. Two specs
+    /// that agree in it run the same.
+    pub fn as_run(&self) -> Self {
+        Self {
+            replicas: one(),
+            pin: None,
+            proxy: None,
+            backend: None,
+            power: None,
+            health_check: None,
+            parallel_updates: one(),
+            share_node: false,
+            ..self.clone()
         }
     }
 
@@ -164,6 +239,13 @@ impl ContainerSpec {
                 return Err(format!("two ports use {number}/{protocol} of the node"));
             }
         }
+        if self.stop_seconds > MAX_STOP_SECONDS {
+            return Err(format!("stop_seconds can be at most {MAX_STOP_SECONDS}"));
+        }
+        if self.parallel_updates == 0 {
+            return Err("parallel_updates is at least 1".to_owned());
+        }
+        self.health()?;
         self.egress.validate()
     }
 }
@@ -174,6 +256,10 @@ fn one() -> u32 {
 
 fn is_one(value: &u32) -> bool {
     *value == 1
+}
+
+fn is_ten(value: &u32) -> bool {
+    *value == 10
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -496,12 +582,134 @@ pub enum LoadBalance {
     Random,
 }
 
+/// Tells whether a replica works: `path` is asked over HTTP and has to
+/// answer with a status below 400; with a `port` alone that port has to
+/// accept connections; a `command` runs in the container and has to exit
+/// with 0.
+///
+/// A replica that has not passed yet, or fails `retries` times in a row,
+/// gets no connections through its name or the ports of nodes, and a
+/// deployment waits for it before it replaces the next one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HealthCheck {
-    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Can be left out if the container has only one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
     #[serde(default = "ten")]
     pub interval_seconds: u32,
+    #[serde(default = "five", skip_serializing_if = "is_five")]
+    pub timeout_seconds: u32,
+    /// How many failures in a row make a replica unhealthy.
+    #[serde(default = "three", skip_serializing_if = "is_three")]
+    pub retries: u32,
+    /// How long after its start a replica may fail before it counts.
+    #[serde(default = "sixty", skip_serializing_if = "is_sixty")]
+    pub start_seconds: u32,
+    /// Whether an unhealthy replica starts again.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub restart: bool,
+}
+
+impl HealthCheck {
+    /// What to do; `port` is the one to ask, if any is known.
+    fn probe(&self, port: Option<u16>) -> Result<Probe, String> {
+        if self.interval_seconds == 0 || self.timeout_seconds == 0 || self.retries == 0 {
+            return Err("interval_seconds, timeout_seconds and retries are at least 1".to_owned());
+        }
+        if port == Some(0) {
+            return Err("a port is a number from 1 to 65535".to_owned());
+        }
+        let need_port = || port.ok_or("say which `port` to ask".to_owned());
+        match (&self.command, &self.path) {
+            (Some(_), Some(_)) => Err("write either `command` or `path`".to_owned()),
+            (Some(_), None) if self.port.is_some() => {
+                Err("write either `command` or `port`".to_owned())
+            }
+            (Some(command), None) if command.is_empty() => Err("the `command` is empty".to_owned()),
+            (Some(command), None) => Ok(Probe::Command(command.clone())),
+            (None, Some(path)) => {
+                // It goes into the first line of a request as it is.
+                if !path.starts_with('/') || !path.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Err(format!("`{path}`: write a path such as `/health`"));
+                }
+                Ok(Probe::Http {
+                    port: need_port()?,
+                    path: path.clone(),
+                })
+            }
+            (None, None) if self.port.is_none() => {
+                Err("write a `path`, a `port` or a `command`".to_owned())
+            }
+            (None, None) => Ok(Probe::Tcp { port: need_port()? }),
+        }
+    }
+}
+
+/// A health check with everything filled in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Health {
+    pub probe: Probe,
+    pub interval: Duration,
+    pub timeout: Duration,
+    pub retries: u32,
+    pub start: Duration,
+    pub restart: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    Http { port: u16, path: String },
+    Tcp { port: u16 },
+    Command(Vec<String>),
+}
+
+/// What happens when a replica's process ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Restart {
+    /// It starts again: for services.
+    #[default]
+    Always,
+    /// It starts again unless it exited with 0: for jobs that must succeed.
+    OnFailure,
+    /// It stays as it is.
+    Never,
+}
+
+fn five() -> u32 {
+    5
+}
+
+fn is_five(value: &u32) -> bool {
+    *value == 5
+}
+
+fn three() -> u32 {
+    3
+}
+
+fn is_three(value: &u32) -> bool {
+    *value == 3
+}
+
+fn sixty() -> u32 {
+    60
+}
+
+fn is_sixty(value: &u32) -> bool {
+    *value == 60
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_yes(value: &bool) -> bool {
+    *value
 }
 
 fn ten() -> u32 {
@@ -547,10 +755,7 @@ mod tests {
                 subdomain: "db".to_owned(),
                 port: 5432,
                 strategy: LoadBalance::Sticky,
-                health_check: Some(HealthCheck {
-                    path: "/health".to_owned(),
-                    interval_seconds: 5,
-                }),
+                health_check: Some(http_check("/health")),
             }),
             backend: Some(ProxyBackend::Caddy),
             command: Some(vec![
@@ -562,7 +767,116 @@ mod tests {
                 busy_check: Some(vec!["pg_isready".to_owned()]),
             }),
             egress: Egress::Domains(vec!["example.com".to_owned()]),
+            health_check: Some(HealthCheck {
+                path: None,
+                command: Some(vec!["pg_isready".to_owned()]),
+                ..http_check("/")
+            }),
+            restart: Restart::OnFailure,
+            stop_seconds: 60,
+            parallel_updates: 2,
+            share_node: true,
         }
+    }
+
+    fn http_check(path: &str) -> HealthCheck {
+        HealthCheck {
+            path: Some(path.to_owned()),
+            port: None,
+            command: None,
+            interval_seconds: 5,
+            timeout_seconds: 5,
+            retries: 3,
+            start_seconds: 60,
+            restart: true,
+        }
+    }
+
+    #[test]
+    fn a_health_check_asks_the_only_port_there_is() {
+        let port = |container| Port {
+            container,
+            host: None,
+            expose: false,
+            protocol: Protocol::Tcp,
+        };
+        let with = |check, ports: Vec<Port>| {
+            let spec = ContainerSpec {
+                health_check: Some(check),
+                ports,
+                ..ContainerSpec::new("x")
+            };
+            spec.health().map(|health| health.unwrap().probe)
+        };
+        let http = |port| Probe::Http {
+            port,
+            path: "/up".to_owned(),
+        };
+        let numbered = HealthCheck {
+            port: Some(9000),
+            ..http_check("/up")
+        };
+
+        assert_eq!(with(http_check("/up"), vec![port(80)]), Ok(http(80)));
+        assert_eq!(with(numbered.clone(), vec![port(80)]), Ok(http(9000)));
+        let error = with(http_check("/up"), vec![port(80), port(81)]).unwrap_err();
+        assert!(error.contains("which `port`"), "{error}");
+        let tcp = HealthCheck {
+            path: None,
+            ..numbered.clone()
+        };
+        assert_eq!(with(tcp, vec![]), Ok(Probe::Tcp { port: 9000 }));
+        for bad in [
+            http_check("up"),
+            http_check("/a b"),
+            HealthCheck {
+                command: Some(vec!["true".to_owned()]),
+                ..numbered.clone()
+            },
+            HealthCheck {
+                path: None,
+                port: None,
+                ..numbered.clone()
+            },
+            HealthCheck {
+                retries: 0,
+                ..numbered
+            },
+        ] {
+            assert!(with(bad.clone(), vec![port(80)]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_check_of_a_proxy_asks_the_port_it_leads_to() {
+        let spec = ContainerSpec {
+            health_check: None,
+            ..spec()
+        };
+
+        assert_eq!(
+            spec.health().unwrap().unwrap().probe,
+            Probe::Http {
+                port: 5432,
+                path: "/health".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn more_replicas_run_the_same_and_another_image_does_not() {
+        let more = ContainerSpec {
+            replicas: 9,
+            pin: None,
+            ..spec()
+        };
+        let other = ContainerSpec {
+            image: "postgres:17".to_owned(),
+            ..spec()
+        };
+
+        assert_eq!(more.as_run(), spec().as_run());
+        assert_ne!(other.as_run(), spec().as_run());
     }
 
     #[test]

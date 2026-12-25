@@ -15,10 +15,6 @@ use types::{
     RuntimeContainer, RuntimeError, RuntimeVolume,
 };
 
-/// How long a container may take to stop after SIGTERM before it is
-/// killed.
-const STOP_TIMEOUT_SECS: u32 = 10;
-
 /// `ContainerRuntime` by way of the helper listening on `socket`.
 #[derive(Debug, Clone)]
 pub struct HelperRuntime {
@@ -171,11 +167,12 @@ impl ContainerRuntime for HelperRuntime {
     fn stop_container<'a>(
         &'a self,
         id: &'a ContainerId,
+        grace: std::time::Duration,
     ) -> BoxFuture<'a, Result<(), RuntimeError>> {
         Box::pin(async move {
             self.ask_done(HelperRequest::Stop {
                 id: helper_id(id)?,
-                timeout_secs: STOP_TIMEOUT_SECS,
+                timeout_secs: u32::try_from(grace.as_secs()).unwrap_or(u32::MAX),
             })
             .await
         })
@@ -390,7 +387,10 @@ mod tests {
         runtime.create_container(&id, &spec).await.unwrap();
         runtime.start_container(&id).await.unwrap();
         let status = runtime.container_status(&id).await.unwrap();
-        runtime.stop_container(&id).await.unwrap();
+        runtime
+            .stop_container(&id, std::time::Duration::from_secs(10))
+            .await
+            .unwrap();
         let lines: Vec<String> = runtime
             .stream_logs(&id)
             .await
@@ -433,7 +433,7 @@ mod tests {
                 },
                 HelperRequest::Stop {
                     id: helper_id.clone(),
-                    timeout_secs: STOP_TIMEOUT_SECS,
+                    timeout_secs: 10,
                 },
                 HelperRequest::Logs { id: helper_id },
             ]

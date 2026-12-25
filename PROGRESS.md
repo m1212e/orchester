@@ -848,3 +848,12 @@ delete earlier entries. Format:
 - Ruling: Q96.
 - Verified: e2e `ports.rs`, `network.rs` (all but the three that need WireGuard or IPv6 in this host's kernel), `egress.rs`, `dns.rs`, `healing.rs`.
 - Next: health checks and rolling updates.
+
+## 2026-12-25 — Health checks and rolling updates
+- `daemon::probes` asks the replicas (HTTP, TCP, command); `daemon::rollout` decides who may be replaced, from what every node reports under `rollout/<id>`. `ps` shows `Starting`, `Unhealthy`, `Stopping` and what a replica waits for.
+- New in `compose.rhai`: `health_check`, `restart`, `stop_seconds`, `parallel_updates`, `share_node`.
+- Stops run in tasks of their own, so a slow one holds up nothing else.
+- The hash that decides about a restart covers only what a running replica notices: scaling restarts nothing. Containers from before this version are replaced once.
+- Ruling: Q97.
+- Verified locally: unit and testkit tests, clippy, and e2e `updates.rs` (both nodes asked all the time during a deployment: no request failed), `deploy.rs`, `runtime.rs`, `ports.rs`, `healing.rs`, `scheduler.rs`, `dns.rs`, `power.rs`. A first run of some of them failed because the disk was full; they passed after making room. `egress.rs`, `volumes.rs`, `secrets.rs` and the rest are left to CI.
+- Next: private registries.
