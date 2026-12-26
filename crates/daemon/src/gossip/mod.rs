@@ -100,6 +100,7 @@ struct Inner {
     /// [`ASK_AGAIN_AFTER`].
     asked: Mutex<BTreeMap<PublicKey, Instant>>,
     endpoint: Endpoint,
+    gossip: Gossip,
     links: Links,
 }
 
@@ -168,6 +169,7 @@ impl Topics {
                         .collect(),
                 ),
                 endpoint: endpoint.clone(),
+                gossip: gossip.clone(),
                 links: links.clone(),
             }),
         })
@@ -211,7 +213,14 @@ impl Topics {
             return;
         }
         let due = Vec::from_iter(due);
-        self.inner.links.part(&self.inner.endpoint, &due).await;
+        let Inner {
+            endpoint,
+            gossip,
+            links,
+            ..
+        } = &*self.inner;
+        links.part(endpoint, &due).await;
+        links.connect(endpoint, gossip, &due).await;
         for (topic, sender) in &self.inner.senders {
             let missing: Vec<PublicKey> = due
                 .iter()
@@ -321,11 +330,12 @@ mod tests {
     }
 
     async fn pair() -> Pair {
-        pair_with(tokio::runtime::Handle::current()).await
+        pair_with(tokio::runtime::Handle::current(), true).await
     }
 
-    /// The pair, with everything of A on `of_a`.
-    async fn pair_with(of_a: tokio::runtime::Handle) -> Pair {
+    /// The pair, with everything of A on `of_a`. Unless `reachable`, they do
+    /// not know each other's addresses yet.
+    async fn pair_with(of_a: tokio::runtime::Handle, reachable: bool) -> Pair {
         let key = root_key();
         let a_lookup = MemoryLookup::new();
         let b_lookup = MemoryLookup::new();
@@ -334,8 +344,10 @@ mod tests {
             .await
             .unwrap();
         let b = test_node_with_lookup(Some(b_lookup.clone())).await;
-        a_lookup.add_endpoint_info(b.endpoint.addr());
-        b_lookup.add_endpoint_info(a.endpoint.addr());
+        if reachable {
+            a_lookup.add_endpoint_info(b.endpoint.addr());
+            b_lookup.add_endpoint_info(a.endpoint.addr());
+        }
 
         // A founds the cluster and admits B; B knows A as the founder.
         let cluster_id = a.found(&key);
@@ -497,7 +509,7 @@ mod tests {
     #[tokio::test]
     async fn a_node_that_restarted_quickly_is_heard_again() {
         let first = tokio::runtime::Runtime::new().unwrap();
-        let pair = pair_with(first.handle().clone()).await;
+        let pair = pair_with(first.handle().clone(), true).await;
         let mut received = pair.b_topics.subscribe(Topic::Health);
         let soon = Duration::from_secs(10);
         deliver(&pair.a_topics, Topic::Health, b"1", &mut received, soon)
@@ -529,6 +541,27 @@ mod tests {
 
         let heard = deliver(&topics, Topic::Health, b"2", &mut received, soon).await;
         assert_eq!(*heard.expect("B hears A again").1, b"2");
+    }
+
+    #[tokio::test]
+    async fn nodes_whose_first_dials_failed_are_linked_later() {
+        let pair = pair_with(tokio::runtime::Handle::current(), false).await;
+        let mut received = pair.b_topics.subscribe(Topic::Health);
+        let moment = Duration::from_secs(1);
+        let early = deliver(&pair.a_topics, Topic::Health, b"1", &mut received, moment).await;
+        assert!(early.is_none());
+
+        pair.a_lookup.add_endpoint_info(pair.b.endpoint.addr());
+        pair.b_lookup.add_endpoint_info(pair.a.endpoint.addr());
+        for (topics, peer) in [(&pair.a_topics, &pair.b), (&pair.b_topics, &pair.a)] {
+            topics.inner.asked.lock().unwrap().clear();
+            topics.join_peers(vec![peer.id()]).await;
+        }
+
+        let soon = Duration::from_secs(5);
+        deliver(&pair.a_topics, Topic::Health, b"2", &mut received, soon)
+            .await
+            .expect("B hears A");
     }
 
     #[tokio::test]

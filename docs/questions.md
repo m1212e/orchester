@@ -527,3 +527,17 @@ Format:
 - Options: (a) release the command for macOS as well, without what only a node does; `init` and `daemon` there say that a node needs Linux; (b) Linux only. I'd pick (a). Windows works through WSL.
 - Decided provisionally: (a).
 - Answer: (Felix)
+
+## Q110 — D8 — Planning with an incomplete picture
+- Context: A node that just joined, or was cut off, may know that an entry of the registry exists before it has its content, or may not know it at all. An owner took that for "not placed" and placed a replica a second time; with equal fencing tokens the newer owner always wins, so a container could start without its data.
+- Options: (a) an owner plans only after it synced the registry since it sees a majority, leaves alone what a placement or report without content is about, and waits 3 s for news of a placement while it is new to the majority. It waits at most 30 s, as the content may be lost with its node; (b) another order for equal fencing tokens. That only changes who loses. I'd pick (a).
+- Also: a replica with a replicated volume that went down starts again only after a sync since then (at most 30 s), as its volume may have moved. A node cut off before took it back from the one that had it.
+- Also: for 22 s after a node sees a majority again, it moves nothing away from nodes it takes for dead: it may only not have heard them while it was cut off.
+- Decided provisionally: (a).
+- Answer: (Felix)
+
+## Q111 — D2 — Gossip links that never come back
+- Context: After a connection to a node that is no neighbour yet failed, iroh-gossip (0.101) never dials that node again, or goes on sending into the closed connection. When a third node joins it refuses the second one, which it does not know yet, and both end up like that for good. The first node passes their messages on, so nobody notices; when it fails, the other two do not hear each other, see no majority and move nothing.
+- Options: (a) the daemon dials a member it has no link to itself and gives gossip the connection, every 15 s until there is a link (extends Q106); (b) wait for a fix in iroh-gossip. I'd pick (a).
+- Decided provisionally: (a).
+- Answer: (Felix)

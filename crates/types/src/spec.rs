@@ -183,6 +183,13 @@ impl ContainerSpec {
             .any(|volume| volume.mode == VolumeMode::Static)
     }
 
+    /// Whether replicas have a volume that follows them to other nodes.
+    pub fn has_replicated_volume(&self) -> bool {
+        self.volumes
+            .iter()
+            .any(|volume| volume.mode == VolumeMode::Dynamic)
+    }
+
     /// Checks what a proxy's environment tells orchester.
     fn validate_backend(&self) -> Result<(), String> {
         let plain = |b: u8| b.is_ascii_alphanumeric() || b"@.-_+".contains(&b);

@@ -1,6 +1,7 @@
 use db::Db;
 use iroh::{EndpointAddr, PublicKey, SecretKey};
 use iroh_blobs::api::Store as BlobsStore;
+use iroh_blobs::api::blobs::BlobStatus;
 use iroh_docs::api::protocol::{AddrInfoOptions, ShareMode};
 use iroh_docs::api::{Doc, DocsApi};
 use iroh_docs::engine::LiveEvent;
@@ -11,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::cluster_id::ClusterId;
 use crate::enroll::PendingNode;
@@ -102,6 +103,8 @@ pub struct NodeRegistry {
     /// Told whenever content a sync left out was fetched, since iroh-docs
     /// raises no event for it.
     fetched: tokio::sync::broadcast::Sender<()>,
+    /// When the last sync of the document that succeeded had started.
+    synced: Arc<Mutex<Option<Instant>>>,
 }
 
 pub(crate) type LiveEvents = Pin<Box<dyn Stream<Item = anyhow::Result<LiveEvent>> + Send>>;
@@ -187,6 +190,7 @@ impl NodeRegistry {
             bootstrap: Arc::new(Mutex::new(bootstrap)),
             joined_through: Arc::new(joined_through),
             fetched: tokio::sync::broadcast::channel(16).0,
+            synced: Arc::default(),
         };
         registry.refresh_chain().await?;
         Ok((registry, first_sync))
@@ -350,6 +354,31 @@ impl NodeRegistry {
             self.doc.start_sync(peers).await?;
         }
         Ok(())
+    }
+
+    /// Keeps [`NodeRegistry::last_sync`] up to date from now on.
+    pub(crate) async fn follow_syncs(&self) -> anyhow::Result<()> {
+        let mut events = self.doc.subscribe().await?;
+        let synced = self.synced.clone();
+        tokio::spawn(async move {
+            while let Some(event) = events.next().await {
+                if let Ok(LiveEvent::SyncFinished(sync)) = event
+                    && sync.result.is_ok()
+                {
+                    let took = sync.started.elapsed().unwrap_or_default();
+                    let started = Instant::now().checked_sub(took);
+                    let mut synced = synced.lock().expect("sync lock is not poisoned");
+                    *synced = started.max(*synced);
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// When the last sync that succeeded had started: what the others wrote
+    /// before is known here, though its content may still be missing.
+    pub(crate) fn last_sync(&self) -> Option<Instant> {
+        *self.synced.lock().expect("sync lock is not poisoned")
     }
 
     /// The other members, to be dialed by their id: only the endpoint's
@@ -1354,6 +1383,34 @@ impl NodeRegistry {
             .into_iter()
             .map(|(author, _, content)| (author, content))
             .collect())
+    }
+
+    /// The keys of the entries a scheduler plans with whose content is
+    /// not here yet.
+    pub(crate) async fn missing_for_plans(&self) -> anyhow::Result<Vec<Vec<u8>>> {
+        let mut missing = Vec::new();
+        for prefix in [
+            MEMBERS_PREFIX,
+            MEMBERS_ENDORSED_PREFIX,
+            crate::placement::PREFIX,
+            crate::volumes::NodeVolumes::PREFIX,
+            crate::replication::CopyReport::PREFIX,
+        ] {
+            let stream = self.doc.get_many(Query::key_prefix(prefix).build()).await?;
+            let mut stream = std::pin::pin!(stream);
+            while let Some(entry) = stream.next().await.transpose()? {
+                let status = self.blobs.blobs().status(entry.content_hash()).await?;
+                if entry.content_len() > 0 && !matches!(status, BlobStatus::Complete { .. }) {
+                    missing.push(entry.key().to_vec());
+                }
+            }
+        }
+        Ok(missing)
+    }
+
+    /// Whether the entry at `key` can make a node a member.
+    pub(crate) fn is_about_members(key: &[u8]) -> bool {
+        key.starts_with(MEMBERS_PREFIX) || key.starts_with(MEMBERS_ENDORSED_PREFIX)
     }
 
     async fn collect_entries(

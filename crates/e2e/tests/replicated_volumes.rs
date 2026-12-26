@@ -175,6 +175,14 @@ fn a_node_that_is_cut_off_can_not_write_to_a_volume_that_moved() {
     eventually_all_in_sync(&cluster, second);
     assert_eq!(running_on(&cluster, &via), Some(second));
     eventually_starts(&cluster, &via, 2, Some(first));
+    // The node that was cut off does not take the volume back, not even
+    // until it learns that the container moved.
+    std::thread::sleep(Duration::from_secs(15));
+    let logs = cluster
+        .admin(&["logs", "my-app/db", "--via", &via])
+        .expect_success();
+    let starts: Vec<&str> = logs.lines().filter(|l| l.starts_with("start ")).collect();
+    assert_eq!(starts, ["start 2"]);
 }
 
 #[test]

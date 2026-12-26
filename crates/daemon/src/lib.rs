@@ -261,6 +261,7 @@ async fn run_until_on(
         .await?;
 
     let (node_registry, first_sync) = NodeRegistry::open(db, &docs, &blobs, &registry_key).await?;
+    node_registry.follow_syncs().await?;
     let own_id = endpoint.id();
     if node_registry.is_removed(own_id).await? {
         // It may have stopped before they did.

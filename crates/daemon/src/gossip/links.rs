@@ -4,10 +4,17 @@
 //! whose connection ended on one side only, would hear the others but not
 //! be heard, and be taken for dead for good. A node without a link to a
 //! member therefore has that member forget the old one before it joins.
+//!
+//! It also dials the member itself. After a connection that failed before
+//! the peer became a neighbour, iroh-gossip never dials that peer again, or
+//! goes on sending into the closed connection. That happens to both ends
+//! when a node joins, as it refuses the members it does not know yet. Only
+//! a new connection from outside gets gossip out of that state.
 
 use iroh::endpoint::{AfterHandshakeOutcome, Connection, EndpointHooks, WeakConnectionHandle};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, PublicKey};
+use iroh_gossip::net::Gossip;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,6 +26,8 @@ use super::Topic;
 pub(crate) const ALPN: &[u8] = b"orchester/gossip-apart/1";
 /// How long the other node may take.
 const ANSWER: Duration = Duration::from_secs(3);
+/// How long dialing a peer may take.
+const DIAL: Duration = Duration::from_secs(5);
 /// How long gossip may take to notice that the connections are closed.
 const NOTICED: Duration = Duration::from_secs(1);
 
@@ -76,6 +85,25 @@ impl Links {
             let asked = tokio::time::timeout(ANSWER, self.ask(endpoint, *peer)).await;
             if let Ok(Err(e)) = asked {
                 tracing::debug!(%peer, error = %e, "could not end an old gossip link");
+            }
+        }))
+        .await;
+    }
+
+    /// Gives gossip a new connection to each of the peers that this node has
+    /// no link to.
+    pub(super) async fn connect(&self, endpoint: &Endpoint, gossip: &Gossip, peers: &[PublicKey]) {
+        let apart = peers.iter().filter(|peer| !self.is_linked(peer));
+        n0_future::join_all(apart.map(|peer| async move {
+            let dial = endpoint.connect(*peer, iroh_gossip::ALPN);
+            match tokio::time::timeout(DIAL, dial).await {
+                Ok(Ok(connection)) => {
+                    if let Err(e) = gossip.handle_connection(connection).await {
+                        tracing::debug!(%peer, error = %e, "gossip did not take a connection");
+                    }
+                }
+                Ok(Err(e)) => tracing::debug!(%peer, error = %e, "could not dial a peer"),
+                Err(_) => tracing::debug!(%peer, "a peer did not answer in time"),
             }
         }))
         .await;
