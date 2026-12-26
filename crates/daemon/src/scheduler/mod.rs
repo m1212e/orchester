@@ -1,6 +1,7 @@
 //! Placement (§13, D8): one owner per container decides where each replica
 //! runs.
 
+mod knowledge;
 pub(crate) mod owner;
 pub(crate) mod score;
 
@@ -11,6 +12,7 @@ use types::{ContainerPath, NodeState};
 
 use crate::health::{self, Capacity};
 use crate::node::Node;
+use knowledge::Knowledge;
 
 /// How often an owner plans at most (Part III: once per second).
 const PLAN_EVERY: Duration = Duration::from_secs(1);
@@ -25,9 +27,10 @@ pub(crate) async fn run(node: Node) {
     let mut every = tokio::time::interval(PLAN_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut drained = BTreeMap::new();
+    let mut knowledge = Knowledge::default();
     loop {
         every.tick().await;
-        if let Err(e) = plan_once(&node, &mut drained).await {
+        if let Err(e) = plan_once(&node, &mut drained, &mut knowledge).await {
             tracing::warn!(error = %e, "could not plan placements");
         }
     }
@@ -38,6 +41,7 @@ pub(crate) async fn run(node: Node) {
 async fn plan_once(
     node: &Node,
     drained: &mut BTreeMap<ContainerPath, Instant>,
+    knowledge: &mut Knowledge,
 ) -> anyhow::Result<()> {
     // An asleep machine plans nothing (D14.5): the awake members own its
     // containers meanwhile and wake it when they need it. Only the fake
@@ -46,9 +50,19 @@ async fn plan_once(
         return Ok(());
     }
     let own_id = node.registry.own_id()?;
+    let members = health::member_ids(&node.registry).await?;
+    let sees_majority = node.sees_majority().await?;
+    let alone = members.iter().all(|member| *member == own_id);
+    if !knowledge
+        .settled(&node.registry, sees_majority, alone)
+        .await?
+    {
+        return Ok(());
+    }
+    // Before and after the entries are read, as more may arrive meanwhile.
+    let mut missing = node.registry.missing_for_plans().await?;
     let snapshot = node.state.snapshot();
     let placements = node.placements.all().await?;
-    let members = health::member_ids(&node.registry).await?;
     let names = node.registry.names().await?;
     let node_states: BTreeMap<PublicKey, NodeState> = snapshot
         .node_states
@@ -67,16 +81,23 @@ async fn plan_once(
     capacity.insert(own_id, node.own_capacity());
     // An asleep node keeps what it has, but takes nothing new and owns
     // nothing (D14.5): as if it were suspect.
+    let knows_the_dead = knowledge.knows_the_dead();
     let liveness = |member| {
         if tracker.is_asleep(member) {
             types::Liveness::Suspect
         } else {
-            tracker.liveness(member)
+            match tracker.liveness(member) {
+                // A placement stays on a suspect node.
+                types::Liveness::Dead if !knows_the_dead => types::Liveness::Suspect,
+                liveness => liveness,
+            }
         }
     };
     let homes = crate::volumes::Homes::read(&node.registry).await?;
     let restarting = crate::os_update::restarting_nodes(&node.registry.os_reports().await?);
-    let written = owner::plan_around_restarts(
+    missing.extend(node.registry.missing_for_plans().await?);
+    let held = knowledge.held(missing);
+    let mut written = owner::plan_around_restarts(
         &snapshot,
         &placements,
         &liveness,
@@ -89,6 +110,7 @@ async fn plan_once(
         &homes,
         &restarting,
     );
+    knowledge.withhold(&mut written, &held, &snapshot);
     let asleep: Vec<PublicKey> = members
         .iter()
         .copied()

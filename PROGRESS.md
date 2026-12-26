@@ -930,3 +930,13 @@ delete earlier entries. Format:
 - `docs/operations.md` says what someone who broke into a node can do.
 - Verified locally: `just check`. The release workflow has not run yet; it needs a first tag.
 - Next: a first release and an installation from it; R4.
+
+## 2026-12-26 — Failover with an incomplete picture
+- Five faults that e2e tests showed now and then, each a race:
+  - An owner placed a replica again whose placement it had not received yet (`scheduler::knowledge`).
+  - A node that was cut off took a replicated volume back from the node its container had moved to (`reconciler::MoveNews`). No data was lost, but the container was down for about 40 s.
+  - A node that was cut off took the others for dead for a moment and moved their containers.
+  - After a third node joined, it and the second one often had no gossip link for good, so nothing moved once the first was gone (`gossip::links::connect`).
+  - A node that had just joined started a container a moment before its network was up, and restarted it to give it an address.
+- Pitfall: `entries_under` skips entries whose content is not here. Who decides something because an entry is missing asks `missing_for_plans` first.
+- Rulings: Q110, Q111.

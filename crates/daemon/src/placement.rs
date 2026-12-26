@@ -19,7 +19,7 @@ use crate::gate::Members;
 use crate::node_registry::NodeRegistry;
 use crate::scheduler::owner::rendezvous_hash;
 
-const PREFIX: &[u8] = b"placements/";
+pub(crate) const PREFIX: &[u8] = b"placements/";
 
 /// What an owner rewrites a placement with: the resolved fencing token plus
 /// this.
@@ -90,7 +90,7 @@ fn postcard_bytes(placement: &Placement) -> Vec<u8> {
 }
 
 /// The container and replica a placement key names.
-fn parse_key(key: &[u8]) -> Option<(ContainerPath, u32)> {
+pub(crate) fn parse_key(key: &[u8]) -> Option<(ContainerPath, u32)> {
     let rest = std::str::from_utf8(key.strip_prefix(PREFIX)?).ok()?;
     let (path, replica) = rest.rsplit_once('/')?;
     let (space, name) = path.rsplit_once('/')?;

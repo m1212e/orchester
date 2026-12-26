@@ -51,6 +51,14 @@ const RECALL_AFTER: Duration = Duration::from_secs(30);
 /// How long the node has to see a majority of the members until then: by
 /// that time their placements arrived.
 const RECALL_SETTLES: Duration = Duration::from_secs(5);
+/// How long a replica that may have moved away with its volume waits at most
+/// for a sync that says so.
+const MOVE_NEWS_WITHIN: Duration = Duration::from_secs(30);
+/// How often the node asks for that sync.
+const ASK_EVERY: Duration = Duration::from_secs(2);
+/// How long a node that starts waits at most for its overlay network before
+/// it starts replicas without it.
+const NETWORK_WITHIN: Duration = Duration::from_secs(30);
 /// How long an image pull may take.
 const PULL_WITHIN: Duration = Duration::from_secs(1800);
 /// How many images the node pulls at once.
@@ -423,6 +431,8 @@ struct Exits {
     started: Instant,
     /// While it is down or does not work: when to start it again.
     again: Option<Instant>,
+    /// When it last exited.
+    exited: Option<Instant>,
 }
 
 impl Exits {
@@ -431,6 +441,7 @@ impl Exits {
             count: 0,
             started: now,
             again: None,
+            exited: None,
         }
     }
 
@@ -442,6 +453,7 @@ impl Exits {
         let wait = backoff(self.count);
         self.count = self.count.saturating_add(1);
         self.again = Some(now + wait);
+        self.exited = Some(now);
         wait
     }
 }
@@ -463,8 +475,38 @@ fn may_recall(alone: bool, saw_majority_for: Option<Duration>, waited: Duration)
     alone || saw_majority_for.is_some_and(|seen| seen >= RECALL_SETTLES) || waited >= RECALL_AFTER
 }
 
+/// What this node knows about where the replicas belong.
+struct MoveNews {
+    alone: bool,
+    /// When the last sync that succeeded had started.
+    last_sync: Option<Instant>,
+    /// The replicas with a placement whose content is not here.
+    missing: BTreeSet<Key>,
+}
+
+impl MoveNews {
+    /// Whether a replica that went down at `down` may be on another node
+    /// that took its replicated volume over, which this node, cut off
+    /// meanwhile, does not know yet. Starting it here would take the volume
+    /// back from there.
+    fn may_have_moved(&self, key: &Key, down: Instant, now: Instant) -> bool {
+        !self.alone
+            && now.saturating_duration_since(down) < MOVE_NEWS_WITHIN
+            && (self.missing.contains(key) || self.last_sync.is_none_or(|sync| sync < down))
+    }
+}
+
+/// Whether the node should not start replicas yet, `running_for` after its
+/// start: one without an overlay address starts again once there is one.
+fn waits_for_network(has_network: bool, is_up: bool, running_for: Duration) -> bool {
+    has_network && !is_up && running_for < NETWORK_WITHIN
+}
+
 /// What the reconciling task keeps between rounds.
 struct Reconciler {
+    began: Instant,
+    /// When it last asked for a sync, to learn what moved away.
+    asked: Option<Instant>,
     /// `None` before the first round.
     recalled: Option<Recalled>,
     node: Node,
@@ -514,6 +556,8 @@ pub(crate) async fn run(node: Node) {
         }
     };
     let mut reconciler = Reconciler {
+        began: Instant::now(),
+        asked: None,
         recalled: None,
         node,
         own_id,
@@ -902,6 +946,8 @@ impl Reconciler {
 
     /// One round; returns whether anything changed.
     async fn round(&mut self) -> anyhow::Result<bool> {
+        // Before the placements are read, so they are at least as new.
+        let news = self.move_news().await?;
         let placements = self.node.placements.all().await?;
         let desired = self.desired(&placements);
         self.begin_guarding(&desired);
@@ -973,9 +1019,35 @@ impl Reconciler {
             deployed.get(container).is_some_and(others)
         });
         let now = Instant::now();
+        // The replicas down with a replicated volume, and since when.
+        let down: BTreeMap<Key, Instant> = desired
+            .iter()
+            .filter(|desired| desired.spec.has_replicated_volume())
+            .filter_map(|desired| {
+                let key = (desired.container.clone(), desired.replica);
+                let exited = self.exits.get(&key).and_then(|exits| exits.exited);
+                let failed = self
+                    .failed
+                    .get(&key)
+                    .and_then(|(_, retry, _)| retry.checked_sub(RETRY_AFTER));
+                Some((key, exited.max(failed)?))
+            })
+            .collect();
+        let moved: BTreeSet<Key> = down
+            .iter()
+            .filter(|(key, since)| news.may_have_moved(key, **since, now))
+            .map(|(key, _)| key.clone())
+            .collect();
+        let no_network = waits_for_network(
+            self.node.net_host.is_some(),
+            self.gateway().is_some(),
+            self.began.elapsed(),
+        );
         for desired in &starts {
             let key = (desired.container.clone(), desired.replica);
-            let waits = self.is_recalled(&key, desired.fencing)
+            let waits = no_network
+                || self.is_recalled(&key, desired.fencing)
+                || moved.contains(&key)
                 || self.is_busy(&key)
                 || self
                     .failed
@@ -985,7 +1057,8 @@ impl Reconciler {
                 changed |= self.start(desired);
             }
         }
-        self.start_exited_again(now);
+        self.start_exited_again(now, &moved);
+        self.ask_for_news(&moved, now).await;
 
         // Forget what is not placed here any more.
         let before = self.failed.len();
@@ -1003,6 +1076,33 @@ impl Reconciler {
         changed |= self.failed.len() != before;
         self.count_usage(&desired);
         Ok(changed)
+    }
+
+    async fn move_news(&self) -> anyhow::Result<MoveNews> {
+        let registry = &self.node.registry;
+        let last_sync = registry.last_sync();
+        let members = crate::health::member_ids(registry).await?;
+        let missing = registry.missing_for_plans().await?;
+        Ok(MoveNews {
+            alone: members.iter().all(|member| *member == self.own_id),
+            last_sync,
+            missing: missing
+                .iter()
+                .filter_map(|key| crate::placement::parse_key(key))
+                .collect(),
+        })
+    }
+
+    /// Asks for a sync if a replica that wants to start waits for one.
+    async fn ask_for_news(&mut self, moved: &BTreeSet<Key>, now: Instant) {
+        let asked = |at: Instant| now.duration_since(at) < ASK_EVERY;
+        if moved.is_empty() || self.asked.is_some_and(asked) {
+            return;
+        }
+        self.asked = Some(now);
+        if let Err(e) = self.node.registry.start_sync(self.own_id).await {
+            tracing::debug!(error = %e, "could not ask for a sync");
+        }
     }
 
     /// Whether a task is starting or stopping the replica.
@@ -1309,7 +1409,7 @@ impl Reconciler {
     }
 
     /// Starts the exited replicas whose wait is over.
-    fn start_exited_again(&mut self, now: Instant) {
+    fn start_exited_again(&mut self, now: Instant, moved: &BTreeSet<Key>) {
         let due: Vec<Key> = self
             .exits
             .iter()
@@ -1320,6 +1420,7 @@ impl Reconciler {
                         .get(*key)
                         .is_some_and(|running| !self.is_recalled(key, running.fencing))
                     && !self.is_busy(key)
+                    && !moved.contains(*key)
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -1765,6 +1866,42 @@ mod tests {
         assert!(!may_recall(false, Some(secs(1)), secs(6)));
         assert!(may_recall(false, Some(secs(5)), secs(7)));
         assert!(may_recall(false, None, secs(30)));
+    }
+
+    #[test]
+    fn a_node_waits_for_its_network_but_not_forever() {
+        let soon = Duration::from_secs(1);
+
+        assert!(waits_for_network(true, false, soon));
+        assert!(!waits_for_network(true, true, soon));
+        assert!(!waits_for_network(false, false, soon));
+        assert!(!waits_for_network(true, false, NETWORK_WITHIN));
+    }
+
+    #[test]
+    fn a_replica_whose_volume_may_have_moved_waits_for_a_sync() {
+        let key = (path("db"), 0);
+        let down = Instant::now();
+        let later = down + Duration::from_secs(1);
+        let news = |last_sync, missing: &[Key]| MoveNews {
+            alone: false,
+            last_sync,
+            missing: missing.iter().cloned().collect(),
+        };
+
+        assert!(news(None, &[]).may_have_moved(&key, down, later));
+        let before = down.checked_sub(Duration::from_secs(1));
+        assert!(news(before, &[]).may_have_moved(&key, down, later));
+        assert!(!news(Some(later), &[]).may_have_moved(&key, down, later));
+        // The sync brought a placement, but not what it says.
+        assert!(news(Some(later), std::slice::from_ref(&key)).may_have_moved(&key, down, later));
+        // Nobody answers: better here than nowhere.
+        assert!(!news(None, &[]).may_have_moved(&key, down, down + MOVE_NEWS_WITHIN));
+        let alone = MoveNews {
+            alone: true,
+            ..news(None, &[])
+        };
+        assert!(!alone.may_have_moved(&key, down, later));
     }
 
     fn desired(name: &str, replica: u32, fencing: u64) -> DesiredReplica {
