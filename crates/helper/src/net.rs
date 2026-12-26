@@ -7,7 +7,6 @@
 
 use crate::protocol::HelperContainerId;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use nix::sched::CloneFlags;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
@@ -315,6 +314,21 @@ pub async fn container_network_dual(
 /// whenever its routes change. Linux 5.14 and later.
 const MIGRATE_CONNECTIONS: &str = "/proc/sys/net/ipv4/tcp_migrate_req";
 
+/// Moves the calling thread into the network namespace `netns`.
+#[cfg(target_os = "linux")]
+fn enter_network(netns: &std::path::Path) -> anyhow::Result<()> {
+    use nix::sched::{CloneFlags, setns};
+    Ok(setns(
+        std::fs::File::open(netns)?,
+        CloneFlags::CLONE_NEWNET,
+    )?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn enter_network(_: &std::path::Path) -> anyhow::Result<()> {
+    anyhow::bail!("only Linux has network namespaces")
+}
+
 /// Sets the switch `path` under `/proc/sys/net` to `value` in the network
 /// namespace `netns`. A thread of its own enters the namespace, so the helper
 /// stays where it is.
@@ -326,7 +340,7 @@ async fn set_sysctl_in(
     let (done, result) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let set = || {
-            nix::sched::setns(std::fs::File::open(&netns)?, CloneFlags::CLONE_NEWNET)?;
+            enter_network(&netns)?;
             enable_sysctl_value(path, value)
         };
         let _ = done.send(set());
