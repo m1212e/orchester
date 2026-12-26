@@ -1,12 +1,13 @@
 //! The overlay's devices on the host (D6.2, §17): the TUN device `orch0`
 //! and each container's network namespace and veth pair.
 //!
-//! Everything runs as `ip` commands with fixed argument lists, never a
+//! Nearly everything runs as `ip` commands with fixed argument lists, never a
 //! shell; interface and namespace names are only ever built here from the
 //! container's id.
 
 use crate::protocol::HelperContainerId;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use nix::sched::CloneFlags;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
@@ -308,13 +309,30 @@ pub async fn container_network_dual(
     make_container_network(id, address, gateway, v6).await
 }
 
-/// Where `sysctl` may be.
-const SYSCTL_PATHS: &[&str] = &[
-    "/usr/sbin/sysctl",
-    "/sbin/sysctl",
-    "/usr/bin/sysctl",
-    "/bin/sysctl",
-];
+/// When a listening socket closes, the kernel gives the connections waiting on
+/// it to another socket on the same port, instead of resetting them. A proxy
+/// opens a new socket for each configuration, so it would drop requests
+/// whenever its routes change. Linux 5.14 and later.
+const MIGRATE_CONNECTIONS: &str = "/proc/sys/net/ipv4/tcp_migrate_req";
+
+/// Sets the switch `path` under `/proc/sys/net` to `value` in the network
+/// namespace `netns`. A thread of its own enters the namespace, so the helper
+/// stays where it is.
+async fn set_sysctl_in(
+    netns: PathBuf,
+    path: &'static str,
+    value: &'static str,
+) -> anyhow::Result<()> {
+    let (done, result) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let set = || {
+            nix::sched::setns(std::fs::File::open(&netns)?, CloneFlags::CLONE_NEWNET)?;
+            enable_sysctl_value(path, value)
+        };
+        let _ = done.send(set());
+    });
+    result.await?
+}
 
 async fn make_container_network(
     id: &HelperContainerId,
@@ -333,6 +351,9 @@ async fn make_container_network(
             "link", "add", &host, "type", "veth", "peer", "name", "eth0", "netns", &netns,
         ])
         .await?;
+        if let Err(e) = set_sysctl_in(netns_path(id), MIGRATE_CONNECTIONS, "1").await {
+            tracing::warn!(error = %e, "a proxy may drop a request when its routes change");
+        }
         ip(&["-n", &netns, "link", "set", "lo", "up"]).await?;
         ip(&[
             "-n",
@@ -382,20 +403,8 @@ async fn make_container_network(
         if let Some((address_v6, gateway_v6)) = v6 {
             // A namespace may start with IPv6 off; best effort, as
             // the address below fails anyway if it stays off.
-            if let Some(sysctl) = SYSCTL_PATHS
-                .iter()
-                .find(|path| std::path::Path::new(path).exists())
-            {
-                let _ = ip(&[
-                    "netns",
-                    "exec",
-                    &netns,
-                    sysctl,
-                    "-qw",
-                    "net.ipv6.conf.eth0.disable_ipv6=0",
-                ])
-                .await;
-            }
+            let switch = "/proc/sys/net/ipv6/conf/eth0/disable_ipv6";
+            let _ = set_sysctl_in(netns_path(id), switch, "0").await;
             ip(&[
                 "-n",
                 &netns,

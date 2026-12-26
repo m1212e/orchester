@@ -3,6 +3,7 @@
 ## Servers and firewall
 
 A server needs Linux with systemd, x86_64 or aarch64, and containerd 1.7 or newer.
+With Linux 5.14 or newer, a proxy drops no request when its routes change.
 `orchester init` and `orchester join` install containerd and the other packages over
 SSH, as root or as a user whose `sudo` asks for no password. This was tried on
 Ubuntu 24.04. Debian, Fedora, RHEL, openSUSE and Arch should work, but were not

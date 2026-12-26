@@ -938,5 +938,6 @@ delete earlier entries. Format:
   - A node that was cut off took the others for dead for a moment and moved their containers.
   - After a third node joined, it and the second one often had no gossip link for good, so nothing moved once the first was gone (`gossip::links::connect`).
   - A node that had just joined started a container a moment before its network was up, and restarted it to give it an address.
+- A sixth fault, from CI: a request to a proxy failed now and then while its routes changed. `caddy reload` opens a second socket and closes the first, and the kernel resets the connections still waiting there. Tried without orchester: 24 of about 11,500 requests failed over 120 reloads, none of as many with `net.ipv4.tcp_migrate_req=1`, which the helper now sets in each container's network. It needs Linux 5.14.
 - Pitfall: `entries_under` skips entries whose content is not here. Who decides something because an entry is missing asks `missing_for_plans` first.
 - Rulings: Q110, Q111.

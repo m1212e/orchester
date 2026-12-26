@@ -77,6 +77,16 @@ fn a_proxy_follows_the_containers_it_serves() {
         listed.lines().filter(web).count() == 2
     });
 
+    // Caddy opens a new socket for each configuration. Without this switch,
+    // the kernel resets the connections that wait on the old one.
+    for node in [1, 2] {
+        for netns in cluster.netns(node) {
+            let switch = ["cat", "/proc/sys/net/ipv4/tcp_migrate_req"];
+            let set = cluster.in_netns(node, &netns, &switch).stdout;
+            assert_eq!(set.trim(), "1", "in {netns} on node{node}");
+        }
+    }
+
     // A deployment replaces both web servers; no request may fail.
     let ask = r#"ip=$(getent hosts node1 | cut -d' ' -f1); nohup sh -c "while [ ! -e /tmp/done ]; do
             curl -fsSk --noproxy '*' --max-time 8 --resolve www.example.test:443:$ip https://www.example.test/version >/dev/null || date +%T
