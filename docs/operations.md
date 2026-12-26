@@ -3,9 +3,10 @@
 ## Servers and firewall
 
 A server needs Linux with systemd, x86_64 or aarch64, and containerd 1.7 or newer.
-`orchester init` and `orchester join` install containerd and the other packages
-over SSH. This was tried on Ubuntu 24.04. Debian, Fedora, RHEL, openSUSE and Arch
-should work, but were not tried yet.
+`orchester init` and `orchester join` install containerd and the other packages over
+SSH, as root or as a user whose `sudo` asks for no password. This was tried on
+Ubuntu 24.04. Debian, Fedora, RHEL, openSUSE and Arch should work, but were not
+tried yet.
 
 Open these ports between your servers, and those that your containers use:
 
@@ -35,8 +36,12 @@ cluster. Keep a copy offline: without it you cannot change the cluster any more.
 Give others, and your CI, keys of their own that can do less:
 
 ```bash
-orchester keys add ci --pubkey ci.pub --allow deploy --space shop
+orchester keys add ci --pubkey ci.pub --allow deploy,host-access --space shop
 ```
+
+`host-access` is for deployments that use ports or directories of the servers, or a
+proxy. Whoever has it can listen on any free port of every server; without it a key
+deploys only what other containers reach.
 
 That writes `ci.biscuit`, a token for this key. With both, a pipeline deploys:
 
@@ -55,8 +60,10 @@ secrets:
 orchester node remove <id> --rotate-secrets-key
 ```
 
-Known limit: a server that was broken into can also fill the disks of the others,
-until you remove it, as there is no limit yet on what a member reports.
+Until you remove it, such a server can also do harm to the others: it takes part in
+keeping replicated volumes, so it can change their data, and it can fill disks, as
+there is no limit yet on what a member reports. It cannot deploy, let servers in, or
+open a shell in containers of other servers.
 
 ## Upgrades
 
@@ -67,8 +74,10 @@ orchester cluster upgrade --rollback
 ```
 
 Servers are upgraded one after the other, and containers go on meanwhile. A server
-on which the new version does not start goes back to the old one. Upgrade the
-command on your machine first, by installing it again.
+on which the new version does not start goes back to the old one. Where the
+containers' network cannot use WireGuard, connections between servers are
+interrupted for a few seconds while one restarts its daemon. Upgrade the command on
+your machine first, by installing it again.
 
 ## Backups
 

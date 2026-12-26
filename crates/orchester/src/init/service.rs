@@ -35,7 +35,10 @@ pub fn register_daemon_user_service() -> anyhow::Result<()> {
     run_systemctl(&["--user", "daemon-reload"])?;
     run_systemctl(&["--user", "enable", "--now", SERVICE_NAME])?;
 
-    if let Ok(user) = std::env::var("USER") {
+    if let Ok(user) = std::env::var("USER")
+        // The installer did it already, as root.
+        && !std::path::Path::new("/var/lib/systemd/linger").join(&user).exists()
+    {
         // Lets the user service keep running after logout/reboot without an
         // active session. Requires the systemd-logind linger permission.
         let _ = Command::new("loginctl")

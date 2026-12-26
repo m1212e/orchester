@@ -165,6 +165,11 @@ e2e-build:
 e2e *args: e2e-build
     cargo test -p e2e --no-fail-fast -- --ignored --test-threads 4 {{args}}
 
+# Every `parts`-th file of the end-to-end tests, from the `part`-th on: CI runs
+# the parts side by side.
+e2e-part part parts: e2e-build
+    cargo test -p e2e --no-fail-fast $(ls crates/e2e/tests/*.rs | awk 'NR % {{parts}} == {{part}} % {{parts}} { gsub(/.*\/|\.rs$/, ""); print "--test", $0 }') -- --ignored --test-threads 4
+
 # Start the machines of an e2e cluster to try things by hand; they are not
 # nodes yet. Then e.g.: just e2e-admin init node1
 e2e-up *machines="admin node1 node2 node3": e2e-build

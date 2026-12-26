@@ -337,9 +337,35 @@ fn run_once(
         Ok(_) => Ok(vec![]),
         Err(Token::FailedLogic(
             Logic::Unauthorized { checks, .. } | Logic::NoMatchingPolicy { checks },
-        )) => Ok(checks.iter().map(rule_of).collect()),
+        )) => Ok(checks
+            .iter()
+            .map(|check| explain(&rule_of(check), right, space))
+            .collect()),
         Err(e) => Err(error(e)),
     }
+}
+
+/// What a failed check means, for whoever holds the token.
+fn explain(rule: &str, right: &str, space: Option<&SpacePath>) -> String {
+    let meaning = if rule.contains("holder(") {
+        "it belongs to another key".to_owned()
+    } else if rule.contains("needs(") {
+        "it lacks the right `host-access`, which ports and directories of the nodes and \
+         proxies need"
+            .to_owned()
+    } else if rule.contains("operation(") {
+        format!("it lacks the right `{right}`")
+    } else if rule.contains("all_spaces(") {
+        match space {
+            Some(space) => format!("it is not for the space `{space}`"),
+            None => "it is for some spaces only, not for the whole cluster".to_owned(),
+        }
+    } else if rule.contains("time(") {
+        "it has expired".to_owned()
+    } else {
+        return rule.to_owned();
+    };
+    format!("{meaning} ({rule})")
 }
 
 fn rule_of(check: &FailedCheck) -> String {
@@ -548,6 +574,24 @@ pub(crate) mod tests {
             error.starts_with("the delegation token does not allow this: ") && error.contains(rule),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_refusal_says_what_the_token_lacks() {
+        let space: SpacePath = "shop".parse().unwrap();
+        let said = |rule: &str| explain(rule, "deploy", Some(&space));
+
+        assert!(said("check if operation($r), right($r)").contains("the right `deploy`"));
+        assert!(
+            said("check if needs(\"host-access\"), right(\"host-access\")")
+                .contains("the right `host-access`")
+        );
+        assert!(
+            said("check if space($s), space_prefix($p) or all_spaces(true)")
+                .contains("the space `shop`")
+        );
+        assert!(said("check if time($t), $t < 2026-01-01T00:00:00Z").contains("expired"));
+        assert_eq!(said("check if other(1)"), "check if other(1)");
     }
 
     #[test]
