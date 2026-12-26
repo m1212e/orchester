@@ -1,0 +1,164 @@
+# Releases orchester-os again when its system packages have news (orchester.md
+# D19.11): at once if they close a serious hole, else once a week. It builds the
+# code of the last release and never that of main. Nobody approves this (Q81);
+# the image tests decide.
+name: os-packages
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: os-packages
+
+env:
+  CHANNEL: nixos-26.11
+  # When the NixOS release loses its support.
+  SUPPORTED_UNTIL: "2027-06-30"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    outputs:
+      release: ${{ steps.decide.outputs.release }}
+      security: ${{ steps.decide.outputs.security }}
+      fixed: ${{ steps.decide.outputs.fixed }}
+      unfixed: ${{ steps.decide.outputs.unfixed }}
+      ref: ${{ steps.commit.outputs.ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: scripts/test-os-packages
+      - name: Find the last release and the newest packages
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last=$(gh release list --json tagName --limit 100 \
+            --jq '.[].tagName | select(startswith("os-v"))' | sort -V | tail -1)
+          if [ -z "$last" ]; then
+            echo "There is no release yet"
+            exit 0
+          fi
+          channel=$(curl -sSfI "https://channels.nixos.org/$CHANNEL-small" |
+            sed -En 's/^location: *([^[:space:]]+).*/\1/ip')
+          case $channel in
+            https://releases.nixos.org/nixos/*) ;;
+            *) echo "::error::Unexpected channel: $channel"; exit 1 ;;
+          esac
+          git worktree add ../last "$last"
+          {
+            echo "last=$last"
+            echo "released=$(gh release view "$last" --json publishedAt --jq .publishedAt)"
+            echo "url=$channel/nixexprs.tar.xz"
+          } >> "$GITHUB_OUTPUT"
+      - if: steps.find.outputs.last
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: "experimental-features = nix-command"
+      - if: steps.find.outputs.last
+        name: Compare them
+        id: decide
+        env:
+          RELEASED: ${{ steps.find.outputs.released }}
+          URL: ${{ steps.find.outputs.url }}
+        run: |
+          scan() {
+            nix build -f ../last/nix toplevel -o "$1"
+            nix path-info -r "./$1" | sort > "$1.paths"
+            # 2: it found something.
+            ./vulnix/bin/vulnix --closure --json "$(realpath "$1")" > "$1.json" || [ $? -eq 2 ]
+          }
+          nix build --impure --expr '(import (import ./nix/nixpkgs.nix) { }).vulnix' -o vulnix
+          scan old
+          sha256=$(nix-prefetch-url --unpack "$URL")
+          sed -Ei "s|url = \".*\"|url = \"$URL\"|; s|sha256 = \".*\"|sha256 = \"$sha256\"|" \
+            ../last/nix/nixpkgs.nix
+          scan new
+          unchanged=
+          if cmp -s old.paths new.paths; then unchanged=--unchanged; fi
+          scripts/os-packages old.json new.json --released "$RELEASED" $unchanged |
+            tee -a "$GITHUB_OUTPUT"
+      - if: steps.decide.outputs.release == 'true'
+        name: Raise the version
+        id: commit
+        env:
+          LAST: ${{ steps.find.outputs.last }}
+        run: |
+          version=${LAST#os-v}
+          next=${version%.*}.$((${version##*.} + 1))
+          cd ../last
+          echo "$next" > nix/os/version
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -qam "orchester-os $next: newer system packages"
+          git push --force origin HEAD:refs/heads/os-packages
+          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: prepare
+    if: needs.prepare.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: "experimental-features = nix-command"
+      - run: nix build -f nix tests -L --no-link
+
+  publish:
+    needs: [prepare, test]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/os-publish.yml
+    with:
+      ref: ${{ needs.prepare.outputs.ref }}
+      environment: os-packages
+      security: ${{ needs.prepare.outputs.security == 'true' }}
+      notes: "Newer system packages. Closes: ${{ needs.prepare.outputs.fixed || 'no known CVE' }}"
+    secrets: inherit
+
+  report:
+    needs: [prepare, test, publish]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue for what needs a person
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          # A job that takes too long counts as cancelled.
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+          UNFIXED: ${{ needs.prepare.outputs.unfixed }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # One per cause: an open one stays the only one.
+          report() {
+            open=$(gh issue list --state open --limit 200 --json title --jq '.[].title')
+            grep -qxF "$1" <<< "$open" || gh issue create --title "$1" --body "$2" --assignee m1212e
+          }
+          if [ "$FAILED" = true ]; then
+            report "orchester-os: the daily package update fails" \
+              "Nodes get no newer packages until this is fixed: $RUN"
+          fi
+          if [ -n "$UNFIXED" ]; then
+            report "orchester-os: critical holes without a fix" \
+              "$CHANNEL has had no fix for these for 3 days: $UNFIXED. Found by $RUN"
+          fi
+          if [ "$(date -d "$SUPPORTED_UNTIL - 30 days" +%s)" -le "$(date +%s)" ]; then
+            report "orchester-os: $CHANNEL loses its support on $SUPPORTED_UNTIL" \
+              "Move nix/nixpkgs.nix and .github/workflows/os-packages.yml to the next NixOS release."
+          fi

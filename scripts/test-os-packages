@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Tests of scripts/os-packages."""
+
+import importlib.machinery
+import importlib.util
+import pathlib
+import sys
+import unittest
+from datetime import datetime, timedelta, timezone
+
+sys.dont_write_bytecode = True
+path = str(pathlib.Path(__file__).with_name("os-packages"))
+loader = importlib.machinery.SourceFileLoader("os_packages", path)
+os_packages = importlib.util.module_from_spec(
+    importlib.util.spec_from_loader("os_packages", loader)
+)
+loader.exec_module(os_packages)
+
+NOW = datetime(2027, 1, 10, tzinfo=timezone.utc)
+
+
+def scan(**cves):
+    return [
+        {
+            "affected_by": [cve.replace("_", "-") for cve in cves],
+            "cvssv3_basescore": {c.replace("_", "-"): s for c, s in cves.items() if s},
+        }
+    ]
+
+
+def decide(old, new, days=1, changed=True):
+    return os_packages.decide(old, new, NOW - timedelta(days=days), NOW, changed)
+
+
+class Decide(unittest.TestCase):
+    def test_a_closed_serious_hole_is_released_at_once(self):
+        decision = decide(scan(CVE_1=7.0, CVE_2=9.8, CVE_3=None), scan())
+        self.assertTrue(decision["release"] and decision["security"])
+        self.assertEqual(decision["fixed"], ["CVE-2", "CVE-1", "CVE-3"])
+
+    def test_a_minor_hole_waits_for_the_weekly_release(self):
+        old = scan(CVE_1=6.9)
+        self.assertFalse(decide(old, scan(), days=6)["release"])
+        weekly = decide(old, scan(), days=7)
+        self.assertTrue(weekly["release"])
+        self.assertFalse(weekly["security"])
+
+    def test_nothing_new_is_never_released(self):
+        same = scan(CVE_1=9.8)
+        self.assertFalse(decide(same, same, days=30, changed=False)["release"])
+
+    def test_a_hole_in_two_packages_is_closed_once_both_are(self):
+        self.assertFalse(decide(scan(CVE_1=8.0) * 2, scan(CVE_1=8.0))["security"])
+
+    def test_names_critical_holes_that_stay(self):
+        still = scan(CVE_1=9.0, CVE_2=8.9)
+        self.assertEqual(decide(still, still)["critical"], ["CVE-1"])
+
+
+if __name__ == "__main__":
+    unittest.main()

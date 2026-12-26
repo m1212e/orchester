@@ -1,0 +1,89 @@
+# Builds, signs and publishes a release of orchester-os (orchester.md D19.11).
+# Only os-release.yml and os-packages.yml call it, once the image tests passed.
+#
+# The environment holds two secrets (docs/releasing.md): OS_RELEASE_KEY signs
+# the release, OS_KEYS has the keys for Secure Boot and the PCR policy.
+# Every action is pinned to a commit: a changed one could read them.
+name: os-publish
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit to build
+        type: string
+        required: true
+      environment:
+        description: The environment with the keys
+        type: string
+        required: true
+      security:
+        description: The release closes a serious hole
+        type: boolean
+        default: false
+      notes:
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: "experimental-features = nix-command"
+      - name: Build
+        run: |
+          mkdir -p target
+          nix build -f nix sign -o target/sign
+          nix build -f nix orchester -o target/orchester
+      - name: Sign
+        env:
+          OS_RELEASE_KEY: ${{ secrets.OS_RELEASE_KEY }}
+          OS_KEYS: ${{ secrets.OS_KEYS }}
+          SECURITY: ${{ inputs.security }}
+        run: |
+          umask 077
+          keys=$(mktemp -d)
+          trap 'rm -rf "$keys"' EXIT
+          printf '%s\n' "$OS_RELEASE_KEY" > "$keys/release"
+          mkdir "$keys/system"
+          base64 -d <<< "$OS_KEYS" | tar -xz -C "$keys/system"
+
+          # Nodes refuse what any other key signed than the one built in.
+          signs_with=$(ssh-keygen -y -f "$keys/release" | cut -d' ' -f1,2)
+          if [ "$signs_with" != "$(cut -d' ' -f1,2 crates/helper/src/release.pub)" ]; then
+            echo "::error::OS_RELEASE_KEY does not belong to crates/helper/src/release.pub"
+            exit 1
+          fi
+
+          target/sign/bin/orchester-os-sign --keys "$keys/system" --out target/release
+          image=$(echo target/release/*.raw)
+          security=()
+          if [ "$SECURITY" = true ]; then security=(--security); fi
+          target/orchester/bin/orchester os sign-release --key "$keys/release" "${security[@]}" \
+            --version "$(cat nix/os/version)" --parts target/release/parts \
+            --image "$image" --out target/release/os-manifest
+          zstd -T0 -10 --rm "$image"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.notes }}
+          REF: ${{ inputs.ref }}
+        run: |
+          version=$(cat nix/os/version)
+          # It stays a draft until every file is there, so that no node finds
+          # half a release.
+          gh release create "os-v$version" --repo "$GITHUB_REPOSITORY" \
+            --target "$REF" --title "orchester-os $version" --notes "$NOTES" --latest \
+            target/release/os-manifest target/release/*.raw.zst \
+            target/release/parts/{store,store-verity,uki.efi}
